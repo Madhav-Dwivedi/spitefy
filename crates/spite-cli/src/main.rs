@@ -49,10 +49,13 @@ async fn run_command(engine: &Arc<AppEngine>, args: &[String]) -> Result<(), Str
     match args[0].as_str() {
         "status" => cmd_status(engine),
         "auth" => {
-            let client_id = args
-                .get(1)
-                .ok_or_else(|| "usage: spite-cli auth <client_id>".to_owned())?;
-            cmd_auth(engine, client_id).await
+            let state_id = engine.state().auth.client_id;
+            let client_id = resolve_client_id(args.get(1).map(String::as_str), &state_id)
+                .ok_or_else(|| {
+                    "usage: spite-cli auth [client_id] (or set SPOTIFY_CLIENT_ID in env or .env)"
+                        .to_owned()
+                })?;
+            cmd_auth(engine, &client_id).await
         }
         "soloist" => cmd_soloist(engine, &args[1..]).await,
         "search" => {
@@ -392,12 +395,59 @@ fn open_browser(url: &str) {
     }
 }
 
+fn parse_dotenv_var(contents: &str, key: &str) -> Option<String> {
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        if lhs.trim() != key {
+            continue;
+        }
+        let val = rhs.trim();
+        let unquoted = if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            &val[1..val.len() - 1]
+        } else {
+            val
+        };
+        let trimmed = unquoted.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+fn resolve_client_id(cli_arg: Option<&str>, existing: &str) -> Option<String> {
+    if let Some(arg) = cli_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(arg.to_owned());
+    }
+    if let Ok(env_val) = std::env::var("SPOTIFY_CLIENT_ID")
+        && !env_val.trim().is_empty()
+    {
+        return Some(env_val.trim().to_owned());
+    }
+    if let Ok(dotenv) = std::fs::read_to_string(".env")
+        && let Some(val) = parse_dotenv_var(&dotenv, "SPOTIFY_CLIENT_ID")
+    {
+        return Some(val);
+    }
+    let existing = existing.trim();
+    (!existing.is_empty()).then(|| existing.to_owned())
+}
+
 fn print_usage() {
     println!("spite-cli — spite-fy v2 Phase 1 backend smoke harness");
     println!();
     println!("Commands:");
     println!("  status                             Show paths, Web API auth, Soloist status, DB stats");
-    println!("  auth <client_id>                   Run PKCE browser OAuth flow (127.0.0.1:5589/callback)");
+    println!("  auth [client_id]                   Run PKCE browser OAuth flow (reads SPOTIFY_CLIENT_ID from env/.env)");
     println!("  soloist save-key <api_key>         Save Soloist API key into OS credential vault");
     println!("  soloist status                     Show Soloist status");
     println!("  soloist trace                      Launch Soloist and stream WS status/events until Ctrl+C");
@@ -406,4 +456,27 @@ fn print_usage() {
     println!("  library                            List user playlists, saved albums, followed artists");
     println!("  devices                            List Spotify Connect devices");
     println!("  discover fresh | radar | radio <artist>");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_dotenv_var;
+
+    #[test]
+    fn parses_dotenv_with_spaces_quotes_and_comments() {
+        let sample = r#"
+# comment line
+OTHER = 123
+SPOTIFY_CLIENT_ID = "0123456789abcdef0123456789abcdef"
+"#;
+        assert_eq!(
+            parse_dotenv_var(sample, "SPOTIFY_CLIENT_ID").as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            parse_dotenv_var("export SPOTIFY_CLIENT_ID='abcdef0123456789abcdef0123456789'", "SPOTIFY_CLIENT_ID").as_deref(),
+            Some("abcdef0123456789abcdef0123456789")
+        );
+        assert!(parse_dotenv_var("OTHER=1", "SPOTIFY_CLIENT_ID").is_none());
+    }
 }

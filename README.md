@@ -36,9 +36,9 @@ cargo test --workspace -- --test-threads=1
 
 1. **Spotify Developer App (Official Web API):**
    - In the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), create an app and add `http://127.0.0.1:5589/callback` as a Redirect URI.
-   - Sign in via PKCE:
+   - Sign in via PKCE (pass the Client ID on the command line or set `SPOTIFY_CLIENT_ID="..."` in `.env`):
      ```powershell
-     cargo run -p spite-cli -- auth <YOUR_CLIENT_ID>
+     cargo run -p spite-cli -- auth
      ```
 2. **Spotify Soloist (Local Audio Streaming):**
    - Save your Soloist API key into the OS credential vault:

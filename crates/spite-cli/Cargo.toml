@@ -1,0 +1,20 @@
+[package]
+name = "spite-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "spite-cli"
+path = "src/main.rs"
+
+[dependencies]
+env_logger.workspace = true
+log.workspace = true
+spite-api = { path = "../spite-api" }
+spite-core = { path = "../spite-core" }
+spite-soloist = { path = "../spite-soloist" }
+spite-store = { path = "../spite-store" }
+tokio.workspace = true

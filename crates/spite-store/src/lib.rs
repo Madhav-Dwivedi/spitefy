@@ -1,0 +1,14 @@
+//! Persistent local storage for `spite-fy`: bundled WAL SQLite cache,
+//! playlist snapshots, play history, discovery URI resolution cache, and
+//! atomic JSON settings.
+
+pub mod db;
+pub mod paths;
+pub mod settings;
+
+pub use db::{
+    ArtistReleaseRow, CachedEntry, DiscoveryMapping, HistoryRecord, PlaylistSnapshotRow, Store,
+    StoreError, StoreStats,
+};
+pub use paths::AppPaths;
+pub use settings::AppSettings;

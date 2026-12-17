@@ -1,0 +1,22 @@
+[package]
+name = "spite-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+log.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+spite-api = { path = "../spite-api" }
+spite-discovery = { path = "../spite-discovery" }
+spite-soloist = { path = "../spite-soloist" }
+spite-store = { path = "../spite-store" }
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

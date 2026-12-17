@@ -1,0 +1,253 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use spite_api::{
+    AuthStatus, ConnectDevice, SimpleAlbum, SimplePlaylist, Track as ApiTrack,
+};
+use spite_discovery::{GenreShelf, ResolvedAlbum};
+use spite_soloist::{
+    RepeatMode, SoloistEntity, SoloistPosition, SoloistStatus, spotify_uri_id,
+};
+use spite_store::{AppSettings, StoreStats};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrackSource {
+    #[default]
+    Spotify,
+    Local(PathBuf),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackRef {
+    pub id: String,
+    pub uri: String,
+    pub name: String,
+    pub artists: Vec<String>,
+    pub artist_ids: Vec<String>,
+    pub album_id: String,
+    pub album_name: String,
+    pub cover_url: String,
+    pub duration_ms: u32,
+    pub explicit: bool,
+    pub source: TrackSource,
+}
+
+impl TrackRef {
+    pub fn artist_line(&self) -> String {
+        if self.artists.is_empty() {
+            "Unknown Artist".to_owned()
+        } else {
+            self.artists.join(", ")
+        }
+    }
+
+    pub fn from_soloist_entity(entity: &SoloistEntity) -> Option<Self> {
+        if entity.uri.is_empty() {
+            return None;
+        }
+        Some(Self {
+            id: spotify_uri_id(&entity.uri).unwrap_or_default().to_owned(),
+            uri: entity.uri.clone(),
+            name: entity.name.clone(),
+            artists: entity.creator_names.clone(),
+            artist_ids: entity.creator_ids.clone(),
+            album_id: spotify_uri_id(&entity.parent_uri)
+                .unwrap_or_default()
+                .to_owned(),
+            album_name: entity.parent_name.clone(),
+            cover_url: entity.cover_url.clone(),
+            duration_ms: entity.duration_ms,
+            explicit: entity.explicit,
+            source: TrackSource::Spotify,
+        })
+    }
+
+    pub fn from_api_track(track: &ApiTrack) -> Self {
+        let cover_url = track
+            .album
+            .images
+            .first()
+            .map(|img| img.url.clone())
+            .unwrap_or_default();
+        Self {
+            id: track.id.clone(),
+            uri: track.uri.clone(),
+            name: track.name.clone(),
+            artists: track.artists.iter().map(|a| a.name.clone()).collect(),
+            artist_ids: track.artists.iter().map(|a| a.id.clone()).collect(),
+            album_id: track.album.id.clone(),
+            album_name: track.album.name.clone(),
+            cover_url,
+            duration_ms: track.duration_ms,
+            explicit: track.explicit,
+            source: if track.is_local {
+                TrackSource::Local(PathBuf::new())
+            } else {
+                TrackSource::Spotify
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlbumSummary {
+    pub id: String,
+    pub uri: String,
+    pub name: String,
+    pub artists: Vec<String>,
+    pub release_date: String,
+    pub cover_url: String,
+    pub total_tracks: u32,
+}
+
+impl From<&SimpleAlbum> for AlbumSummary {
+    fn from(album: &SimpleAlbum) -> Self {
+        Self {
+            id: album.id.clone(),
+            uri: album.uri.clone(),
+            name: album.name.clone(),
+            artists: album.artists.iter().map(|a| a.name.clone()).collect(),
+            release_date: album.release_date.clone(),
+            cover_url: album
+                .images
+                .first()
+                .map(|i| i.url.clone())
+                .unwrap_or_default(),
+            total_tracks: album.total_tracks,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtistSummary {
+    pub id: String,
+    pub uri: String,
+    pub name: String,
+    pub image_url: String,
+    pub genres: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistSummary {
+    pub id: String,
+    pub uri: String,
+    pub name: String,
+    pub description: String,
+    pub owner_name: String,
+    pub snapshot_id: String,
+    pub track_count: u32,
+    pub cover_url: String,
+    pub public: bool,
+}
+
+impl From<&SimplePlaylist> for PlaylistSummary {
+    fn from(p: &SimplePlaylist) -> Self {
+        Self {
+            id: p.id.clone(),
+            uri: p.uri.clone(),
+            name: p.name.clone(),
+            description: p.description.clone().unwrap_or_default(),
+            owner_name: p
+                .owner
+                .display_name
+                .clone()
+                .unwrap_or_else(|| p.owner.id.clone()),
+            snapshot_id: p.snapshot_id.clone(),
+            track_count: p.tracks.total,
+            cover_url: p
+                .images
+                .as_ref()
+                .and_then(|imgs| imgs.first())
+                .map(|i| i.url.clone())
+                .unwrap_or_default(),
+            public: p.public.unwrap_or(false),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaybackTarget {
+    #[default]
+    None,
+    Soloist,
+    RemoteConnect {
+        device_id: String,
+        device_name: String,
+    },
+    Local,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackStatus {
+    #[default]
+    Idle,
+    Playing,
+    Paused,
+    Buffering,
+}
+
+impl PlaybackStatus {
+    pub fn from_soloist(raw: &str) -> Self {
+        match raw.to_ascii_lowercase().as_str() {
+            "playing" => Self::Playing,
+            "paused" => Self::Paused,
+            "buffering" | "loading" => Self::Buffering,
+            _ => Self::Idle,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlaybackSnapshot {
+    pub target: PlaybackTarget,
+    pub status: PlaybackStatus,
+    pub current_track: Option<TrackRef>,
+    pub context_uri: Option<String>,
+    pub context_name: Option<String>,
+    pub position: SoloistPosition,
+    pub volume: u8,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueSnapshot {
+    pub upcoming: Vec<TrackRef>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchBundle {
+    pub query: String,
+    pub tracks: Vec<TrackRef>,
+    pub albums: Vec<AlbumSummary>,
+    pub artists: Vec<ArtistSummary>,
+    pub playlists: Vec<PlaylistSummary>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeDashboard {
+    pub recently_played: Vec<TrackRef>,
+    pub top_tracks: Vec<TrackRef>,
+    pub top_artists: Vec<ArtistSummary>,
+    pub quick_playlists: Vec<PlaylistSummary>,
+    pub saved_albums: Vec<AlbumSummary>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverFeed {
+    pub release_radar: Vec<AlbumSummary>,
+    pub fresh_releases: Vec<ResolvedAlbum>,
+    pub genre_shelves: Vec<GenreShelf>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AppState {
+    pub auth: AuthStatus,
+    pub soloist: SoloistStatus,
+    pub playback: PlaybackSnapshot,
+    pub queue: QueueSnapshot,
+    pub devices: Vec<ConnectDevice>,
+    pub settings: AppSettings,
+    pub store_stats: StoreStats,
+}

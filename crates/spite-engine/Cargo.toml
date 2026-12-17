@@ -1,0 +1,65 @@
+[package]
+# Read-only Spotify session/browse library and Soloist controller for spite-app.
+name = "spite-engine"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+publish = false
+
+[lib]
+name = "spite_engine"
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+cpal = "0.15"
+flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+http-body-util = "0.1"
+keyring = { version = "3.6", default-features = false, features = ["windows-native", "apple-native"] }
+librespot-core = { version = "=0.8.0", default-features = false, features = ["native-tls"] }
+librespot-metadata = { version = "=0.8.0", default-features = false, features = ["native-tls"] }
+librespot-protocol = { version = "=0.8.0", default-features = false }
+lofty = "0.22"
+log = "0.4"
+oauth2 = { version = "5.0", default-features = false, features = ["reqwest", "reqwest-blocking"] }
+parking_lot = "0.12"
+protobuf = "3.7"
+protobuf-json-mapping = "3.7"
+rand = { version = "0.9", default-features = false, features = ["thread_rng"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "native-tls-alpn", "http2", "system-proxy", "json"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "aac", "isomp4", "wav", "pcm"] }
+tokio = { version = "1", features = ["fs", "macros", "process", "rt-multi-thread", "sync", "time", "net", "io-util"] }
+tokio-tungstenite = "0.28"
+url = "2.5"
+uuid = { version = "1.2", features = ["v4"] }
+walkdir = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(not(windows))'.dependencies]
+tar = "0.4"

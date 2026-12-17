@@ -1,0 +1,40 @@
+{
+  "id": "recover",
+  "name": "reCover",
+  "description": "Full-bleed crisp album artwork behind a cinematic dark scrim with high-contrast lyrics.",
+  "supports_mica": false,
+  "browse_backdrop": {
+    "style": "cover_static",
+    "dim": 0.16,
+    "warp_intensity": 0.0,
+    "alpha": 0.42,
+    "saturation": 1.05,
+    "contrast": 1.04,
+    "speed": 0.0
+  },
+  "now_playing": {
+    "style": "cover_fullbleed",
+    "dim": 0.34,
+    "warp_intensity": 0.0,
+    "saturation": 1.12,
+    "contrast": 1.08,
+    "speed": 0.0,
+    "bass_reactivity": 0.15,
+    "spinning_record": false,
+    "fullbleed_cover": true
+  },
+  "lyrics": {
+    "font_size": 30.0,
+    "active_scale": 1.08,
+    "glow_strength": 0.0,
+    "bounce": true,
+    "centered": false
+  },
+  "palette": {
+    "default_accent": [156, 207, 216],
+    "corner_radius": 8.0,
+    "dark_surface_alpha": 195,
+    "light_surface_alpha": 210,
+    "visualizer_bars": false
+  }
+}

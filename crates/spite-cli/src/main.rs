@@ -381,8 +381,8 @@ async fn cmd_discover(engine: &AppEngine, args: &[String]) -> Result<(), String>
 fn open_browser(url: &str) {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
             .spawn();
     }
     #[cfg(target_os = "macos")]

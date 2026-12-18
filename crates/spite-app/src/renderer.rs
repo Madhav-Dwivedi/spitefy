@@ -84,13 +84,13 @@ pub fn backends() -> wgpu::Backends {
 pub fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = backends();
+    setup.power_preference = wgpu::PowerPreference::LowPower;
     let device = setup.device_descriptor.clone();
     setup.device_descriptor = std::sync::Arc::new(move |adapter| wgpu::DeviceDescriptor {
         memory_hints: wgpu::MemoryHints::MemoryUsage,
         ..device(adapter)
     });
     eframe::egui_wgpu::WgpuConfiguration {
-        surface: eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY,
         wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
         ..Default::default()
     }

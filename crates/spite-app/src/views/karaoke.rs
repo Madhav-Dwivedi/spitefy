@@ -33,7 +33,7 @@ impl KaraokeState {
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     ui: &mut Ui,
-    state: &UiState,
+    state: &mut UiState,
     karaoke: &mut KaraokeState,
     style: &LyricStyle,
     accent: Color32,
@@ -59,10 +59,11 @@ pub fn draw(
     let track_key = track.uri.clone();
     karaoke.reset_for_track(&track_key);
 
+    let (playhead_ms, _, _) = state.playback_progress();
     let loading = state.loading_lyrics.contains(&track_key);
-    let entry = state.lyrics_cache.get(&track_key);
+    let mut new_offset: Option<i32> = None;
 
-    match entry {
+    match state.lyrics_cache.get(&track_key) {
         None if loading => {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
@@ -103,8 +104,7 @@ pub fn draw(
             });
         }
         Some(Ok(Some(lyrics))) => {
-            let (playhead_ms, _, _) = state.playback_progress();
-            draw_loaded_lyrics(
+            new_offset = draw_loaded_lyrics(
                 ui,
                 &track_key,
                 lyrics,
@@ -117,6 +117,13 @@ pub fn draw(
                 reqs,
             );
         }
+    }
+
+    if let Some(off) = new_offset {
+        if let Some(Ok(Some(lyrics))) = state.lyrics_cache.get_mut(&track_key) {
+            lyrics.offset_ms = off;
+        }
+        karaoke.last_active_line = None;
     }
 }
 
@@ -132,7 +139,8 @@ fn draw_loaded_lyrics(
     compact: bool,
     on_dark_stage: bool,
     reqs: &mut Vec<UiRequest>,
-) {
+) -> Option<i32> {
+    let mut updated_offset: Option<i32> = None;
     let sung = if on_dark_stage {
         preset::paint(&style.sung_color, accent)
     } else {
@@ -224,7 +232,8 @@ fn draw_loaded_lyrics(
 
                 if timed && resp.clicked() {
                     karaoke.manual_scroll_until = None;
-                    reqs.push(UiRequest::Seek(line.start_ms));
+                    let seek_ms = (i64::from(line.start_ms) - i64::from(lyrics.offset_ms)).max(0) as u32;
+                    reqs.push(UiRequest::Seek(seek_ms));
                 }
 
                 if is_active && line_changed && auto_scroll {
@@ -264,9 +273,11 @@ fn draw_loaded_lyrics(
         if lyrics.sync_kind != SyncKind::Unsynced {
             ui.add_space(6.0);
             if small_chip(ui, "-100ms", on_dark_stage).clicked() {
+                let off = lyrics.offset_ms.saturating_sub(100);
+                updated_offset = Some(off);
                 reqs.push(UiRequest::SaveLyricsOffset {
                     track_key: track_key.to_owned(),
-                    offset_ms: lyrics.offset_ms.saturating_sub(100),
+                    offset_ms: off,
                 });
             }
             let off_label = if lyrics.offset_ms == 0 {
@@ -278,12 +289,15 @@ fn draw_loaded_lyrics(
             };
             ui.label(fonts::rich_mono(off_label, 11.5, meta_col));
             if small_chip(ui, "+100ms", on_dark_stage).clicked() {
+                let off = lyrics.offset_ms.saturating_add(100);
+                updated_offset = Some(off);
                 reqs.push(UiRequest::SaveLyricsOffset {
                     track_key: track_key.to_owned(),
-                    offset_ms: lyrics.offset_ms.saturating_add(100),
+                    offset_ms: off,
                 });
             }
             if lyrics.offset_ms != 0 && small_chip(ui, "Reset", on_dark_stage).clicked() {
+                updated_offset = Some(0);
                 reqs.push(UiRequest::SaveLyricsOffset {
                     track_key: track_key.to_owned(),
                     offset_ms: 0,
@@ -300,6 +314,7 @@ fn draw_loaded_lyrics(
             karaoke.last_active_line = None;
         }
     });
+    updated_offset
 }
 
 #[allow(clippy::too_many_arguments)]

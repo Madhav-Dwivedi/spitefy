@@ -252,12 +252,12 @@ fn draw_appearance(
         ui.horizontal(|ui| {
             ui.label(fonts::rich_regular("Shader Motion Speed:", 13.0, theme::text_dim()));
             let mut spd = state.app.settings.bg_speed;
-            if ui
-                .add(Slider::new(&mut spd, 0.0..=2.5).step_by(0.05).suffix("x"))
-                .changed()
-            {
+            let resp = ui.add(Slider::new(&mut spd, 0.0..=2.5).step_by(0.05).suffix("x"));
+            if resp.changed() {
                 state.app.settings.bg_speed = spd;
-                reqs.push(UiRequest::SetBgSpeed(spd));
+            }
+            if resp.drag_stopped() || resp.lost_focus() {
+                reqs.push(UiRequest::SetBgSpeed(state.app.settings.bg_speed));
             }
         });
         ui.add_space(6.0);
@@ -268,12 +268,12 @@ fn draw_appearance(
                 theme::text_dim(),
             ));
             let mut br = state.app.settings.bg_brightness;
-            if ui
-                .add(Slider::new(&mut br, 0.2..=1.6).step_by(0.05).suffix("x"))
-                .changed()
-            {
+            let resp = ui.add(Slider::new(&mut br, 0.2..=1.6).step_by(0.05).suffix("x"));
+            if resp.changed() {
                 state.app.settings.bg_brightness = br;
-                reqs.push(UiRequest::SetBgBrightness(br));
+            }
+            if resp.drag_stopped() || resp.lost_focus() {
+                reqs.push(UiRequest::SetBgBrightness(state.app.settings.bg_brightness));
             }
         });
     });
@@ -300,7 +300,7 @@ fn draw_playback(
                 let selected = state.app.settings.player_bar_mode == key;
                 if widgets::chip(ui, label, selected, accent).clicked() {
                     state.app.settings.player_bar_mode = key.to_owned();
-                    state.app.settings.floating_player_bar = key != "docked";
+                    state.app.settings.floating_player_bar = key == "floating";
                     reqs.push(UiRequest::SetPlayerBarMode(key.to_owned()));
                 }
             }

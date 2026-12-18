@@ -14,7 +14,7 @@ use spite_lyrics::providers::{TrackQuery, fetch_lyrics};
 use spite_soloist::RepeatMode;
 use spite_store::AppPaths;
 use tokio::runtime::{Handle, Runtime};
-use tokio::sync::mpsc::{self as tokio_mpsc, UnboundedSender};
+use tokio::sync::{Mutex as TokioMutex, mpsc::{self as tokio_mpsc, UnboundedSender}};
 
 #[allow(dead_code)]
 pub enum UiRequest {
@@ -222,6 +222,7 @@ impl Bridge {
             let ctx = ctx.clone();
             let cache_dir = cache_dir.clone();
             let lyrics_http = lyrics_http.clone();
+            let mutation_lock = Arc::new(TokioMutex::new(()));
             rt.spawn(async move {
                 while let Some(req) = req_rx.recv().await {
                     let eng = Arc::clone(&engine);
@@ -229,8 +230,9 @@ impl Bridge {
                     let ui_ctx = ctx.clone();
                     let cd = cache_dir.clone();
                     let lhttp = lyrics_http.clone();
+                    let mlock = Arc::clone(&mutation_lock);
                     handle.spawn(async move {
-                        handle_request(&eng, &lhttp, &cd, req, &tx).await;
+                        handle_request(&eng, &lhttp, &cd, &mlock, req, &tx).await;
                         ui_ctx.request_repaint();
                     });
                 }
@@ -283,33 +285,48 @@ async fn handle_request(
     engine: &Arc<AppEngine>,
     lyrics_http: &reqwest::Client,
     cache_dir: &Path,
+    mutation_lock: &TokioMutex<()>,
     req: UiRequest,
     tx: &mpsc::Sender<UiResponse>,
 ) {
     match req {
         UiRequest::ConfigureClientId(id) => {
+            let _guard = mutation_lock.lock().await;
             engine.dispatch(AppCommand::ConfigureClientId(id)).await;
         }
-        UiRequest::StartAuth => match engine.start_auth().await {
-            Ok(started) => {
-                open_browser(&started.url);
-                let _ = tx.send(UiResponse::AuthUrlOpened);
+        UiRequest::StartAuth => {
+            let _guard = mutation_lock.lock().await;
+            match engine.start_auth().await {
+                Ok(started) => {
+                    open_browser(&started.url);
+                    let _ = tx.send(UiResponse::AuthUrlOpened);
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
             }
-            Err(err) => {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
+        }
+        UiRequest::CancelAuth => {
+            let _guard = mutation_lock.lock().await;
+            engine.cancel_auth().await;
+        }
+        UiRequest::DisconnectAuth => {
+            let _guard = mutation_lock.lock().await;
+            engine.dispatch(AppCommand::DisconnectAuth).await;
+        }
+        UiRequest::CompleteSetup => {
+            let _guard = mutation_lock.lock().await;
+            match engine.save_settings(|s| s.setup_completed = true) {
+                Ok(_) => {
+                    let _ = tx.send(UiResponse::Toast("Setup complete.".to_owned()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
             }
-        },
-        UiRequest::CancelAuth => engine.cancel_auth().await,
-        UiRequest::DisconnectAuth => engine.dispatch(AppCommand::DisconnectAuth).await,
-        UiRequest::CompleteSetup => match engine.save_settings(|s| s.setup_completed = true) {
-            Ok(_) => {
-                let _ = tx.send(UiResponse::Toast("Setup complete.".to_owned()));
-            }
-            Err(err) => {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
-            }
-        },
+        }
         UiRequest::SaveSoloistKey(key) => {
+            let _guard = mutation_lock.lock().await;
             match engine.soloist().save_api_key(&key).await {
                 Ok(_) => {
                     let _ = tx.send(UiResponse::Toast("Soloist API key saved.".to_owned()));
@@ -319,8 +336,12 @@ async fn handle_request(
                 }
             }
         }
-        UiRequest::ClearSoloistKey => engine.dispatch(AppCommand::ClearSoloistKey).await,
+        UiRequest::ClearSoloistKey => {
+            let _guard = mutation_lock.lock().await;
+            engine.dispatch(AppCommand::ClearSoloistKey).await;
+        }
         UiRequest::SetSoloistEnabled(enabled) => {
+            let _guard = mutation_lock.lock().await;
             engine.dispatch(AppCommand::SetSoloistEnabled(enabled)).await;
         }
         UiRequest::RestartSoloist => engine.dispatch(AppCommand::RestartSoloist).await,
@@ -342,6 +363,7 @@ async fn handle_request(
             }
         },
         UiRequest::SaveCacheLimit(mb) => {
+            let _guard = mutation_lock.lock().await;
             engine.soloist().set_cache_limit_mb(mb);
             match engine.save_settings(|s| s.soloist_cache_limit_mb = mb) {
                 Ok(_) => {
@@ -353,6 +375,7 @@ async fn handle_request(
             }
         }
         UiRequest::SaveListenBrainzUser(user) => {
+            let _guard = mutation_lock.lock().await;
             match engine.save_settings(|s| s.listenbrainz_username = user.trim().to_owned()) {
                 Ok(_) => {
                     let _ = tx.send(UiResponse::Toast("ListenBrainz username saved.".to_owned()));
@@ -363,31 +386,37 @@ async fn handle_request(
             }
         }
         UiRequest::SetTheme(theme_id) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| s.theme_id = theme_id) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::SetFloatingPlayerBar(enabled) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| s.floating_player_bar = enabled) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::SetDynamicAccent(enabled) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| s.dynamic_accent = enabled) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::SetSidebarCollapsed(collapsed) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| s.sidebar_collapsed = collapsed) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::SetAppearanceMode(mode) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| s.appearance_mode = mode) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::SetReactToCover(enabled) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| {
                 s.react_to_cover = enabled;
                 s.dynamic_accent = enabled;
@@ -396,58 +425,64 @@ async fn handle_request(
             }
         }
         UiRequest::SetAccentSource(src) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| s.accent_source = src) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::SetWindowBackdrop(backdrop) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| s.window_backdrop = backdrop) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::SetRenderer(renderer) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| s.renderer = renderer) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::SetPlayerBarMode(mode) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| {
                 s.player_bar_mode = mode.clone();
-                if mode == "floating" {
-                    s.floating_player_bar = true;
-                } else if mode == "docked" {
-                    s.floating_player_bar = false;
-                }
+                s.floating_player_bar = mode == "floating";
             }) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::SetSidebarWidth(width) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| s.sidebar_width = width) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::SetPinnedPlaylists(pinned) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| s.pinned_playlists = pinned) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::SetCenteredSearch(centered) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| s.centered_search = centered) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::SetClassicTitlebar(classic) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| s.classic_titlebar = classic) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::SetBgSpeed(speed) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| s.bg_speed = speed) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::SetBgBrightness(brightness) => {
+            let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| s.bg_brightness = brightness) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
@@ -534,7 +569,6 @@ async fn handle_request(
         },
         UiRequest::LoadLibrary => match engine.load_library().await {
             Ok(lib) => {
-                check_saved_batch(engine, &lib.saved_tracks, tx).await;
                 let _ = tx.send(UiResponse::LibraryLoaded(lib));
             }
             Err(err) => {

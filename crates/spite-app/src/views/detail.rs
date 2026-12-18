@@ -379,6 +379,11 @@ pub fn draw_album(
             loading_row(ui, "Loading album…", accent);
         } else {
             home::empty_panel(ui, "Album could not be loaded.");
+            ui.add_space(10.0);
+            if widgets::secondary_btn(ui, "Retry").clicked() {
+                state.loading_detail = true;
+                reqs.push(UiRequest::LoadAlbum(album_id.to_owned()));
+            }
         }
         return;
     };
@@ -550,6 +555,11 @@ pub fn draw_artist(
             loading_row(ui, "Loading artist…", accent);
         } else {
             home::empty_panel(ui, "Artist could not be loaded.");
+            ui.add_space(10.0);
+            if widgets::secondary_btn(ui, "Retry").clicked() {
+                state.loading_detail = true;
+                reqs.push(UiRequest::LoadArtist(artist_id.to_owned()));
+            }
         }
         return;
     };

@@ -223,10 +223,11 @@ pub fn draw(
                         let row_h = if collapsed { 44.0 } else { 40.0 };
                         let (row_rect, resp) =
                             ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
+                        let hovered = resp.hovered() || ui.rect_contains_pointer(row_rect);
                         let hv = theme::anim_bool(
                             ui.ctx(),
                             egui::Id::unique(("sb_pl", &pl.id)),
-                            resp.hovered(),
+                            hovered,
                             0.12,
                         );
 

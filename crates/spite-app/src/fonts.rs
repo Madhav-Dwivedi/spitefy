@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, RichText};
 
@@ -126,6 +126,51 @@ static EXTRABOLD: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("extr
 static ICONS: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("icons".into()));
 
 static INSTALLED_UI_KEY: Mutex<Option<&'static str>> = Mutex::new(None);
+#[cfg(windows)]
+static SYS_FONTS_CACHE: OnceLock<Vec<(&'static str, Arc<FontData>)>> = OnceLock::new();
+#[cfg(windows)]
+static CASCADIA_CACHE: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
+
+#[cfg(windows)]
+fn windir_fonts_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("WINDIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    base.join("Fonts")
+}
+
+#[cfg(windows)]
+fn cached_system_fonts() -> &'static [(&'static str, Arc<FontData>)] {
+    SYS_FONTS_CACHE.get_or_init(|| {
+        let dir = windir_fonts_dir();
+        let mut loaded = Vec::new();
+        for (k, file) in [
+            ("sys_segoe", "segoeui.ttf"),
+            ("sys_sym", "seguisym.ttf"),
+            ("sys_ja", "YuGothM.ttc"),
+            ("sys_zh", "msyh.ttc"),
+            ("sys_ko", "malgun.ttf"),
+            ("sys_emoji", "seguiemj.ttf"),
+        ] {
+            if let Ok(bytes) = std::fs::read(dir.join(file)) {
+                loaded.push((k, Arc::new(FontData::from_owned(bytes))));
+            }
+        }
+        loaded
+    })
+}
+
+#[cfg(windows)]
+fn cached_cascadia_mono() -> Option<Arc<FontData>> {
+    CASCADIA_CACHE
+        .get_or_init(|| {
+            std::fs::read(windir_fonts_dir().join("CascadiaMono.ttf"))
+                .ok()
+                .map(|bytes| Arc::new(FontData::from_owned(bytes)))
+        })
+        .clone()
+}
 
 fn lyric_key(name: &str) -> &'static str {
     match name.to_ascii_lowercase().replace(' ', "").as_str() {
@@ -170,23 +215,13 @@ pub fn install_ui_font(ctx: &egui::Context, ui_key: &'static str) {
     defs.families
         .insert(ICONS.clone(), vec!["lucide".to_owned()]);
 
-    // Optional system fallbacks for non-Latin scripts and color emoji.
+    // Optional system fallbacks for non-Latin scripts and color emoji (cached once across theme switches).
     let mut fallbacks = Vec::new();
     #[cfg(windows)]
     {
-        for (k, path) in [
-            ("sys_segoe", r"C:\Windows\Fonts\segoeui.ttf"),
-            ("sys_sym", r"C:\Windows\Fonts\seguisym.ttf"),
-            ("sys_ja", r"C:\Windows\Fonts\YuGothM.ttc"),
-            ("sys_zh", r"C:\Windows\Fonts\msyh.ttc"),
-            ("sys_ko", r"C:\Windows\Fonts\malgun.ttf"),
-            ("sys_emoji", r"C:\Windows\Fonts\seguiemj.ttf"),
-        ] {
-            if let Ok(bytes) = std::fs::read(path) {
-                defs.font_data
-                    .insert(k.to_owned(), Arc::new(FontData::from_owned(bytes)));
-                fallbacks.push(k.to_owned());
-            }
+        for (k, font_data) in cached_system_fonts() {
+            defs.font_data.insert((*k).to_owned(), Arc::clone(font_data));
+            fallbacks.push((*k).to_owned());
         }
     }
 
@@ -222,7 +257,11 @@ pub fn install_ui_font(ctx: &egui::Context, ui_key: &'static str) {
                     _ => LIGHT.clone(),
                 };
                 defs.families.insert(target_family, chain.clone());
-                if w == 2 {
+                let is_bold_weight = match *key {
+                    "inter" | "figtree" => w == 1,
+                    _ => w == 2,
+                };
+                if is_bold_weight {
                     defs.families.insert(BOLD.clone(), chain);
                 }
             }
@@ -235,9 +274,8 @@ pub fn install_ui_font(ctx: &egui::Context, ui_key: &'static str) {
 
     if let Some(mono) = defs.families.get_mut(&FontFamily::Monospace) {
         #[cfg(windows)]
-        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\CascadiaMono.ttf") {
-            defs.font_data
-                .insert("cascadia_mono".into(), Arc::new(FontData::from_owned(bytes)));
+        if let Some(cascadia) = cached_cascadia_mono() {
+            defs.font_data.insert("cascadia_mono".into(), cascadia);
             mono.insert(0, "cascadia_mono".to_owned());
         }
         for fb in &fallbacks {

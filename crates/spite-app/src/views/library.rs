@@ -181,7 +181,7 @@ pub fn draw(
                     (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
                     tr.duration_ms,
                     tr.uri == current_uri,
-                    true,
+                    state.saved_track_ids.contains(&tr.id),
                     accent,
                     true,
                 );

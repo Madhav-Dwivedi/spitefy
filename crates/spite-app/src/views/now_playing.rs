@@ -2,6 +2,7 @@
 //! all 31 data-driven `preset::Preset` configurations (Split, LyricsOnly, CoverHero, Corner).
 
 use std::f32::consts::TAU;
+use std::time::Duration;
 
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Image, Layout, Margin, Rect, ScrollArea,
@@ -131,8 +132,15 @@ pub fn draw(
     stage.set_clip_rect(rect);
 
     let (_, _, is_playing) = state.playback_progress();
-    if is_playing || bg.is_crossfading() {
+    let is_animated_bg = matches!(bkg.mode, BgMode::Kawarp)
+        && state.app.settings.bg_speed > 0.0
+        && bkg.speed > 0.0;
+    let is_spinning = cov.shape == Shape::Record && (is_playing || cov.spin_when_paused);
+    let is_karaoke = state.now_playing_tab == NowPlayingTab::Lyrics && is_playing;
+    if bg.is_crossfading() || is_animated_bg || is_spinning || is_karaoke {
         ui.ctx().request_repaint();
+    } else if is_playing {
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
 
     // 1. Background stage (Kawarp GLSL/WGSL, Fullbleed Cover, AccentGradient, Solid, Overlays, Scrim)
@@ -300,42 +308,49 @@ pub fn draw(
             let frac = np
                 .panel_frac
                 .map_or(0.42, |[num, den]| (num / den.max(1.0)).clamp(0.32, 0.50));
-            content.allocate_ui_with_layout(
+            let body_rect = Rect::from_min_size(
+                content.cursor().min,
                 vec2(content.available_width(), body_h),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    let left_w = (ui.available_width() * frac).clamp(270.0, 440.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(left_w, body_h),
-                        Layout::top_down(Align::Center),
-                        |ui| {
-                            ui.add_space(((body_h - 460.0) * 0.38).max(8.0));
-                            draw_cover_and_meta(ui, state, covers, p, accent, false, reqs);
-                        },
-                    );
-                    ui.add_space(28.0);
-                    let right_w = ui.available_width().max(220.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(right_w, body_h),
-                        Layout::top_down(Align::LEFT),
-                        |ui| match state.now_playing_tab {
-                            NowPlayingTab::Queue => draw_stage_queue(ui, state, covers, accent, reqs),
-                            NowPlayingTab::Lyrics | NowPlayingTab::Art => {
-                                karaoke::draw(
-                                    ui,
-                                    state,
-                                    karaoke_state,
-                                    &p.lyrics,
-                                    accent,
-                                    false,
-                                    true,
-                                    reqs,
-                                );
-                            }
-                        },
-                    );
-                },
             );
+            content.allocate_rect(body_rect, Sense::hover());
+            let gap = 28.0;
+            let left_w = ((body_rect.width() - gap) * frac).clamp(260.0, 440.0);
+            let left_rect = Rect::from_min_size(body_rect.min, vec2(left_w, body_h));
+            let right_rect = Rect::from_min_max(
+                pos2((left_rect.right() + gap).min(body_rect.right()), body_rect.top()),
+                body_rect.max,
+            );
+
+            let mut left_ui = content.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(left_rect)
+                    .layout(Layout::top_down(Align::Center)),
+            );
+            left_ui.set_clip_rect(content.clip_rect().intersect(left_rect));
+            left_ui.add_space(((body_h - 460.0) * 0.38).max(8.0));
+            draw_cover_and_meta(&mut left_ui, state, covers, p, accent, false, reqs);
+
+            let mut right_ui = content.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(right_rect)
+                    .layout(Layout::top_down(Align::LEFT)),
+            );
+            right_ui.set_clip_rect(content.clip_rect().intersect(right_rect));
+            match state.now_playing_tab {
+                NowPlayingTab::Queue => draw_stage_queue(&mut right_ui, state, covers, accent, reqs),
+                NowPlayingTab::Lyrics | NowPlayingTab::Art => {
+                    karaoke::draw(
+                        &mut right_ui,
+                        state,
+                        karaoke_state,
+                        &p.lyrics,
+                        accent,
+                        false,
+                        true,
+                        reqs,
+                    );
+                }
+            }
         }
     }
 }
@@ -421,66 +436,94 @@ fn draw_cover_and_meta(
     if np.show_title {
         ui.add_space(18.0);
         let ctrl_w = art_dim.clamp(220.0, 380.0);
-        ui.allocate_ui_with_layout(vec2(ctrl_w, 88.0), Layout::top_down(Align::LEFT), |ui| {
-            if let Some(track) = &track_opt {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.set_max_width((ctrl_w - 46.0).max(120.0));
-                        let title_font = if np.title_lyric_font {
-                            fonts::lyric_font(&p.lyrics.font, np.title_weight, np.title_px.clamp(16.0, 28.0))
-                        } else {
-                            fonts::weighted(np.title_weight, np.title_px.clamp(16.0, 28.0))
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(widgets::ellipsis(&track.name, 42))
-                                    .font(title_font)
-                                    .color(Color32::WHITE.gamma_multiply(np.title_alpha)),
-                            )
-                            .selectable(false),
-                        );
-
-                        let artist_col = Color32::from_gray(205).gamma_multiply(np.artist_alpha);
-                        let art_px = np.artist_px.clamp(12.5, 19.0);
-                        if let Some(aid) = track.artist_ids.first().filter(|s| !s.is_empty()) {
-                            if widgets::link_label(ui, &track.artist_line(), artist_col, art_px).clicked() {
-                                state.now_playing_open = false;
-                                state.loading_detail = true;
-                                state.navigate(Route::Artist(aid.clone()));
-                                reqs.push(UiRequest::LoadArtist(aid.clone()));
-                            }
-                        } else {
-                            ui.label(fonts::rich_regular(track.artist_line(), art_px, artist_col));
-                        }
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !track.id.is_empty() {
-                            let is_saved = state.saved_track_ids.contains(&track.id);
-                            if widgets::ghost_icon_btn_colored(
-                                ui,
-                                icon::HEART,
-                                19.0,
-                                34.0,
-                                if is_saved { accent } else { Color32::from_gray(215) },
-                                accent,
-                                if is_saved {
-                                    "Remove from Liked Songs"
-                                } else {
-                                    "Save to Liked Songs"
-                                },
-                            )
-                            .clicked()
-                            {
-                                reqs.push(UiRequest::ToggleSaveTrack(track.id.clone()));
-                            }
-                        }
-                    });
-                });
+        let (meta_rect, _) = ui.allocate_exact_size(vec2(ctrl_w, 72.0), Sense::hover());
+        if let Some(track) = &track_opt {
+            let heart_w = if track.id.is_empty() { 0.0 } else { 40.0 };
+            let text_w = (ctrl_w - heart_w - 4.0).max(120.0);
+            let text_rect = Rect::from_min_size(meta_rect.min, vec2(text_w, meta_rect.height()));
+            let mut text_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(text_rect)
+                    .layout(Layout::top_down(Align::LEFT)),
+            );
+            text_ui.set_clip_rect(ui.clip_rect().intersect(text_rect));
+            text_ui.spacing_mut().item_spacing.y = 3.0;
+            let title_font = if np.title_lyric_font {
+                fonts::lyric_font(&p.lyrics.font, np.title_weight, np.title_px.clamp(16.0, 28.0))
             } else {
-                ui.label(fonts::rich_semibold("Nothing playing", 20.0, Color32::WHITE));
+                fonts::weighted(np.title_weight, np.title_px.clamp(16.0, 28.0))
+            };
+            let title_col = Color32::WHITE.gamma_multiply(np.title_alpha);
+            let t_gal = widgets::truncate_to_width(
+                text_ui.painter(),
+                &track.name,
+                title_font,
+                title_col,
+                text_w,
+            );
+            let (t_r, _) = text_ui.allocate_exact_size(
+                vec2(t_gal.size().x.min(text_w), t_gal.size().y),
+                Sense::hover(),
+            );
+            text_ui.painter().galley(t_r.min, t_gal, title_col);
+
+            let artist_text = track.artist_line();
+            let artist_col = Color32::from_gray(205).gamma_multiply(np.artist_alpha);
+            let art_px = np.artist_px.clamp(12.5, 19.0);
+            if let Some(aid) = track.artist_ids.first().filter(|s| !s.is_empty()) {
+                if widgets::link_label(&mut text_ui, &artist_text, artist_col, art_px).clicked() {
+                    state.now_playing_open = false;
+                    state.loading_detail = true;
+                    state.navigate(Route::Artist(aid.clone()));
+                    reqs.push(UiRequest::LoadArtist(aid.clone()));
+                }
+            } else {
+                let a_gal = widgets::truncate_to_width(
+                    text_ui.painter(),
+                    &artist_text,
+                    fonts::regular(art_px),
+                    artist_col,
+                    text_w,
+                );
+                let (a_r, _) = text_ui.allocate_exact_size(
+                    vec2(a_gal.size().x.min(text_w), a_gal.size().y),
+                    Sense::hover(),
+                );
+                text_ui.painter().galley(a_r.min, a_gal, artist_col);
             }
-        });
+
+            if !track.id.is_empty() {
+                let right_rect = Rect::from_min_max(
+                    pos2(meta_rect.right() - 38.0, meta_rect.top()),
+                    meta_rect.max,
+                );
+                let mut h_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(right_rect)
+                        .layout(Layout::right_to_left(Align::Center)),
+                );
+                let is_saved = state.saved_track_ids.contains(&track.id);
+                if widgets::ghost_icon_btn_colored(
+                    &mut h_ui,
+                    icon::HEART,
+                    19.0,
+                    34.0,
+                    if is_saved { accent } else { Color32::from_gray(215) },
+                    accent,
+                    if is_saved {
+                        "Remove from Liked Songs"
+                    } else {
+                        "Save to Liked Songs"
+                    },
+                )
+                .clicked()
+                {
+                    reqs.push(UiRequest::ToggleSaveTrack(track.id.clone()));
+                }
+            }
+        } else {
+            ui.label(fonts::rich_semibold("Nothing playing", 20.0, Color32::WHITE));
+        }
     }
 }
 

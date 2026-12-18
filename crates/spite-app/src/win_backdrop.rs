@@ -172,8 +172,13 @@ unsafe extern "system" fn settings_changed(
     _: usize,
     _: usize,
 ) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE;
-    let result = unsafe { windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wparam, lparam) };
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_SETTINGCHANGE};
+    if msg == WM_NCDESTROY {
+        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(settings_changed), 0) };
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    }
+    let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
     if msg == WM_SETTINGCHANGE && last != u8::MAX {
         apply(hwnd, last);

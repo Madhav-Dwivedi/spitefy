@@ -40,7 +40,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("spite-fy")
         .with_app_id("spite-fy")
-        .with_decorations(false)
+        .with_decorations(!views::titlebar::custom())
         .with_inner_size([1240.0, 800.0])
         .with_min_inner_size([840.0, 560.0]);
     if backdrop_active {
@@ -66,21 +66,6 @@ fn main() -> eframe::Result<()> {
         "spite-fy",
         native_options,
         Box::new(|cc| {
-            started.set(true);
-
-            // If a `--renderer-retry` launch succeeded on the opposite renderer, persist it.
-            if let Some(retry_r) = renderer::retry()
-                && ((retry_r == renderer::Renderer::Wgpu && cc.wgpu_render_state.is_some())
-                    || (retry_r == renderer::Renderer::OpenGl && cc.gl.is_some()))
-            {
-                let mut updated = spite_store::AppSettings::load_or_default(&settings_path);
-                updated.renderer = match retry_r {
-                    renderer::Renderer::Wgpu => "wgpu".to_owned(),
-                    renderer::Renderer::OpenGl => "opengl".to_owned(),
-                };
-                let _ = updated.save_atomic(&settings_path);
-            }
-
             let gl_vendor = cc.gl.as_ref().map(|gl| {
                 use eframe::glow::HasContext;
                 unsafe {
@@ -111,6 +96,22 @@ fn main() -> eframe::Result<()> {
             let bg = shader::Background::register(cc);
             let app = views::SpiteApp::new(cc, bg)
                 .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.into() })?;
+
+            started.set(true);
+
+            // If a `--renderer-retry` launch succeeded on the opposite renderer, persist it.
+            if let Some(retry_r) = renderer::retry()
+                && ((retry_r == renderer::Renderer::Wgpu && cc.wgpu_render_state.is_some())
+                    || (retry_r == renderer::Renderer::OpenGl && cc.gl.is_some()))
+            {
+                let mut updated = spite_store::AppSettings::load_or_default(&settings_path);
+                updated.renderer = match retry_r {
+                    renderer::Renderer::Wgpu => "wgpu".to_owned(),
+                    renderer::Renderer::OpenGl => "opengl".to_owned(),
+                };
+                let _ = updated.save_atomic(&settings_path);
+            }
+
             Ok(Box::new(app))
         }),
     );

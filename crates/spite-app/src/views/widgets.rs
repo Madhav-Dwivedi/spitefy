@@ -75,21 +75,58 @@ pub fn grid_metrics(available_w: f32, min_card_w: f32, gap: f32) -> (usize, f32)
     (cols, card_w)
 }
 
+pub fn truncate_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+    if full.size().x <= max_w || max_w <= 8.0 || text.is_empty() {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        let g = painter.layout_no_wrap(candidate, font.clone(), color);
+        if g.size().x <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let out = if lo == 0 {
+        "…".to_owned()
+    } else {
+        let mut s: String = chars[..lo].iter().collect();
+        s.push('…');
+        s
+    };
+    painter.layout_no_wrap(out, font, color)
+}
+
 pub fn section_heading(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
     let app = &preset::active().app;
     ui.horizontal(|ui| {
-        ui.label(fonts::rich_weighted(
-            title,
-            app.heading_weight,
-            app.heading_px,
-            theme::text(),
-        ));
-        if let Some(sub) = subtitle
-            && !sub.is_empty()
-        {
-            ui.add_space(6.0);
-            ui.label(fonts::rich_regular(sub, 13.0, theme::text_dim()));
-        }
+        ui.with_layout(Layout::left_to_right(Align::BOTTOM), |ui| {
+            ui.label(fonts::rich_weighted(
+                title,
+                app.heading_weight,
+                app.heading_px,
+                theme::text(),
+            ));
+            if let Some(sub) = subtitle
+                && !sub.is_empty()
+            {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(fonts::rich_regular(sub, 13.0, theme::text_dim())).selectable(false));
+            }
+        });
     });
 }
 
@@ -361,25 +398,27 @@ pub fn media_card(
         } else {
             theme::text()
         };
-        let title_galley = p.layout(
-            ellipsis(title, 34),
+        let title_galley = truncate_to_width(
+            p,
+            title,
             fonts::weighted(look.title_weight, look.title_px),
             title_col,
             text_w,
         );
+        let title_h = title_galley.size().y;
         let title_pos = pos2(text_left, art_rect.bottom() + 8.0);
-        p.galley(title_pos, title_galley, title_col);
+        let mut text_clip = p.clone();
+        text_clip.set_clip_rect(p.clip_rect().intersect(Rect::from_min_size(
+            pos2(text_left, art_rect.bottom() + 4.0),
+            vec2(text_w, (rect.bottom() - art_rect.bottom()).max(20.0)),
+        )));
+        text_clip.galley(title_pos, title_galley, title_col);
 
         if !subtitle.is_empty() {
             let sub_col = theme::with_alpha(theme::text_dim(), look.subtitle_alpha);
-            let sub_galley = p.layout(
-                ellipsis(subtitle, 38),
-                fonts::regular(12.5),
-                sub_col,
-                text_w,
-            );
-            p.galley(
-                pos2(text_left, title_pos.y + look.title_px + 4.0),
+            let sub_galley = truncate_to_width(p, subtitle, fonts::regular(12.5), sub_col, text_w);
+            text_clip.galley(
+                pos2(text_left, title_pos.y + title_h + 3.0),
                 sub_galley,
                 sub_col,
             );
@@ -439,7 +478,8 @@ pub fn horizontal_shelf(
     }
 
     let scroll = area.show(ui, |ui| {
-        ui.set_min_height(height);
+        ui.set_min_height(height + 8.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             add_contents(ui);
@@ -739,27 +779,32 @@ fn track_row_inner(
             theme::text()
         };
 
-        let title_y = rect.center().y - 9.0;
-        let title_galley = p.layout(
-            ellipsis(title, 64),
-            fonts::semibold(14.0),
-            title_col,
-            main_w,
-        );
-        p.galley(pos2(text_left, title_y - 1.0), title_galley, title_col);
-
+        let title_galley =
+            truncate_to_width(p, title, fonts::semibold(14.0), title_col, main_w);
         let byline_col = theme::with_alpha(theme::text_dim(), look.byline_alpha);
-        let artist_txt = ellipsis(artist, 56);
-        let artist_galley = p.layout_no_wrap(artist_txt, fonts::regular(12.5), byline_col);
+        let artist_galley =
+            truncate_to_width(p, artist, fonts::regular(12.5), byline_col, main_w);
+        let title_h = title_galley.size().y;
+        let artist_h = artist_galley.size().y;
+        let gap = 2.0;
+        let block_top = rect.center().y - (title_h + gap + artist_h) * 0.5;
+
+        let mut main_clip = p.clone();
+        main_clip.set_clip_rect(p.clip_rect().intersect(Rect::from_min_size(
+            pos2(text_left, rect.top() + 2.0),
+            vec2(main_w, rect.height() - 4.0),
+        )));
+        main_clip.galley(pos2(text_left, block_top), title_galley, title_col);
+
         let artist_rect = Rect::from_min_size(
-            pos2(text_left, rect.center().y + 3.0),
-            vec2(artist_galley.size().x.min(main_w), 16.0),
+            pos2(text_left, block_top + title_h + gap),
+            vec2(artist_galley.size().x.min(main_w), artist_h.max(15.0)),
         );
         let artist_resp = ui.interact(artist_rect, id.with("artist"), Sense::click());
         if artist_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        p.galley(
+        main_clip.galley(
             artist_rect.min,
             artist_galley,
             if artist_resp.hovered() {
@@ -776,21 +821,28 @@ fn track_row_inner(
             && show_album
         {
             let alb_x = text_left + main_w + 10.0;
-            let alb_galley = p.layout(
-                ellipsis(alb, 36),
+            let alb_galley = truncate_to_width(
+                p,
+                alb,
                 fonts::regular(12.5),
                 theme::text_dim(),
                 album_w,
             );
+            let alb_h = alb_galley.size().y;
             let alb_rect = Rect::from_min_size(
-                pos2(alb_x, rect.center().y - 8.0),
-                vec2(alb_galley.size().x.min(album_w), 18.0),
+                pos2(alb_x, rect.center().y - alb_h * 0.5),
+                vec2(alb_galley.size().x.min(album_w), alb_h.max(18.0)),
             );
             let alb_resp = ui.interact(alb_rect, id.with("album"), Sense::click());
             if alb_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            p.galley(
+            let mut alb_clip = p.clone();
+            alb_clip.set_clip_rect(p.clip_rect().intersect(Rect::from_min_size(
+                pos2(alb_x, rect.top() + 2.0),
+                vec2(album_w, rect.height() - 4.0),
+            )));
+            alb_clip.galley(
                 alb_rect.min,
                 alb_galley,
                 if alb_resp.hovered() {
@@ -1009,9 +1061,13 @@ pub fn ghost_icon_btn_colored(
 }
 
 pub fn link_label(ui: &mut Ui, text: &str, color: Color32, size: f32) -> Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), fonts::regular(size), color);
+    let max_w = ui.available_width();
+    let galley = if max_w > 24.0 && max_w.is_finite() {
+        truncate_to_width(ui.painter(), text, fonts::regular(size), color, max_w)
+    } else {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), fonts::regular(size), color)
+    };
     let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(0.0, 2.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let draw_col = if resp.hovered() { theme::text() } else { color };

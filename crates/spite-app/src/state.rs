@@ -25,7 +25,7 @@ pub enum ContextMenuTarget {
 pub struct ContextMenuState {
     pub pos: Pos2,
     pub target: ContextMenuTarget,
-    pub opened_pass: u64,
+    pub opened_frame: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +181,7 @@ pub struct UiState {
     pub mini_player: bool,
     pub mini_always_on_top: bool,
     pub saved_window_size: Option<Vec2>,
+    pub saved_window_maximized: bool,
 
     pub command_palette_open: bool,
     pub command_palette_query: String,
@@ -291,6 +292,7 @@ impl UiState {
             mini_player: false,
             mini_always_on_top: true,
             saved_window_size: None,
+            saved_window_maximized: false,
             command_palette_open: false,
             command_palette_query: String::new(),
             command_palette_selected: 0,
@@ -357,6 +359,7 @@ impl UiState {
         self.page_filter_open = false;
         self.page_filter_query.clear();
         self.page_filter_focus = false;
+        self.edit_playlist_open = false;
         self.context_menu = None;
         self.playlist_drag = None;
     }
@@ -370,7 +373,7 @@ impl UiState {
         self.context_menu = Some(ContextMenuState {
             pos,
             target,
-            opened_pass: ctx.cumulative_pass_nr(),
+            opened_frame: ctx.cumulative_frame_nr(),
         });
     }
 

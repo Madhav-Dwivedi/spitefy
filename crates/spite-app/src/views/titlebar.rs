@@ -305,9 +305,10 @@ pub fn right_gap(ctx: &egui::Context, row: Rect, normal: f32) -> f32 {
 }
 
 pub fn sync(ctx: &egui::Context, _full: bool) {
-    let _ = ctx;
     #[cfg(windows)]
-    frame::snap_forget();
+    frame::snap_forget(ctx);
+    #[cfg(not(windows))]
+    let _ = ctx;
 }
 
 pub fn drag_area_over_search(ui: &Ui, rect: Rect, id: &str) {
@@ -316,6 +317,13 @@ pub fn drag_area_over_search(ui: &Ui, rect: Rect, id: &str) {
 
 pub fn drag_area(ui: &Ui, rect: Rect, id: &str) {
     drag_area_with(ui, rect, id, false);
+}
+
+pub fn drag_area_no_maximize(ui: &Ui, rect: Rect, id: &str) {
+    if !shown(ui.ctx()) {
+        return;
+    }
+    let _ = drag_strip_with(ui, rect, id, false);
 }
 
 fn drag_area_with(ui: &Ui, rect: Rect, id: &str, avoid_search: bool) {
@@ -636,7 +644,7 @@ pub fn resize_edges(ctx: &egui::Context) {
         (Rect::from_min_max(pos2(r - EDGE, b - CORNER), pos2(r, b)), ResizeDirection::SouthEast, CursorIcon::ResizeSouthEast),
     ];
     egui::Area::new(Id::unique("resize-edges"))
-        .order(egui::Order::Tooltip)
+        .order(egui::Order::Foreground)
         .sense(Sense::hover())
         .fixed_pos(s.min)
         .show(ctx, |ui| {
@@ -689,6 +697,25 @@ fn strip(gl_vendor: Option<&str>, forced: Option<&str>, windhawk: bool, fix: Opt
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaAction {
+    PlayPause,
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Prev,
+    NavBack,
+    NavForward,
+}
+
+static MEDIA_QUEUE: parking_lot::Mutex<Vec<MediaAction>> = parking_lot::Mutex::new(Vec::new());
+
+pub fn drain_media_actions() -> Vec<MediaAction> {
+    let mut q = MEDIA_QUEUE.lock();
+    std::mem::take(&mut *q)
+}
+
 #[cfg(windows)]
 mod frame {
     use std::sync::Mutex;
@@ -706,14 +733,14 @@ mod frame {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
     };
-    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_STYLE, GetClientRect, GetWindowLongW, GetWindowRect, HTMAXBUTTON, IsZoomed,
         MINMAXINFO, NCCALCSIZE_PARAMS, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WINDOWPOS, WM_CANCELMODE,
         WM_CAPTURECHANGED, WM_DPICHANGED, WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_NCACTIVATE,
-        WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-        WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCPAINT, WM_SIZE, WM_STYLECHANGING,
+        WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+        WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCPAINT, WM_SIZE, WM_STYLECHANGING,
         WM_WINDOWPOSCHANGING, WS_CAPTION, WS_SYSMENU,
     };
     use windows::core::w;
@@ -764,15 +791,17 @@ mod frame {
                 log::warn!("title bar: couldn't subclass the window");
                 return;
             }
-            let _ = DwmExtendFrameIntoClientArea(
-                hwnd,
-                &MARGINS {
-                    cxLeftWidth: 0,
-                    cxRightWidth: 0,
-                    cyTopHeight: 0,
-                    cyBottomHeight: 1,
-                },
-            );
+            if !win_backdrop::shows() {
+                let _ = DwmExtendFrameIntoClientArea(
+                    hwnd,
+                    &MARGINS {
+                        cxLeftWidth: 0,
+                        cxRightWidth: 0,
+                        cyTopHeight: 0,
+                        cyBottomHeight: 1,
+                    },
+                );
+            }
             if style != 0 {
                 SetWindowLongW(hwnd, GWL_STYLE, GetWindowLongW(hwnd, GWL_STYLE) & !(style as i32));
             }
@@ -788,8 +817,9 @@ mod frame {
         }
     }
 
-    pub fn snap_forget() {
-        let mut s = SNAP.lock().unwrap();
+    pub fn snap_forget(ctx: &egui::Context) {
+        let mut s = SNAP.lock().unwrap_or_else(|e| e.into_inner());
+        s.ctx.get_or_insert_with(|| ctx.clone());
         s.rect = None;
         if !std::mem::take(&mut s.drawn) {
             (s.hovered, s.down, s.clicked) = (false, false, false);
@@ -803,7 +833,7 @@ mod frame {
         let ctx = ui.ctx();
         let ppp = ctx.pixels_per_point();
         let px = |v: f32| (v * ppp).ceil() as i32;
-        let mut s = SNAP.lock().unwrap();
+        let mut s = SNAP.lock().unwrap_or_else(|e| e.into_inner());
         s.ctx.get_or_insert_with(|| ctx.clone());
         if !ctx.memory(|m| m.allows_interaction(ui.layer_id())) {
             s.clicked = false;
@@ -825,7 +855,7 @@ mod frame {
 
     fn snap_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         let on_button = wparam.0 == HTMAXBUTTON as usize;
-        let mut s = SNAP.lock().unwrap();
+        let mut s = SNAP.lock().unwrap_or_else(|e| e.into_inner());
         let before = (s.hovered, s.down);
         let result = match msg {
             WM_NCHITTEST => {
@@ -922,6 +952,32 @@ mod frame {
         _: usize,
     ) -> LRESULT {
         unsafe {
+            if msg == WM_NCDESTROY {
+                let _ = RemoveWindowSubclass(hwnd, Some(proc), 1);
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+            const WM_APPCOMMAND: u32 = 0x0319;
+            if msg == WM_APPCOMMAND {
+                let cmd = ((lparam.0 as usize) >> 16) & 0x0FFF;
+                let action = match cmd {
+                    14 => Some(super::MediaAction::PlayPause),
+                    46 => Some(super::MediaAction::Play),
+                    47 => Some(super::MediaAction::Pause),
+                    13 => Some(super::MediaAction::Stop),
+                    11 => Some(super::MediaAction::Next),
+                    12 => Some(super::MediaAction::Prev),
+                    1 => Some(super::MediaAction::NavBack),
+                    2 => Some(super::MediaAction::NavForward),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    super::MEDIA_QUEUE.lock().push(action);
+                    if let Some(ctx) = &SNAP.lock().unwrap_or_else(|e| e.into_inner()).ctx {
+                        ctx.request_repaint();
+                    }
+                    return LRESULT(1);
+                }
+            }
             if SNAP_LAYOUTS.load(Ordering::Relaxed)
                 && let Some(result) = snap_message(hwnd, msg, wparam, lparam)
             {

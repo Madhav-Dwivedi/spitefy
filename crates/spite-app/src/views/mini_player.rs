@@ -1,5 +1,7 @@
 //! Compact floating Mini Player mode (Ctrl+M) with always-on-top pin and smooth expand back to full window.
 
+use std::time::Duration;
+
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Layout, Rect, Sense, Stroke, StrokeKind, Ui,
     ViewportCommand, WindowLevel, pos2, vec2,
@@ -9,6 +11,7 @@ use spite_core::PlaybackStatus;
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
 use crate::fonts::{self, icon};
+use crate::preset::{self, PageBg};
 use crate::shader::Background;
 use crate::state::UiState;
 use crate::theme;
@@ -19,13 +22,24 @@ pub const MINI_MIN_SIZE: egui::Vec2 = vec2(320.0, 136.0);
 
 pub fn toggle(ctx: &egui::Context, state: &mut UiState) {
     if !state.mini_player {
-        state.saved_window_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+        let (was_max, inner_sz) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.maximized.unwrap_or(false),
+                vp.inner_rect.map(|r| r.size()),
+            )
+        });
+        state.saved_window_maximized = was_max;
+        if !was_max {
+            state.saved_window_size = inner_sz;
+        }
         state.now_playing_open = false;
         state.command_palette_open = false;
         state.settings_overlay_open = false;
         state.page_filter_open = false;
         state.context_menu = None;
         state.mini_player = true;
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(MINI_MIN_SIZE));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(MINI_SIZE));
@@ -41,6 +55,9 @@ pub fn toggle(ctx: &egui::Context, state: &mut UiState) {
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(
             state.saved_window_size.unwrap_or(vec2(1240.0, 800.0)),
         ));
+        if state.saved_window_maximized {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+        }
     }
 }
 
@@ -62,14 +79,21 @@ pub fn draw(
         StrokeKind::Inside,
     );
 
-    // Drag anywhere on empty backdrop to reposition mini player
-    titlebar::drag_area(ui, rect, "mini_player_drag");
+    // Drag anywhere on empty backdrop to reposition mini player (never maximize on double-click)
+    titlebar::drag_area_no_maximize(ui, rect, "mini_player_drag");
 
     let inner = rect.shrink2(vec2(14.0, 12.0));
     let mut content = ui.new_child(egui::UiBuilder::new().max_rect(inner));
     let (pos_ms, duration_ms, is_playing) = state.playback_progress();
-    if is_playing {
-        ui.ctx().request_repaint();
+    let active_p = preset::active();
+    let animated_bg = bg.is_crossfading()
+        || (active_p.app.page_bg == PageBg::Same
+            && state.app.settings.bg_speed > 0.0
+            && active_p.background.speed > 0.0);
+    if animated_bg {
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    } else if is_playing {
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
 
     let scrubber_h = 22.0;
@@ -116,82 +140,95 @@ pub fn draw(
                 |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     // Title + compact window chrome controls
-                    ui.horizontal(|ui| {
-                        let title = state
-                            .app
-                            .playback
-                            .current_track
-                            .as_ref()
-                            .map(|t| t.name.as_str())
-                            .unwrap_or("Nothing playing");
-                        let text_w = (right_w - 84.0).max(80.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(text_w, 22.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.add(
-                                    egui::Label::new(fonts::rich_bold(
-                                        widgets::ellipsis(title, 24),
-                                        14.5,
-                                        theme::text(),
-                                    ))
-                                    .selectable(false),
-                                );
-                            },
-                        );
+                    let title_row_w = right_w;
+                    let btns_w = 80.0;
+                    let text_w = (title_row_w - btns_w - 6.0).max(60.0);
+                    let (row_rect, _) = ui.allocate_exact_size(vec2(title_row_w, 24.0), Sense::hover());
+                    let title = state
+                        .app
+                        .playback
+                        .current_track
+                        .as_ref()
+                        .map(|t| t.name.as_str())
+                        .unwrap_or("Nothing playing");
+                    let t_rect = Rect::from_min_size(row_rect.min, vec2(text_w, 24.0));
+                    let mut t_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(t_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    t_ui.set_clip_rect(ui.clip_rect().intersect(t_rect));
+                    let t_gal = widgets::truncate_to_width(
+                        t_ui.painter(),
+                        title,
+                        fonts::bold(14.0),
+                        theme::text(),
+                        text_w,
+                    );
+                    let (gr, _) = t_ui.allocate_exact_size(
+                        vec2(t_gal.size().x.min(text_w), t_gal.size().y),
+                        Sense::hover(),
+                    );
+                    t_ui.painter().galley(gr.min, t_gal, theme::text());
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            if widgets::ghost_icon_btn(ui, icon::X, 13.5, 24.0, "Close").clicked() {
-                                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-                            }
-                            if widgets::ghost_icon_btn(
-                                ui,
-                                icon::EXPAND,
-                                13.5,
-                                24.0,
-                                "Expand to full window (Ctrl+M)",
-                            )
-                            .clicked()
-                            {
-                                toggle(ui.ctx(), state);
-                            }
-                            let pin_glyph = if state.mini_always_on_top {
-                                icon::PIN
+                    let b_rect = Rect::from_min_max(
+                        pos2((row_rect.right() - btns_w).max(t_rect.right() + 4.0), row_rect.top()),
+                        row_rect.max,
+                    );
+                    let mut b_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(b_rect)
+                            .layout(Layout::right_to_left(Align::Center)),
+                    );
+                    b_ui.spacing_mut().item_spacing.x = 2.0;
+                    if widgets::ghost_icon_btn(&mut b_ui, icon::X, 13.5, 24.0, "Close").clicked() {
+                        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                    }
+                    if widgets::ghost_icon_btn(
+                        &mut b_ui,
+                        icon::EXPAND,
+                        13.5,
+                        24.0,
+                        "Expand to full window (Ctrl+M)",
+                    )
+                    .clicked()
+                    {
+                        toggle(ui.ctx(), state);
+                    }
+                    let pin_glyph = if state.mini_always_on_top {
+                        icon::PIN
+                    } else {
+                        icon::PIN_OFF
+                    };
+                    let pin_col = if state.mini_always_on_top {
+                        accent
+                    } else {
+                        theme::text_dim()
+                    };
+                    if widgets::ghost_icon_btn_colored(
+                        &mut b_ui,
+                        pin_glyph,
+                        13.5,
+                        24.0,
+                        pin_col,
+                        theme::text(),
+                        if state.mini_always_on_top {
+                            "Unpin from top"
+                        } else {
+                            "Pin always on top"
+                        },
+                    )
+                    .clicked()
+                    {
+                        state.mini_always_on_top = !state.mini_always_on_top;
+                        ui.ctx().send_viewport_cmd(ViewportCommand::WindowLevel(
+                            if state.mini_always_on_top {
+                                WindowLevel::AlwaysOnTop
                             } else {
-                                icon::PIN_OFF
-                            };
-                            let pin_col = if state.mini_always_on_top {
-                                accent
-                            } else {
-                                theme::text_dim()
-                            };
-                            if widgets::ghost_icon_btn_colored(
-                                ui,
-                                pin_glyph,
-                                13.5,
-                                24.0,
-                                pin_col,
-                                theme::text(),
-                                if state.mini_always_on_top {
-                                    "Unpin from top"
-                                } else {
-                                    "Pin always on top"
-                                },
-                            )
-                            .clicked()
-                            {
-                                state.mini_always_on_top = !state.mini_always_on_top;
-                                ui.ctx().send_viewport_cmd(ViewportCommand::WindowLevel(
-                                    if state.mini_always_on_top {
-                                        WindowLevel::AlwaysOnTop
-                                    } else {
-                                        WindowLevel::Normal
-                                    },
-                                ));
-                            }
-                        });
-                    });
+                                WindowLevel::Normal
+                            },
+                        ));
+                    }
 
                     // Artist subtitle
                     let artist = state

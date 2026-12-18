@@ -33,6 +33,7 @@ pub fn effective_floating(state: &UiState) -> bool {
     match state.app.settings.player_bar_mode.trim().to_ascii_lowercase().as_str() {
         "floating" => true,
         "docked" => false,
+        "theme" => preset::active().chrome.player_bar == PlayerBar::Floating,
         _ => preset::active().chrome.player_bar == PlayerBar::Floating || state.app.settings.floating_player_bar,
     }
 }
@@ -100,18 +101,36 @@ pub fn draw(
         );
     }
 
+    let no_glass_fallback = app.glass.bar.is_some() && !shader::glass_ready();
     let bg_col = if !ch.bar_color.is_empty() && !theme::light() {
         let base = preset::paint(&ch.bar_color, accent);
-        let alpha = if on_now_playing {
+        let raw_alpha = if on_now_playing {
             ch.bar_np_alpha.unwrap_or(app.bar_alpha)
         } else {
             app.bar_alpha
         };
+        let alpha = if no_glass_fallback {
+            raw_alpha.max(0.86)
+        } else {
+            raw_alpha
+        };
         theme::with_alpha(base, alpha)
     } else if floating {
-        theme::panel(if theme::light() { 0.88 } else { 0.72 })
+        theme::panel(if theme::light() {
+            0.90
+        } else if no_glass_fallback {
+            0.86
+        } else {
+            0.74
+        })
     } else {
-        theme::panel(if theme::light() { 0.92 } else { 0.82 })
+        theme::panel(if theme::light() {
+            0.94
+        } else if no_glass_fallback {
+            0.88
+        } else {
+            0.82
+        })
     };
     painter.rect_filled(bar_rect, bar_r, bg_col);
 
@@ -199,90 +218,141 @@ pub fn draw(
         content_rect = content_rect.with_max_y(bar_rect.bottom() - 10.0);
     }
 
-    let mut content = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(content_rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    let total_w = content_rect.width();
+    let total_w = content_rect.width().max(320.0);
+    let show_vol = !ch.hide_volume && total_w >= 760.0;
+    let base_right_w: f32 = if show_vol { 276.0 } else { 166.0 };
+    let allow_time = total_w >= 960.0;
 
     match ch.bar_layout {
         BarLayout::SongLeft => {
-            let side_w = (total_w * 0.30).clamp(180.0, 340.0);
-            let mid_w = (total_w - side_w * 2.0).max(200.0);
+            let show_time = allow_time
+                && ch.time_at == TimeAt::Right
+                && ch.progress_at != ProgressAt::AboveTransport;
+            let right_w = (base_right_w + if show_time { 94.0 } else { 0.0 }).min(total_w * 0.38);
+            let mid_w = if ch.progress_at == ProgressAt::AboveTransport {
+                (total_w * 0.34).clamp(240.0, 460.0)
+            } else {
+                210.0
+            };
+            let side_max = ((total_w - mid_w) * 0.5 - 10.0).max(160.0);
 
-            content.allocate_ui_with_layout(
-                vec2(side_w, content_rect.height()),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    draw_track_block(ui, state, covers, accent, side_w, reqs);
-                },
+            let (left_rect, mid_rect, right_rect) = if right_w <= side_max {
+                let mid_x0 = content_rect.center().x - mid_w * 0.5;
+                (
+                    Rect::from_min_max(content_rect.min, pos2(mid_x0 - 10.0, content_rect.bottom())),
+                    Rect::from_min_max(
+                        pos2(mid_x0, content_rect.top()),
+                        pos2(mid_x0 + mid_w, content_rect.bottom()),
+                    ),
+                    Rect::from_min_max(
+                        pos2(mid_x0 + mid_w + 10.0, content_rect.top()),
+                        content_rect.max,
+                    ),
+                )
+            } else {
+                let r_x0 = content_rect.right() - right_w;
+                let m_x0 = (r_x0 - 8.0 - mid_w).max(content_rect.left() + 120.0);
+                (
+                    Rect::from_min_max(content_rect.min, pos2((m_x0 - 8.0).max(content_rect.left() + 80.0), content_rect.bottom())),
+                    Rect::from_min_max(pos2(m_x0, content_rect.top()), pos2(r_x0 - 8.0, content_rect.bottom())),
+                    Rect::from_min_max(pos2(r_x0, content_rect.top()), content_rect.max),
+                )
+            };
+
+            let mut left_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(left_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            left_ui.set_clip_rect(ui.clip_rect().intersect(left_rect));
+            draw_track_block(&mut left_ui, state, covers, accent, left_rect.width(), reqs);
+
+            let mut mid_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(mid_rect)
+                    .layout(Layout::top_down(Align::Center)),
+            );
+            mid_ui.set_clip_rect(ui.clip_rect().intersect(mid_rect));
+            draw_transport_center(
+                &mut mid_ui,
+                state,
+                accent,
+                is_playing,
+                pos_ms,
+                duration_ms,
+                mid_rect.width(),
+                ch,
+                prog_track_col,
+                prog_fill_col,
+                thumb_px,
+                reqs,
             );
 
-            content.allocate_ui_with_layout(
-                vec2(mid_w, content_rect.height()),
-                Layout::top_down(Align::Center),
-                |ui| {
-                    draw_transport_center(
-                        ui,
-                        state,
-                        accent,
-                        is_playing,
-                        pos_ms,
-                        duration_ms,
-                        mid_w,
-                        ch,
-                        prog_track_col,
-                        prog_fill_col,
-                        thumb_px,
-                        reqs,
-                    );
-                },
+            let mut right_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(right_rect)
+                    .layout(Layout::right_to_left(Align::Center)),
             );
-
-            content.allocate_ui_with_layout(
-                vec2(side_w, content_rect.height()),
-                Layout::right_to_left(Align::Center),
-                |ui| {
-                    draw_right_actions(
-                        ui,
-                        state,
-                        accent,
-                        pos_ms,
-                        duration_ms,
-                        ch.time_at == TimeAt::Right && ch.progress_at != ProgressAt::AboveTransport,
-                        reqs,
-                    );
-                },
+            right_ui.set_clip_rect(ui.clip_rect().intersect(right_rect));
+            draw_right_actions(
+                &mut right_ui,
+                state,
+                accent,
+                pos_ms,
+                duration_ms,
+                show_time,
+                show_vol,
+                reqs,
             );
         }
         BarLayout::SongMiddle => {
-            let left_w = (total_w * 0.27).clamp(160.0, 280.0);
-            let right_w = (total_w * 0.27).clamp(160.0, 280.0);
-            let mid_w = (total_w - left_w - right_w).max(200.0);
-
-            content.allocate_ui_with_layout(
-                vec2(left_w, content_rect.height()),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    draw_transport_buttons(ui, state, accent, is_playing, ch, reqs);
-                },
+            let left_w = 204.0_f32.min(total_w * 0.28);
+            let show_time = allow_time && total_w >= 980.0;
+            let right_w = (base_right_w + if show_time { 94.0 } else { 0.0 }).min(total_w * 0.42);
+            let left_rect = Rect::from_min_max(
+                content_rect.min,
+                pos2(content_rect.left() + left_w, content_rect.bottom()),
+            );
+            let right_rect = Rect::from_min_max(
+                pos2(content_rect.right() - right_w, content_rect.top()),
+                content_rect.max,
+            );
+            let mid_rect = Rect::from_min_max(
+                pos2((left_rect.right() + 12.0).min(right_rect.left() - 80.0), content_rect.top()),
+                pos2((right_rect.left() - 12.0).max(left_rect.right() + 12.0), content_rect.bottom()),
             );
 
-            content.allocate_ui_with_layout(
-                vec2(mid_w, content_rect.height()),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    draw_track_block(ui, state, covers, accent, mid_w, reqs);
-                },
+            let mut left_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(left_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
             );
+            left_ui.set_clip_rect(ui.clip_rect().intersect(left_rect));
+            draw_transport_buttons(&mut left_ui, state, accent, is_playing, ch, reqs);
 
-            content.allocate_ui_with_layout(
-                vec2(right_w, content_rect.height()),
-                Layout::right_to_left(Align::Center),
-                |ui| {
-                    draw_right_actions(ui, state, accent, pos_ms, duration_ms, true, reqs);
-                },
+            let mut mid_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(mid_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            mid_ui.set_clip_rect(ui.clip_rect().intersect(mid_rect));
+            draw_track_block(&mut mid_ui, state, covers, accent, mid_rect.width(), reqs);
+
+            let mut right_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(right_rect)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            right_ui.set_clip_rect(ui.clip_rect().intersect(right_rect));
+            draw_right_actions(
+                &mut right_ui,
+                state,
+                accent,
+                pos_ms,
+                duration_ms,
+                show_time,
+                show_vol,
+                reqs,
             );
         }
     }
@@ -352,56 +422,58 @@ fn draw_track_block(
     }
 
     ui.add_space(10.0);
-    let info_w = (max_w - thumb_sz - 54.0).max(70.0);
-    ui.allocate_ui_with_layout(
-        vec2(info_w, 44.0),
-        Layout::top_down(Align::LEFT),
-        |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            let title_resp = ui.add(
-                egui::Label::new(fonts::rich_weighted(
-                    widgets::ellipsis(&track.name, 34),
-                    ch.bar_title_weight,
-                    ch.bar_title_px,
-                    theme::text(),
-                ))
-                .sense(Sense::click())
-                .selectable(false),
-            );
-            if title_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if title_resp.clicked() {
-                state.now_playing_open = !state.now_playing_open;
-                if state.now_playing_open {
-                    state.np_opened_at = ui.input(|i| i.time);
-                }
-            }
-
-            let artist_col = theme::with_alpha(theme::text_dim(), ch.bar_byline_alpha);
-            if let Some(aid) = track.artist_ids.first().filter(|s| !s.is_empty()) {
-                if widgets::link_label(
-                    ui,
-                    &widgets::ellipsis(&track.artist_line(), 34),
-                    artist_col,
-                    ch.bar_byline_px,
-                )
-                .clicked()
-                {
-                    state.now_playing_open = false;
-                    state.loading_detail = true;
-                    state.navigate(Route::Artist(aid.clone()));
-                    reqs.push(UiRequest::LoadArtist(aid.clone()));
-                }
-            } else {
-                ui.label(fonts::rich_regular(
-                    widgets::ellipsis(&track.artist_line(), 34),
-                    ch.bar_byline_px,
-                    artist_col,
-                ));
-            }
-        },
+    let heart_w = if track.id.is_empty() { 0.0 } else { 36.0 };
+    let info_w = (max_w - thumb_sz - 14.0 - heart_w).max(56.0);
+    let (info_rect, _) = ui.allocate_exact_size(vec2(info_w, 44.0), Sense::hover());
+    let mut info_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(info_rect)
+            .layout(Layout::top_down(Align::LEFT)),
     );
+    info_ui.set_clip_rect(ui.clip_rect().intersect(info_rect));
+    info_ui.spacing_mut().item_spacing.y = 2.0;
+
+    let title_font = fonts::weighted(ch.bar_title_weight, ch.bar_title_px);
+    let title_galley =
+        widgets::truncate_to_width(info_ui.painter(), &track.name, title_font, theme::text(), info_w);
+    let (t_rect, title_resp) =
+        info_ui.allocate_exact_size(vec2(title_galley.size().x.min(info_w), title_galley.size().y.max(18.0)), Sense::click());
+    if info_ui.is_rect_visible(t_rect) {
+        info_ui.painter().galley(t_rect.min, title_galley, theme::text());
+    }
+    if title_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if title_resp.clicked() {
+        state.now_playing_open = !state.now_playing_open;
+        if state.now_playing_open {
+            state.np_opened_at = ui.input(|i| i.time);
+        }
+    }
+
+    let artist_text = track.artist_line();
+    let artist_col = theme::with_alpha(theme::text_dim(), ch.bar_byline_alpha);
+    if let Some(aid) = track.artist_ids.first().filter(|s| !s.is_empty()) {
+        if widgets::link_label(&mut info_ui, &artist_text, artist_col, ch.bar_byline_px).clicked() {
+            state.now_playing_open = false;
+            state.loading_detail = true;
+            state.navigate(Route::Artist(aid.clone()));
+            reqs.push(UiRequest::LoadArtist(aid.clone()));
+        }
+    } else {
+        let art_galley = widgets::truncate_to_width(
+            info_ui.painter(),
+            &artist_text,
+            fonts::regular(ch.bar_byline_px),
+            artist_col,
+            info_w,
+        );
+        let (a_rect, _) =
+            info_ui.allocate_exact_size(vec2(art_galley.size().x.min(info_w), art_galley.size().y), Sense::hover());
+        if info_ui.is_rect_visible(a_rect) {
+            info_ui.painter().galley(a_rect.min, art_galley, artist_col);
+        }
+    }
 
     if !track.id.is_empty() {
         let saved = state.saved_track_ids.contains(&track.id);
@@ -573,6 +645,7 @@ fn draw_transport_buttons(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_right_actions(
     ui: &mut Ui,
     state: &mut UiState,
@@ -580,6 +653,7 @@ fn draw_right_actions(
     pos_ms: u32,
     duration_ms: u32,
     show_time: bool,
+    show_vol: bool,
     reqs: &mut Vec<UiRequest>,
 ) {
     ui.spacing_mut().item_spacing.x = 4.0;
@@ -623,7 +697,7 @@ fn draw_right_actions(
     }
 
     // Volume slider + mute toggle
-    if !preset::active().chrome.hide_volume {
+    if show_vol {
         let vol = state.app.playback.volume;
         let (sl_rect, sl_resp) = ui.allocate_exact_size(vec2(76.0, 20.0), Sense::click_and_drag());
         let drag_id = sl_resp.id.with("drag_v");
@@ -777,7 +851,10 @@ fn paint_hover_time_tip(ui: &Ui, scrub: &widgets::ScrubberResult) {
             pos2(hx.clamp(scrub.rect.left() + 24.0, scrub.rect.right() - 24.0), scrub.rect.top() - 16.0),
             vec2(46.0, 20.0),
         );
-        let p = ui.painter();
+        let p = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::unique("player_bar_scrub_tip"),
+        ));
         p.rect_filled(tip_rect, CornerRadius::same(6), theme::menu_fill_solid());
         p.rect_stroke(
             tip_rect,

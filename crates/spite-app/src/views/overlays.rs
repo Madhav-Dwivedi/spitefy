@@ -60,9 +60,10 @@ pub fn draw_command_palette(
     let screen = ctx.content_rect();
     let mut close = false;
 
-    // Dimmed backdrop scrim
+    // Dimmed backdrop scrim (stays below modal on Order::Middle)
     egui::Area::new(Id::unique("cmd_palette_scrim"))
-        .order(Order::Foreground)
+        .order(Order::Middle)
+        .movable(false)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let resp = ui.allocate_rect(screen, Sense::click());
@@ -73,39 +74,19 @@ pub fn draw_command_palette(
             }
         });
 
-    let entries = build_palette_entries(state);
-    if entries.is_empty() {
-        state.command_palette_selected = 0;
-    } else if state.command_palette_selected >= entries.len() {
-        state.command_palette_selected = entries.len() - 1;
-    }
-
-    let arrow_down = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown));
-    let arrow_up = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp));
-    if !entries.is_empty() {
-        if arrow_down {
-            state.command_palette_selected = (state.command_palette_selected + 1) % entries.len();
-        } else if arrow_up {
-            state.command_palette_selected = if state.command_palette_selected == 0 {
-                entries.len() - 1
-            } else {
-                state.command_palette_selected - 1
-            };
-        }
-    }
-
-    let enter_pressed = ctx.input(|i| i.key_pressed(Key::Enter));
     let mut chosen_action: Option<PaletteAction> = None;
-
     let modal_w = (screen.width() - 48.0).clamp(320.0, 580.0);
     let modal_pos = pos2(screen.center().x - modal_w * 0.5, screen.top() + 86.0);
     let app = &preset::active().app;
+    let last_h_id = Id::unique("cmd_palette_last_h");
+    let last_h = ctx.data(|d| d.get_temp::<f32>(last_h_id).unwrap_or(280.0));
 
-    egui::Area::new(Id::unique("cmd_palette_modal"))
+    let area_resp = egui::Area::new(Id::unique("cmd_palette_modal"))
         .order(Order::Foreground)
+        .movable(false)
         .fixed_pos(modal_pos)
         .show(ctx, |ui| {
-            let glass_rect = Rect::from_min_size(modal_pos, vec2(modal_w, 420.0));
+            let glass_rect = Rect::from_min_size(modal_pos, vec2(modal_w, last_h));
             if let Some(glass) = app.glass.menu
                 && shader::glass_ready()
             {
@@ -156,6 +137,32 @@ pub fn draw_command_palette(
                             theme::status_pill(ui, "Esc", theme::text_faint());
                         });
                     });
+
+                    // Build entries AFTER TextEdit updates query so Enter uses fresh results
+                    let entries = build_palette_entries(state);
+                    if entries.is_empty() {
+                        state.command_palette_selected = 0;
+                    } else if state.command_palette_selected >= entries.len() {
+                        state.command_palette_selected = entries.len() - 1;
+                    }
+
+                    let arrow_down =
+                        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown));
+                    let arrow_up =
+                        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp));
+                    if !entries.is_empty() {
+                        if arrow_down {
+                            state.command_palette_selected =
+                                (state.command_palette_selected + 1) % entries.len();
+                        } else if arrow_up {
+                            state.command_palette_selected = if state.command_palette_selected == 0 {
+                                entries.len() - 1
+                            } else {
+                                state.command_palette_selected - 1
+                            };
+                        }
+                    }
+                    let enter_pressed = ctx.input(|i| i.key_pressed(Key::Enter));
 
                     ui.add_space(8.0);
                     ui.painter().hline(
@@ -214,28 +221,45 @@ pub fn draw_command_palette(
                                         );
 
                                         let text_x = rect.left() + 38.0;
-                                        let title_y = if entry.subtitle.is_empty() {
-                                            rect.center().y
+                                        let badge_reserve = 78.0;
+                                        let row_text_w = (rect.right() - text_x - badge_reserve).max(80.0);
+                                        let title_font = if selected {
+                                            fonts::semibold(13.5)
                                         } else {
-                                            rect.center().y - 8.0
+                                            fonts::regular(13.5)
                                         };
-                                        p.text(
-                                            pos2(text_x, title_y),
-                                            egui::Align2::LEFT_CENTER,
-                                            widgets::ellipsis(&entry.title, 48),
-                                            if selected {
-                                                fonts::semibold(13.5)
-                                            } else {
-                                                fonts::regular(13.5)
-                                            },
+                                        let t_gal = widgets::truncate_to_width(
+                                            p,
+                                            &entry.title,
+                                            title_font,
                                             theme::text(),
+                                            row_text_w,
                                         );
-                                        if !entry.subtitle.is_empty() {
-                                            p.text(
-                                                pos2(text_x, rect.center().y + 9.0),
-                                                egui::Align2::LEFT_CENTER,
-                                                widgets::ellipsis(&entry.subtitle, 54),
+                                        let mut row_clip = p.clone();
+                                        row_clip.set_clip_rect(p.clip_rect().intersect(Rect::from_min_size(
+                                            pos2(text_x, rect.top() + 2.0),
+                                            vec2(row_text_w, rect.height() - 4.0),
+                                        )));
+                                        if entry.subtitle.is_empty() {
+                                            row_clip.galley(
+                                                pos2(text_x, rect.center().y - t_gal.size().y * 0.5),
+                                                t_gal,
+                                                theme::text(),
+                                            );
+                                        } else {
+                                            let s_gal = widgets::truncate_to_width(
+                                                p,
+                                                &entry.subtitle,
                                                 fonts::regular(11.5),
+                                                theme::text_dim(),
+                                                row_text_w,
+                                            );
+                                            let top = rect.center().y - (t_gal.size().y + 2.0 + s_gal.size().y) * 0.5;
+                                            let t_h = t_gal.size().y;
+                                            row_clip.galley(pos2(text_x, top), t_gal, theme::text());
+                                            row_clip.galley(
+                                                pos2(text_x, top + t_h + 2.0),
+                                                s_gal,
                                                 theme::text_dim(),
                                             );
                                         }
@@ -255,12 +279,14 @@ pub fn draw_command_palette(
                                 }
                             });
                     }
+
+                    if chosen_action.is_none() && enter_pressed && !entries.is_empty() {
+                        chosen_action = Some(entries[state.command_palette_selected].action.clone());
+                    }
                 });
         });
 
-    if chosen_action.is_none() && enter_pressed && !entries.is_empty() {
-        chosen_action = Some(entries[state.command_palette_selected].action.clone());
-    }
+    ctx.data_mut(|d| d.insert_temp(last_h_id, area_resp.response.rect.height().max(80.0)));
 
     if let Some(action) = chosen_action {
         execute_palette_action(ctx, state, action, reqs);
@@ -619,9 +645,15 @@ pub fn draw_page_filter_bar(ctx: &egui::Context, state: &mut UiState, accent: Co
         return;
     }
 
+    let x_off = if state.drawer_open {
+        -(super::drawer::DRAWER_W + 20.0)
+    } else {
+        -28.0
+    };
     egui::Area::new(Id::unique("spite_page_filter"))
         .order(Order::Foreground)
-        .anchor(egui::Align2::RIGHT_TOP, vec2(-28.0, titlebar::HEIGHT + 8.0))
+        .movable(false)
+        .anchor(egui::Align2::RIGHT_TOP, vec2(x_off, titlebar::HEIGHT + 8.0))
         .show(ctx, |ui| {
             widgets::popover_frame(&ctx.global_style())
                 .inner_margin(Margin::symmetric(10, 6))
@@ -671,7 +703,8 @@ pub fn draw_settings_overlay(
     let mut close = false;
 
     egui::Area::new(Id::unique("settings_overlay_scrim"))
-        .order(Order::Foreground)
+        .order(Order::Middle)
+        .movable(false)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let resp = ui.allocate_rect(screen, Sense::click());
@@ -689,6 +722,7 @@ pub fn draw_settings_overlay(
 
     egui::Area::new(Id::unique("settings_overlay_modal"))
         .order(Order::Foreground)
+        .movable(false)
         .fixed_pos(modal_rect.min)
         .show(ctx, |ui| {
             ui.set_clip_rect(modal_rect);
@@ -745,6 +779,7 @@ pub fn draw_settings_overlay(
 
                     ScrollArea::vertical()
                         .id_salt("settings_overlay_scroll")
+                        .max_height((modal_h - 92.0).max(160.0))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());

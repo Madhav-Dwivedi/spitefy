@@ -48,7 +48,7 @@ float hash(vec3 p) {
 }
 
 void main() {
-  vec2 uv = (v_uv - 0.5) / u_scale + 0.5;
+  vec2 uv = (v_uv - 0.5) / max(u_scale, 0.05) + 0.5;
   if (u_rotate != 0.0) {
     float s = sin(u_rotate), k = cos(u_rotate);
     uv = mat2(k, s, -s, k) * (uv - 0.5) + 0.5;
@@ -64,6 +64,7 @@ void main() {
   color = (color - 0.5) * u_contrast + 0.5;
   color *= u_dim;
   color += (hash(vec3(floor(v_uv * u_resolution), floor(u_time * 30.0))) - 0.5) * u_dither;
+  color = clamp(color, 0.0, 1.0);
   FRAG = vec4(color * u_alpha, u_alpha);
 }
 "#;
@@ -73,6 +74,7 @@ uniform float u_time;
 uniform float u_intensity;
 uniform float u_scale;
 uniform float u_rotate;
+uniform float u_grid;
 OUT vec2 v_uv;
 OUT vec2 v_warp;
 
@@ -102,14 +104,15 @@ float snoise(vec2 v) {
 }
 
 void main() {
+  int g = max(int(u_grid + 0.5), 1);
   int k = gl_VertexID % 6;
   int q = gl_VertexID / 6;
   vec2 corner = vec2(float(k == 1 || k == 4 || k == 5), float(k == 2 || k == 3 || k == 5));
-  vec2 p = (vec2(float(q % GRID), float(q / GRID)) + corner) / float(GRID);
+  vec2 p = (vec2(float(q % g), float(q / g)) + corner) / float(g);
   v_uv = vec2(p.x, 1.0 - p.y);
   v_warp = vec2(0.0);
   if (u_intensity != 0.0) {
-    vec2 uv = (v_uv - 0.5) / u_scale + 0.5;
+    vec2 uv = (v_uv - 0.5) / max(u_scale, 0.05) + 0.5;
     if (u_rotate != 0.0) {
       float s = sin(u_rotate), c = cos(u_rotate);
       uv = mat2(c, s, -s, c) * (uv - 0.5) + 0.5;
@@ -139,6 +142,10 @@ struct U {
   dither: f32,
   rotate: f32,
   alpha: f32,
+  grid: u32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tex_a: texture_2d<f32>;
@@ -180,15 +187,16 @@ fn snoise(v: vec2<f32>) -> f32 {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VOut {
+  let g = max(u.grid, 1u);
   let k = vi % 6u;
   let q = vi / 6u;
   let corner = vec2<f32>(f32(k == 1u || k == 4u || k == 5u), f32(k == 2u || k == 3u || k == 5u));
-  let p = (vec2<f32>(f32(q % GRID), f32(q / GRID)) + corner) / f32(GRID);
+  let p = (vec2<f32>(f32(q % g), f32(q / g)) + corner) / f32(g);
   var o: VOut;
   o.uv = vec2<f32>(p.x, 1.0 - p.y);
   o.warp = vec2<f32>(0.0);
   if (u.intensity != 0.0) {
-    var uv = (o.uv - 0.5) / u.scale + 0.5;
+    var uv = (o.uv - 0.5) / max(u.scale, 0.05) + 0.5;
     if (u.rotate != 0.0) {
       let s = sin(u.rotate);
       let c = cos(u.rotate);
@@ -214,7 +222,7 @@ fn hash(q: vec3<f32>) -> f32 {
 
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
-  var uv = (in.uv - 0.5) / u.scale + 0.5;
+  var uv = (in.uv - 0.5) / max(u.scale, 0.05) + 0.5;
   if (u.rotate != 0.0) {
     let s = sin(u.rotate);
     let k = cos(u.rotate);
@@ -231,6 +239,7 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
   color = (color - 0.5) * u.contrast + 0.5;
   color = color * u.dim;
   color = color + (hash(vec3<f32>(floor(in.uv * u.resolution), floor(u.time * 30.0))) - 0.5) * u.dither;
+  color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
   return vec4<f32>(color * u.alpha, u.alpha);
 }
 "#;
@@ -271,10 +280,10 @@ struct Gl {
     vao: glow::VertexArray,
     tex: [glow::Texture; 2],
     cur: usize,
-    loc: [Option<glow::UniformLocation>; 13],
+    loc: [Option<glow::UniformLocation>; 14],
 }
 
-const UNIFORMS: [&str; 13] = [
+const UNIFORMS: [&str; 14] = [
     "u_a",
     "u_b",
     "u_blend",
@@ -288,6 +297,7 @@ const UNIFORMS: [&str; 13] = [
     "u_dither",
     "u_rotate",
     "u_alpha",
+    "u_grid",
 ];
 
 #[repr(C)]
@@ -305,6 +315,10 @@ struct WgpuUniforms {
     dither: f32,
     rotate: f32,
     alpha: f32,
+    grid: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 struct WgpuDraw {
@@ -655,7 +669,9 @@ impl Background {
                     dither,
                     rotate,
                     alpha,
+                    u_grid,
                 ] = s.loc.each_ref();
+                let grid = if p.intensity.abs() < 1e-4 { 1 } else { GRID };
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(s.tex[s.cur]));
                 gl.uniform_1_i32(a.as_ref(), 0);
@@ -673,9 +689,10 @@ impl Background {
                 gl.uniform_1_f32(dither.as_ref(), p.dither);
                 gl.uniform_1_f32(rotate.as_ref(), p.rotate);
                 gl.uniform_1_f32(alpha.as_ref(), p.alpha);
+                gl.uniform_1_f32(u_grid.as_ref(), grid as f32);
                 let vp = info.viewport_in_pixels();
                 gl.uniform_2_f32(resolution.as_ref(), vp.width_px as f32, vp.height_px as f32);
-                gl.draw_arrays(glow::TRIANGLES, 0, (GRID * GRID * 6) as i32);
+                gl.draw_arrays(glow::TRIANGLES, 0, (grid * grid * 6) as i32);
             }
         });
         painter.add(egui::PaintCallback {
@@ -725,6 +742,7 @@ impl CallbackTrait for WgpuPaint {
         }
         let p = &self.p;
         let px = self.rect.size() * screen.pixels_per_point;
+        let grid = if p.intensity.abs() < 1e-4 { 1 } else { GRID };
         let u = WgpuUniforms {
             blend: p.blend,
             time: p.time,
@@ -738,6 +756,10 @@ impl CallbackTrait for WgpuPaint {
             dither: p.dither,
             rotate: p.rotate,
             alpha: p.alpha,
+            grid,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
         let draw = s.next;
         s.next = (s.next + 1) % s.draws.len();
@@ -755,10 +777,11 @@ impl CallbackTrait for WgpuPaint {
         let Some(s) = resources.get::<Wgpu>() else {
             return;
         };
+        let grid = if self.p.intensity.abs() < 1e-4 { 1 } else { GRID };
         pass.set_pipeline(&s.pipeline);
         let draw = &s.draws[self.draw.load(Ordering::Relaxed)];
         pass.set_bind_group(0, &draw.groups[s.cur], &[]);
-        pass.draw(0..GRID * GRID * 6, 0..1);
+        pass.draw(0..grid * grid * 6, 0..1);
     }
 }
 
@@ -1056,7 +1079,13 @@ pub fn frost_bright(painter: &egui::Painter, rect: Rect, f: Frost, bright: f32) 
 }
 
 fn frost_with(painter: &egui::Painter, rect: Rect, f: Frost, bright: f32, edges: Edges) {
-    if f.opacity <= 0.0 || f.look[0] <= 0.0 || !glass_ready() {
+    if rect.width() < 2.0
+        || rect.height() < 2.0
+        || crate::win_backdrop::shows()
+        || f.opacity <= 0.0
+        || f.look[0] <= 0.0
+        || !glass_ready()
+    {
         return;
     }
     let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
@@ -1086,7 +1115,13 @@ unsafe fn draw_frost(
 ) {
     unsafe {
         let [sw, sh] = info.screen_size_px.map(|v| v as i32);
-        if sw <= 0 || sh <= 0 {
+        let vp = info.viewport_in_pixels();
+        if sw <= 0
+            || sh <= 0
+            || vp.width_px < 2
+            || vp.height_px < 2
+            || crate::win_backdrop::shows()
+        {
             return;
         }
         if g.size != [sw, sh] {
@@ -1106,7 +1141,6 @@ unsafe fn draw_frost(
                 );
             }
         }
-        let vp = info.viewport_in_pixels();
         let sigma = (f.look[0] * info.pixels_per_point).max(1.0);
         let n = ((sigma / 1.5).log2().ceil() as i32).clamp(1, LEVELS as i32 - 1) as usize;
         let offset = (sigma / (1.5 * (1u32 << (n - 1)) as f32)).clamp(0.6, 2.0);
@@ -1125,12 +1159,13 @@ unsafe fn draw_frost(
             return;
         }
         let lv = |i: usize| {
-            (
-                x0 >> (i + 1),
-                y0 >> (i + 1),
-                (x1 >> (i + 1)).max((x0 >> (i + 1)) + 1),
-                (y1 >> (i + 1)).max((y0 >> (i + 1)) + 1),
-            )
+            let tw = (sw >> (i + 1)).max(1);
+            let th = (sh >> (i + 1)).max(1);
+            let a = (x0 >> (i + 1)).clamp(0, tw - 1);
+            let b = (y0 >> (i + 1)).clamp(0, th - 1);
+            let c = (x1 >> (i + 1)).max(a + 1).min(tw);
+            let d = (y1 >> (i + 1)).max(b + 1).min(th);
+            (a, b, c, d)
         };
         let tex_size = |i: usize| {
             (
@@ -1144,30 +1179,37 @@ unsafe fn draw_frost(
             [a as f32 / w, b as f32 / h, c as f32 / w, d as f32 / h]
         };
         let lim = |i: usize| {
-            if !edges.contained {
-                return src_box(i);
-            }
-            let s = (2u32 << i) as f32;
             let (w, h) = tex_size(i);
-            let inset = |lo: i32, hi: i32| {
-                let (lo, hi) = (lo as f32 / s + 0.5, hi as f32 / s - 0.5);
+            let (lo_x, hi_x, lo_y, hi_y) = if edges.contained {
+                let s = (2u32 << i) as f32;
+                (
+                    vp.left_px.max(0) as f32 / s,
+                    (vp.left_px + vp.width_px).min(sw) as f32 / s,
+                    vp.from_bottom_px.max(0) as f32 / s,
+                    (vp.from_bottom_px + vp.height_px).min(sh) as f32 / s,
+                )
+            } else {
+                let (a, b, c, d) = lv(i);
+                (a as f32, c as f32, b as f32, d as f32)
+            };
+            let inset = |lo: f32, hi: f32| {
+                let (lo, hi) = (lo + 0.5, hi - 0.5);
                 if lo <= hi {
                     (lo, hi)
                 } else {
-                    ((lo + hi) / 2.0, (lo + hi) / 2.0)
+                    let mid = (lo + hi) * 0.5;
+                    (mid, mid)
                 }
             };
-            let (xl, xh) = inset(vp.left_px.max(0), (vp.left_px + vp.width_px).min(sw));
-            let (yl, yh) = inset(
-                vp.from_bottom_px.max(0),
-                (vp.from_bottom_px + vp.height_px).min(sh),
-            );
+            let (xl, xh) = inset(lo_x, hi_x);
+            let (yl, yh) = inset(lo_y, hi_y);
             [xl / w, yl / h, xh / w, yh / h]
         };
         gl.disable(glow::SCISSOR_TEST);
         gl.disable(glow::BLEND);
         gl.bind_vertex_array(Some(g.vao));
         gl.active_texture(glow::TEXTURE0);
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(g.fbo));
         gl.framebuffer_texture_2d(
             glow::DRAW_FRAMEBUFFER,
@@ -1176,6 +1218,12 @@ unsafe fn draw_frost(
             Some(g.tex[0]),
             0,
         );
+        if gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.enable(glow::BLEND);
+            gl.enable(glow::SCISSOR_TEST);
+            return;
+        }
         let (a, b, c, d) = lv(0);
         gl.blit_framebuffer(
             x0,
@@ -1249,7 +1297,7 @@ unsafe fn draw_frost(
         set(
             &g.show,
             src,
-            if edges.contained { lim(0) } else { src },
+            lim(0),
             [0.0, 0.0],
         );
         let ppp = info.pixels_per_point;

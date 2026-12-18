@@ -17,6 +17,8 @@ pub mod sidebar;
 pub mod titlebar;
 pub mod widgets;
 
+use std::time::Duration;
+
 use egui::{
     Align, CentralPanel, Color32, CornerRadius, Frame, Layout, Margin, Panel, Rect, ScrollArea,
     Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
@@ -29,7 +31,7 @@ use crate::covers::CoverCache;
 use crate::fonts::{self, icon};
 use crate::preset;
 use crate::shader::{self, Background};
-use crate::state::{Route, UiState};
+use crate::state::{DrawerTab, Route, UiState};
 use crate::theme::{self, AccentSource, Appearance};
 use karaoke::KaraokeState;
 
@@ -135,6 +137,11 @@ impl SpiteApp {
                     self.state.loading_search = false;
                 }
                 UiResponse::LibraryLoaded(lib) => {
+                    for tr in &lib.saved_tracks {
+                        if !tr.id.is_empty() {
+                            self.state.saved_track_ids.insert(tr.id.clone());
+                        }
+                    }
                     self.state.library = lib;
                     self.state.library_loaded = true;
                     self.state.loading_library = false;
@@ -234,6 +241,50 @@ impl SpiteApp {
         }
     }
 
+    fn sync_route_load(&mut self, reqs: &mut Vec<UiRequest>) {
+        match &self.state.route {
+            Route::Playlist(id) => {
+                if self.state.playlist_detail.as_ref().is_none_or(|p| p.id != *id) {
+                    self.state.loading_detail = true;
+                    reqs.push(UiRequest::LoadPlaylist(id.clone()));
+                }
+            }
+            Route::Album(id) => {
+                if self.state.album_detail.as_ref().is_none_or(|a| a.id != *id) {
+                    self.state.loading_detail = true;
+                    reqs.push(UiRequest::LoadAlbum(id.clone()));
+                }
+            }
+            Route::Artist(id) => {
+                if self.state.artist_detail.as_ref().is_none_or(|a| a.artist.id != *id) {
+                    self.state.loading_detail = true;
+                    reqs.push(UiRequest::LoadArtist(id.clone()));
+                }
+            }
+            Route::Home => {
+                if !self.state.home_loaded && !self.state.loading_home {
+                    self.state.loading_home = true;
+                    reqs.push(UiRequest::LoadHome);
+                }
+            }
+            Route::Discover => {
+                if !self.state.discover_loaded && !self.state.loading_discover {
+                    self.state.loading_discover = true;
+                    reqs.push(UiRequest::LoadDiscover {
+                        fresh_days: self.state.fresh_days,
+                    });
+                }
+            }
+            Route::Library => {
+                if !self.state.library_loaded && !self.state.loading_library {
+                    self.state.loading_library = true;
+                    reqs.push(UiRequest::LoadLibrary);
+                }
+            }
+            Route::Search | Route::Settings | Route::Setup => {}
+        }
+    }
+
     fn sync_current_track(&mut self, ctx: &egui::Context, reqs: &mut Vec<UiRequest>) {
         let Some(track) = self.state.app.playback.current_track.clone() else {
             if !self.state.last_backdrop_cover.is_empty() {
@@ -324,12 +375,17 @@ impl SpiteApp {
                 .frame(widgets::popover_frame(&ctx.global_style()))
                 .show(ctx, |ui| {
                     ui.set_min_width(300.0);
+                    if !self.state.library_loaded && !self.state.loading_library {
+                        self.state.loading_library = true;
+                        reqs.push(UiRequest::LoadLibrary);
+                    }
                     if self.state.library.playlists.is_empty() {
-                        ui.label(fonts::rich_regular(
-                            "Loading your playlists…",
-                            13.0,
-                            theme::text_dim(),
-                        ));
+                        let msg = if self.state.loading_library || !self.state.library_loaded {
+                            "Loading your playlists…"
+                        } else {
+                            "No playlists yet."
+                        };
+                        ui.label(fonts::rich_regular(msg, 13.0, theme::text_dim()));
                     } else {
                         ScrollArea::vertical()
                             .max_height(280.0)
@@ -383,12 +439,40 @@ impl eframe::App for SpiteApp {
             0.016
         };
         self.state.last_frame = now;
-        self.state.bg_time += dt;
-        self.state.layer_time += dt;
+        self.state.bg_time = (self.state.bg_time + dt) % 3600.0;
+        self.state.layer_time = (self.state.layer_time + dt) % 3600.0;
 
         let mut reqs = Vec::new();
         self.drain_responses(&mut reqs);
         self.sync_current_track(&ctx, &mut reqs);
+
+        for action in titlebar::drain_media_actions() {
+            match action {
+                titlebar::MediaAction::PlayPause => {
+                    if self.state.app.playback.status == PlaybackStatus::Playing {
+                        reqs.push(UiRequest::Pause);
+                    } else {
+                        reqs.push(UiRequest::Play);
+                    }
+                }
+                titlebar::MediaAction::Play => reqs.push(UiRequest::Play),
+                titlebar::MediaAction::Pause | titlebar::MediaAction::Stop => {
+                    reqs.push(UiRequest::Pause);
+                }
+                titlebar::MediaAction::Next => reqs.push(UiRequest::Next),
+                titlebar::MediaAction::Prev => reqs.push(UiRequest::Prev),
+                titlebar::MediaAction::NavBack => {
+                    if !self.state.mini_player && self.state.go_back() {
+                        self.sync_route_load(&mut reqs);
+                    }
+                }
+                titlebar::MediaAction::NavForward => {
+                    if !self.state.mini_player && self.state.go_forward() {
+                        self.sync_route_load(&mut reqs);
+                    }
+                }
+            }
+        }
 
         // Apply preset + Light/Dark mode + FileTheme + Accent resolution
         preset::set_active(&self.state.app.settings.theme_id);
@@ -437,6 +521,7 @@ impl eframe::App for SpiteApp {
         // Global modifier shortcuts (always active)
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
             self.state.context_menu = None;
+            self.state.settings_overlay_open = false;
             if self.state.mini_player {
                 mini_player::toggle(&ctx, &mut self.state);
             }
@@ -457,6 +542,8 @@ impl eframe::App for SpiteApp {
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma))
             && !self.state.mini_player
         {
+            self.state.context_menu = None;
+            self.state.command_palette_open = false;
             self.state.settings_overlay_open = !self.state.settings_overlay_open;
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::M)) {
@@ -472,9 +559,13 @@ impl eframe::App for SpiteApp {
             } else if self.state.page_filter_open {
                 self.state.page_filter_open = false;
                 self.state.page_filter_query.clear();
-            } else if self.state.create_playlist_open || self.state.add_to_playlist_uri.is_some() {
+            } else if self.state.create_playlist_open
+                || self.state.add_to_playlist_uri.is_some()
+                || self.state.edit_playlist_open
+            {
                 self.state.create_playlist_open = false;
                 self.state.add_to_playlist_uri = None;
+                self.state.edit_playlist_open = false;
             } else if self.state.now_playing_open {
                 self.state.now_playing_open = false;
             } else if self.state.mini_player {
@@ -482,10 +573,13 @@ impl eframe::App for SpiteApp {
             }
         }
 
-        // Unmodified shortcuts when not typing
+        // Unmodified shortcuts when not typing and no modal dialog is open
         if !ctx.egui_wants_keyboard_input()
             && !self.state.command_palette_open
             && !self.state.settings_overlay_open
+            && !self.state.create_playlist_open
+            && self.state.add_to_playlist_uri.is_none()
+            && !self.state.edit_playlist_open
         {
             if !self.state.mini_player && ctx.input(|i| i.key_pressed(egui::Key::L)) {
                 self.state.now_playing_open = !self.state.now_playing_open;
@@ -499,6 +593,26 @@ impl eframe::App for SpiteApp {
                 } else {
                     reqs.push(UiRequest::Play);
                 }
+            }
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::ArrowRight)) {
+                reqs.push(UiRequest::Next);
+            }
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::ArrowLeft)) {
+                reqs.push(UiRequest::Prev);
+            }
+        }
+
+        if !self.state.mini_player {
+            let nav_back = ctx.input(|i| {
+                (i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft))
+                    || i.pointer.button_clicked(egui::PointerButton::Extra1)
+            });
+            let nav_fwd = ctx.input(|i| {
+                (i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight))
+                    || i.pointer.button_clicked(egui::PointerButton::Extra2)
+            });
+            if (nav_back && self.state.go_back()) || (nav_fwd && self.state.go_forward()) {
+                self.sync_route_load(&mut reqs);
             }
         }
 
@@ -563,7 +677,9 @@ impl eframe::App for SpiteApp {
                 .exact_size(titlebar::HEIGHT)
                 .frame(Frame::NONE)
                 .show(ui, |ui| {
-                    draw_top_bar(ui, &mut self.state, accent, &mut reqs);
+                    if draw_top_bar(ui, &mut self.state, accent, &mut reqs) {
+                        self.sync_route_load(&mut reqs);
+                    }
                 });
 
             // Bottom player bar
@@ -728,14 +844,14 @@ impl eframe::App for SpiteApp {
                                         &mut reqs,
                                     ),
                                 });
+                            ui.add_space(28.0);
                         });
                     self.state.page_scrolled = scroll_out.state.clamped_offset().y;
                 });
-
-            self.draw_modals(&ctx, accent, &mut reqs);
         }
 
         if !self.state.mini_player {
+            self.draw_modals(&ctx, accent, &mut reqs);
             // Rich overlays & context menus
             if !self.state.now_playing_open {
                 overlays::draw_page_filter_bar(&ctx, &mut self.state, accent);
@@ -754,9 +870,27 @@ impl eframe::App for SpiteApp {
             // Floating glass toast banner
             draw_toast(&ctx, &mut self.state, accent, bar_h);
 
-            // Window chrome (top-right curved notch & window buttons + resize edges) painted last
-            titlebar::window_buttons(&ctx);
+            // Window chrome (resize edges behind top-right curved notch & window buttons)
             titlebar::resize_edges(&ctx);
+            titlebar::window_buttons(&ctx);
+        } else {
+            // Even when modals/drawers aren't drawn on mini player, titlebar handled above
+        }
+
+        if !self.state.mini_player && !self.state.now_playing_open {
+            let (_, _, is_playing) = self.state.playback_progress();
+            let high_rate = self.bg.is_crossfading()
+                || (self.state.drawer_open
+                    && self.state.drawer_tab == DrawerTab::Lyrics
+                    && is_playing)
+                || (p.app.page_bg == preset::PageBg::Same
+                    && self.state.app.settings.bg_speed > 0.0
+                    && p.background.speed > 0.0);
+            if high_rate {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            } else if is_playing {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
         }
 
         for req in reqs {
@@ -765,7 +899,8 @@ impl eframe::App for SpiteApp {
     }
 }
 
-fn draw_top_bar(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Vec<UiRequest>) {
+fn draw_top_bar(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Vec<UiRequest>) -> bool {
+    let mut route_changed = false;
     let rect = ui.available_rect_before_wrap();
     let app = &preset::active().app;
 
@@ -790,11 +925,11 @@ fn draw_top_bar(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Ve
 
     titlebar::drag_area_over_search(ui, rect, "top_bar_drag");
 
-    let right_pad = titlebar::right_gap(ui.ctx(), rect, 12.0) as i8;
+    let r_gap = titlebar::right_gap(ui.ctx(), rect, 4.0);
     Frame::NONE
         .inner_margin(Margin {
             left: 12,
-            right: right_pad,
+            right: 12,
             top: 8,
             bottom: 8,
         })
@@ -802,24 +937,44 @@ fn draw_top_bar(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Ve
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                // Sidebar toggle + Back / Forward + Refresh
-                let toggle_glyph = if state.sidebar_collapsed {
-                    icon::CHEVRON_RIGHT
-                } else {
-                    icon::CHEVRON_LEFT
-                };
-                if widgets::ghost_icon_btn(
-                    ui,
-                    toggle_glyph,
-                    16.0,
-                    32.0,
-                    if state.sidebar_collapsed {
+                // Distinct sidebar rail vector icon button (never looks like '<' Back button)
+                let (sb_rect, sb_resp) = ui.allocate_exact_size(vec2(32.0, 30.0), egui::Sense::click());
+                let sb_hv = theme::anim_bool(ui.ctx(), sb_resp.id.with("h"), sb_resp.hovered(), 0.1);
+                if ui.is_rect_visible(sb_rect) {
+                    let p = ui.painter();
+                    if sb_hv > 0.01 {
+                        p.circle_filled(
+                            sb_rect.center(),
+                            15.0,
+                            theme::glass(0.11 * sb_hv * theme::hover_k()),
+                        );
+                    }
+                    let stroke_col = theme::lerp_color(theme::text_dim(), theme::text(), sb_hv);
+                    let icon_r = egui::Rect::from_center_size(sb_rect.center(), vec2(15.0, 12.0));
+                    p.rect_stroke(icon_r, CornerRadius::same(3), Stroke::new(1.3, stroke_col), StrokeKind::Inside);
+                    if !state.sidebar_collapsed {
+                        p.rect_filled(
+                            egui::Rect::from_min_max(icon_r.min + vec2(2.0, 2.0), pos2(icon_r.left() + 5.0, icon_r.bottom() - 2.0)),
+                            CornerRadius::same(1),
+                            theme::with_alpha(stroke_col, 0.75),
+                        );
+                    }
+                    p.vline(
+                        icon_r.left() + 5.5,
+                        icon_r.top() + 1.5..=icon_r.bottom() - 1.5,
+                        Stroke::new(1.2, stroke_col),
+                    );
+                }
+                if sb_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if sb_resp
+                    .on_hover_text(if state.sidebar_collapsed {
                         "Expand sidebar"
                     } else {
                         "Collapse sidebar"
-                    },
-                )
-                .clicked()
+                    })
+                    .clicked()
                 {
                     state.sidebar_collapsed = !state.sidebar_collapsed;
                     state.app.settings.sidebar_collapsed = state.sidebar_collapsed;
@@ -829,29 +984,40 @@ fn draw_top_bar(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Ve
                 let back_en = !state.back_stack.is_empty();
                 let fwd_en = !state.forward_stack.is_empty();
                 ui.add_enabled_ui(back_en, |ui| {
-                    if widgets::ghost_icon_btn(ui, icon::CHEVRON_LEFT, 16.0, 30.0, "Back").clicked() {
-                        state.go_back();
+                    if widgets::ghost_icon_btn(ui, icon::CHEVRON_LEFT, 16.0, 30.0, "Back (Alt+Left)").clicked()
+                        && state.go_back()
+                    {
+                        route_changed = true;
                     }
                 });
                 ui.add_enabled_ui(fwd_en, |ui| {
-                    if widgets::ghost_icon_btn(ui, icon::CHEVRON_RIGHT, 16.0, 30.0, "Forward")
+                    if widgets::ghost_icon_btn(ui, icon::CHEVRON_RIGHT, 16.0, 30.0, "Forward (Alt+Right)")
                         .clicked()
+                        && state.go_forward()
                     {
-                        state.go_forward();
+                        route_changed = true;
                     }
                 });
 
-                // Search pill
+                // Search pill sized to guarantee zero collision with right-side status pills & window buttons
                 let sl = &app.search_look;
-                let max_search_w = sl.max_px.clamp(240.0, 480.0);
+                let loading_any = state.loading_home
+                    || state.loading_discover
+                    || state.loading_library
+                    || state.loading_search
+                    || state.loading_detail;
+                let right_reserve = r_gap + 170.0 + if state.app.soloist.state == spite_soloist::SoloistState::Ready { 64.0 } else { 0.0 } + if loading_any { 28.0 } else { 0.0 };
+                let avail_for_search = (rect.right() - right_reserve - ui.cursor().left() - 16.0).max(150.0);
+                let max_search_w = sl.max_px.clamp(240.0, 460.0);
                 let search_w = if state.app.settings.centered_search {
-                    (rect.width() * 0.34).clamp(220.0, max_search_w)
+                    (rect.width() * 0.34).clamp(200.0, max_search_w).min(avail_for_search)
                 } else {
-                    (rect.width() * 0.28).clamp(200.0, 360.0)
+                    (rect.width() * 0.28).clamp(180.0, 340.0).min(avail_for_search)
                 };
                 if state.app.settings.centered_search {
-                    let center_left = (rect.center().x - search_w * 0.5 - ui.cursor().left()).max(8.0);
-                    ui.add_space(center_left.min(220.0));
+                    let ideal_pad = (rect.center().x - search_w * 0.5 - ui.cursor().left()).max(8.0);
+                    let max_pad = (avail_for_search - search_w).max(0.0);
+                    ui.add_space(ideal_pad.min(max_pad));
                 } else {
                     ui.add_space(8.0);
                 }
@@ -861,6 +1027,9 @@ fn draw_top_bar(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Ve
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
+                    if r_gap > 0.0 {
+                        ui.add_space(r_gap);
+                    }
                     if widgets::ghost_icon_btn(
                         ui,
                         icon::SETTINGS,
@@ -870,6 +1039,8 @@ fn draw_top_bar(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Ve
                     )
                     .clicked()
                     {
+                        state.context_menu = None;
+                        state.command_palette_open = false;
                         state.settings_overlay_open = !state.settings_overlay_open;
                     }
                     if state.app.auth.connected {
@@ -880,25 +1051,21 @@ fn draw_top_bar(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Ve
                             .as_deref()
                             .or(state.app.auth.user_id.as_deref())
                             .unwrap_or("Connected");
-                        theme::status_pill(ui, user, accent);
+                        theme::status_pill(ui, &widgets::ellipsis(user, 18), accent);
                     } else {
                         theme::status_pill(ui, "Signed Out", Color32::from_rgb(235, 100, 100));
                     }
                     if state.app.soloist.state == spite_soloist::SoloistState::Ready {
                         theme::status_pill(ui, "Soloist", accent);
                     }
-                    if state.loading_home
-                        || state.loading_discover
-                        || state.loading_library
-                        || state.loading_search
-                        || state.loading_detail
-                    {
+                    if loading_any {
                         let r = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover()).0;
                         widgets::paint_loader(ui, r.center(), 7.0, accent);
                     }
                 });
             });
         });
+    route_changed
 }
 
 fn draw_search_pill(
@@ -944,7 +1111,7 @@ fn draw_search_pill(
         vec2((width - 54.0).max(80.0), 24.0),
         TextEdit::singleline(&mut state.title_search_input)
             .frame(Frame::NONE)
-            .hint_text("Search Spotify (Ctrl+K for Command Palette)")
+            .hint_text("Search Spotify (Ctrl+K)")
             .font(fonts::regular(13.5)),
     );
 
@@ -981,7 +1148,11 @@ fn draw_toast(ctx: &egui::Context, state: &mut UiState, accent: Color32, bar_h: 
         state.toast = None;
         return;
     }
-    ctx.request_repaint();
+    if elapsed < 0.2 || elapsed > ttl - 0.35 {
+        ctx.request_repaint();
+    } else {
+        ctx.request_repaint_after(Duration::from_secs_f64((ttl - 0.35 - elapsed).max(0.05)));
+    }
 
     let alpha = if elapsed < 0.2 {
         (elapsed / 0.2) as f32

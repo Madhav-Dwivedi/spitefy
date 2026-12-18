@@ -46,12 +46,27 @@ pub fn draw(
 
     let mut close = false;
     let app = &preset::active().app;
+    let last_h_id = Id::unique("spite_context_menu_h");
+    let last_h = ctx.data(|d| d.get_temp::<f32>(last_h_id).unwrap_or(est_h));
+
+    // Transparent scrim below context menu prevents outside clicks from clicking through to underlying cards/rows
+    egui::Area::new(Id::unique("spite_context_menu_scrim"))
+        .order(Order::Middle)
+        .movable(false)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let s_resp = ui.allocate_rect(screen, Sense::click());
+            if s_resp.clicked() || s_resp.secondary_clicked() {
+                close = true;
+            }
+        });
 
     let area_resp = egui::Area::new(Id::unique("spite_context_menu"))
         .order(Order::Foreground)
+        .movable(false)
         .fixed_pos(clamped_pos)
         .show(ctx, |ui| {
-            let est_rect = Rect::from_min_size(clamped_pos, vec2(MENU_W, est_h));
+            let est_rect = Rect::from_min_size(clamped_pos, vec2(MENU_W, last_h));
             if let Some(glass) = app.glass.menu
                 && shader::glass_ready()
             {
@@ -289,7 +304,8 @@ pub fn draw(
         });
 
     let menu_rect = area_resp.response.rect;
-    if !close && ctx.cumulative_pass_nr() > menu.opened_pass {
+    ctx.data_mut(|d| d.insert_temp(last_h_id, menu_rect.height().max(48.0)));
+    if !close && ctx.cumulative_frame_nr() > menu.opened_frame {
         let any_click =
             ctx.input(|i| i.pointer.primary_clicked() || i.pointer.secondary_clicked());
         let ptr_pos = ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()));

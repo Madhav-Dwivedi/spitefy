@@ -9,8 +9,8 @@ pub mod listenbrainz;
 
 pub use engine::{
     ArtistRadioResult, DiscoveryEngine, DiscoveryError, DiscoveryPopularity, GenreShelf,
-    RadioMixResult, RadioOptions, RadioSeed, RadioSource, ResolvedAlbum, ResolvedLbPlaylist,
-    merge_and_sort_releases,
+    MadeForYouKind, MadeForYouMix, RadioMixResult, RadioOptions, RadioSeed, RadioSource,
+    ResolvedAlbum, ResolvedLbPlaylist, TasteProfile, merge_and_sort_releases,
 };
 pub use lastfm::{
     LastFmClient, LastFmError, LastFmTopTrack, SimilarArtistHit, SimilarTrackHit,

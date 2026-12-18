@@ -1,10 +1,12 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use spite_api::{
-    ApiError, Image, SearchType, SimpleAlbum, SimpleArtist, SpotifyApiClient, TimeRange, Track,
+    ApiError, Artist, Image, SearchType, SimpleAlbum, SimpleArtist, SpotifyApiClient, TimeRange,
+    Track,
 };
 use spite_store::Store;
 use thiserror::Error;
@@ -18,10 +20,13 @@ use crate::listenbrainz::{
 const ARTIST_RELEASE_TTL_SECS: i64 = 12 * 3600;
 const FRESH_RELEASE_CACHE_TTL_SECS: i64 = 6 * 3600;
 const URI_MAPPING_TTL_SECS: i64 = 14 * 24 * 3600;
+const NEGATIVE_URI_MAPPING_TTL_SECS: i64 = 24 * 3600;
 const MBID_CACHE_TTL_SECS: i64 = 30 * 24 * 3600;
 const RADIO_CACHE_TTL_SECS: i64 = 24 * 3600;
 const CREATED_FOR_CACHE_TTL_SECS: i64 = 6 * 3600;
 const JSPF_CACHE_TTL_SECS: i64 = 12 * 3600;
+const MADE_FOR_YOU_CACHE_TTL_SECS: i64 = 3 * 3600;
+const EMPTY_ARTIST_RELEASE_SENTINEL_ID: &str = "__empty__";
 
 #[derive(Debug, Error)]
 pub enum DiscoveryError {
@@ -158,6 +163,7 @@ pub struct RadioOptions {
     pub lastfm_api_key: Option<String>,
     pub max_spotify_searches: usize,
     pub allow_network_resolve: bool,
+    pub include_seed_track: bool,
 }
 
 impl Default for RadioOptions {
@@ -170,6 +176,7 @@ impl Default for RadioOptions {
             lastfm_api_key: None,
             max_spotify_searches: 15,
             allow_network_resolve: true,
+            include_seed_track: true,
         }
     }
 }
@@ -219,6 +226,48 @@ pub struct ResolvedLbPlaylist {
 pub struct GenreShelf {
     pub label: String,
     pub query: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MadeForYouKind {
+    #[default]
+    Daylist,
+    DailyMix,
+    OnRepeat,
+    RepeatRewind,
+    WeeklyDiscovery,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MadeForYouMix {
+    pub id: String,
+    pub kind: MadeForYouKind,
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub accent_hint: String,
+    #[serde(default)]
+    pub cover_urls: Vec<String>,
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TasteProfile {
+    #[serde(default)]
+    pub short_term_tracks: Vec<Track>,
+    #[serde(default)]
+    pub long_term_tracks: Vec<Track>,
+    #[serde(default)]
+    pub top_artists: Vec<Artist>,
+    #[serde(default)]
+    pub recently_played: Vec<Track>,
+    #[serde(default)]
+    pub saved_tracks: Vec<Track>,
+    pub local_hour: u8,
+    pub utc_offset_secs: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -341,19 +390,28 @@ impl DiscoveryEngine {
         ]
     }
 
-    /// Personalized Release Radar from followed artists (falling back to top
-    /// artists if the user hasn't followed anyone yet), incrementally refreshed
-    /// against SQLite TTLs to avoid hitting Spotify rate limits.
+    /// Personalized Release Radar from followed artists merged with short-term top
+    /// artists, incrementally refreshed against SQLite TTLs (including empty
+    /// sentinel rows) to avoid hitting Spotify rate limits.
     pub async fn release_radar(
         &self,
         limit: usize,
         max_artists_to_refresh: usize,
     ) -> Result<Vec<SimpleAlbum>, DiscoveryError> {
         let followed = self.api.followed_artists(None, 25).await?;
-        let mut artist_ids: Vec<String> = followed.items.into_iter().map(|a| a.id).collect();
-        if artist_ids.is_empty() {
-            let top = self.api.top_artists(TimeRange::ShortTerm, 15, 0).await?;
-            artist_ids = top.items.into_iter().map(|a| a.id).collect();
+        let mut artist_ids: Vec<String> = Vec::new();
+        let mut seen_ids = HashSet::new();
+        for art in followed.items {
+            if !art.id.is_empty() && seen_ids.insert(art.id.clone()) {
+                artist_ids.push(art.id);
+            }
+        }
+        if let Ok(top) = self.api.top_artists(TimeRange::ShortTerm, 12, 0).await {
+            for art in top.items {
+                if !art.id.is_empty() && seen_ids.insert(art.id.clone()) {
+                    artist_ids.push(art.id);
+                }
+            }
         }
 
         let mut refreshed = 0_usize;
@@ -386,7 +444,12 @@ impl DiscoveryEngine {
                         .iter()
                         .map(|(id, date, json)| (id.as_str(), date.as_str(), json.as_str()))
                         .collect();
-                    if !refs.is_empty() {
+                    if refs.is_empty() {
+                        self.store.upsert_artist_releases(
+                            artist_id,
+                            &[(EMPTY_ARTIST_RELEASE_SENTINEL_ID, "", "{}")],
+                        )?;
+                    } else {
                         self.store.upsert_artist_releases(artist_id, &refs)?;
                     }
                 }
@@ -397,16 +460,18 @@ impl DiscoveryEngine {
             }
         }
 
-        let rows = self.store.latest_artist_releases(limit.saturating_mul(2))?;
+        let rows = self.store.latest_artist_releases(limit.saturating_mul(3))?;
         let albums: Vec<SimpleAlbum> = rows
             .into_iter()
+            .filter(|row| row.album_id != EMPTY_ARTIST_RELEASE_SENTINEL_ID)
             .filter_map(|row| serde_json::from_str::<SimpleAlbum>(&row.album_json).ok())
             .collect();
         Ok(merge_and_sort_releases(albums, limit))
     }
 
-    /// ListenBrainz public Fresh Releases cached in SQLite, resolving the top
-    /// `resolve_limit` albums into playable Spotify URIs (cached per album).
+    /// ListenBrainz public Fresh Releases cached in SQLite, resolving up to
+    /// `resolve_limit` albums into playable Spotify URIs (discarding
+    /// non-Spotify releases when signed in so every row plays directly).
     pub async fn fresh_releases(
         &self,
         days: u16,
@@ -434,6 +499,9 @@ impl DiscoveryEngine {
         let mut out = Vec::with_capacity(resolve_limit.min(releases.len()));
         for release in releases.into_iter().take(resolve_limit) {
             let spotify_album = self.resolve_album(&release, authenticated).await?;
+            if authenticated && spotify_album.is_none() {
+                continue;
+            }
             out.push(ResolvedAlbum {
                 release,
                 spotify_album,
@@ -442,9 +510,229 @@ impl DiscoveryEngine {
         Ok(out)
     }
 
+    /// Taste-tailored, Spotify-only Fresh Releases: combines cached followed/top
+    /// artist releases (`artist_releases`) with ListenBrainz fresh releases
+    /// (personalized user feed when configured, or global feed strictly
+    /// filtered to the user's taste artists), discarding anything unavailable on
+    /// Spotify.
+    pub async fn personalized_fresh_releases(
+        &self,
+        days: u16,
+        limit: usize,
+        lb_username: Option<&str>,
+        taste_artists: &[String],
+    ) -> Result<Vec<ResolvedAlbum>, DiscoveryError> {
+        let limit = limit.max(1);
+        let blocklist = BlocklistFilter::load(&self.store)?;
+        let now_secs = now_epoch_secs();
+
+        let mut taste_set: HashSet<String> = HashSet::new();
+        let mut push_taste = |raw: &str| {
+            let trimmed = raw.trim().to_lowercase();
+            if !trimmed.is_empty() && !blocklist.blocks_candidate(&trimmed) {
+                taste_set.insert(trimmed);
+            }
+        };
+        for art in taste_artists {
+            push_taste(art);
+        }
+        if let Ok(history) = self.store.recent_history(80) {
+            for row in history {
+                if let Some(tr) = hydrate_cached_track_json(&row.track_json) {
+                    for art in tr.artists {
+                        push_taste(&art.name);
+                    }
+                }
+            }
+        }
+
+        let mut seen_album_ids = HashSet::new();
+        let mut out: Vec<ResolvedAlbum> = Vec::new();
+        let mut fallback_native: Vec<ResolvedAlbum> = Vec::new();
+
+        // 1. Spotify-native releases cached in SQLite (0 extra Spotify search quota)
+        let rows = self
+            .store
+            .latest_artist_releases(limit.saturating_mul(6).max(40))?;
+        let window_days = days.max(30);
+        for row in rows {
+            if row.album_id == EMPTY_ARTIST_RELEASE_SENTINEL_ID {
+                continue;
+            }
+            let Ok(album) = serde_json::from_str::<SimpleAlbum>(&row.album_json) else {
+                continue;
+            };
+            if album.id.is_empty() {
+                continue;
+            }
+            if album
+                .artists
+                .iter()
+                .any(|a| blocklist.blocks_candidate(&a.name))
+            {
+                continue;
+            }
+            for art in &album.artists {
+                push_taste(&art.name);
+            }
+            let artist_credit_name = album
+                .artists
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let cover = album.images.first().map(|i| i.url.as_str()).unwrap_or("");
+            let _ = cover;
+            let resolved = ResolvedAlbum {
+                release: FreshRelease {
+                    release_name: album.name.clone(),
+                    artist_credit_name,
+                    release_date: album.release_date.clone(),
+                    release_mbid: format!("spotify:album:{}", album.id),
+                    release_group_mbid: None,
+                    caa_id: None,
+                    listen_count: None,
+                },
+                spotify_album: Some(album.clone()),
+            };
+            if release_within_days(&album.release_date, window_days, now_secs) {
+                if seen_album_ids.insert(album.id) {
+                    out.push(resolved);
+                }
+            } else {
+                fallback_native.push(resolved);
+            }
+        }
+
+        // 2. ListenBrainz Fresh Releases filtered by user / taste graph (<= 8 Spotify searches)
+        let lb_user = lb_username
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let lb_candidates = if let Some(user) = lb_user {
+            let cache_key = format!("lb:user_fresh:{}:{days}", user.to_lowercase());
+            if let Some(cached) = self.store.get_api_cache(&cache_key)?
+                && cached.is_fresh
+            {
+                serde_json::from_str::<Vec<FreshRelease>>(&cached.payload_json).unwrap_or_default()
+            } else {
+                match self.lb.user_fresh_releases(user, days, "release_date").await {
+                    Ok(fetched) => {
+                        if let Ok(json) = serde_json::to_string(&fetched) {
+                            let _ = self.store.set_api_cache(
+                                &cache_key,
+                                None,
+                                &json,
+                                FRESH_RELEASE_CACHE_TTL_SECS,
+                            );
+                        }
+                        fetched
+                    }
+                    Err(err) => {
+                        log::debug!("user fresh releases failed for {user}: {err}");
+                        Vec::new()
+                    }
+                }
+            }
+        } else {
+            let cache_key = format!("lb:fresh_releases:{days}");
+            let global = if let Some(cached) = self.store.get_api_cache(&cache_key)?
+                && cached.is_fresh
+            {
+                serde_json::from_str::<Vec<FreshRelease>>(&cached.payload_json).unwrap_or_default()
+            } else {
+                match self.lb.fresh_releases(days, "release_date").await {
+                    Ok(fetched) => {
+                        if let Ok(json) = serde_json::to_string(&fetched) {
+                            let _ = self.store.set_api_cache(
+                                &cache_key,
+                                None,
+                                &json,
+                                FRESH_RELEASE_CACHE_TTL_SECS,
+                            );
+                        }
+                        fetched
+                    }
+                    Err(err) => {
+                        log::debug!("global fresh releases failed: {err}");
+                        Vec::new()
+                    }
+                }
+            };
+            global
+                .into_iter()
+                .filter(|rel| artist_credit_in_taste(&rel.artist_credit_name, &taste_set))
+                .collect()
+        };
+
+        let authenticated = self.api.auth().status().connected;
+        let mut searches_remaining = if authenticated { 8_usize } else { 0_usize };
+        for release in lb_candidates {
+            if out.len() >= limit.saturating_mul(2) {
+                break;
+            }
+            if blocklist.blocks_candidate(&release.artist_credit_name) {
+                continue;
+            }
+            match self
+                .resolve_album_budgeted(&release, authenticated, &mut searches_remaining)
+                .await
+            {
+                Ok(Some(album)) => {
+                    if !album.id.is_empty()
+                        && !album
+                            .artists
+                            .iter()
+                            .any(|a| blocklist.blocks_candidate(&a.name))
+                        && seen_album_ids.insert(album.id.clone())
+                    {
+                        out.push(ResolvedAlbum {
+                            release,
+                            spotify_album: Some(album),
+                        });
+                    }
+                }
+                Ok(None) => {}
+                Err(DiscoveryError::Spotify(
+                    ApiError::QuotaExceeded { .. } | ApiError::RateLimited { .. },
+                )) => break,
+                Err(err) => {
+                    log::debug!("fresh release resolve skipped: {err}");
+                }
+            }
+        }
+
+        if out.len() < limit {
+            for item in fallback_native {
+                if out.len() >= limit {
+                    break;
+                }
+                if let Some(ref album) = item.spotify_album
+                    && seen_album_ids.insert(album.id.clone())
+                {
+                    out.push(item);
+                }
+            }
+        }
+
+        out.sort_by(|a, b| {
+            let da = a
+                .spotify_album
+                .as_ref()
+                .map_or(a.release.release_date.as_str(), |al| al.release_date.as_str());
+            let db = b
+                .spotify_album
+                .as_ref()
+                .map_or(b.release.release_date.as_str(), |al| al.release_date.as_str());
+            db.cmp(da)
+                .then_with(|| a.release.release_name.cmp(&b.release.release_name))
+        });
+        out.truncate(limit);
+        Ok(out)
+    }
+
     /// Replacement for Spotify's removed `GET /artists/{id}/top-tracks`: queries
-    /// ListenBrainz artist popularity (resolved to Spotify tracks) and falls back
-    /// to Spotify Search (`artist:"..."`).
+    /// ListenBrainz artist popularity (budgeted to <=3 Spotify search misses,
+    /// SQLite cache hits free) and fills with at most 1 Spotify Search call.
     pub async fn artist_top_tracks(
         &self,
         artist_name: &str,
@@ -453,6 +741,7 @@ impl DiscoveryEngine {
         let mut resolved = Vec::new();
         let mut seen_uris = HashSet::new();
         let authenticated = self.api.auth().status().connected;
+        let mut lb_search_budget = if authenticated { 3_usize } else { 0_usize };
 
         if authenticated
             && let Ok(Some(mbid)) = self.find_artist_mbid_cached(artist_name, true).await
@@ -468,7 +757,12 @@ impl DiscoveryEngine {
                     rec.artist_name.as_str()
                 };
                 if let Some(track) = self
-                    .resolve_track(artist, &rec.recording_name, true)
+                    .resolve_track_budgeted(
+                        artist,
+                        &rec.recording_name,
+                        true,
+                        &mut lb_search_budget,
+                    )
                     .await?
                     && seen_uris.insert(track.uri.clone())
                 {
@@ -478,24 +772,29 @@ impl DiscoveryEngine {
         }
 
         if resolved.len() < limit && authenticated {
-            let fallback_query = format!("artist:\"{}\"", artist_name.trim());
-            match self
-                .api
-                .search_tracks_paginated(&fallback_query, limit)
-                .await
-            {
-                Ok(extra) => {
-                    for track in extra {
-                        if resolved.len() >= limit {
-                            break;
-                        }
-                        if seen_uris.insert(track.uri.clone()) {
-                            resolved.push(track);
+            let clean_artist = sanitize_search_term(artist_name);
+            if !clean_artist.is_empty() {
+                let fallback_query = format!("artist:\"{clean_artist}\"");
+                match self
+                    .api
+                    .search_tracks_paginated(&fallback_query, limit.min(10))
+                    .await
+                {
+                    Ok(extra) => {
+                        for track in extra {
+                            if resolved.len() >= limit {
+                                break;
+                            }
+                            if artist_matches(artist_name, &track.artists)
+                                && seen_uris.insert(track.uri.clone())
+                            {
+                                resolved.push(track);
+                            }
                         }
                     }
+                    Err(err @ ApiError::QuotaExceeded { .. }) => return Err(err.into()),
+                    Err(_) => {}
                 }
-                Err(err @ ApiError::QuotaExceeded { .. }) => return Err(err.into()),
-                Err(_) => {}
             }
         }
         Ok(resolved)
@@ -518,6 +817,7 @@ impl DiscoveryEngine {
                 lastfm_api_key: None,
                 max_spotify_searches: 15,
                 allow_network_resolve: true,
+                include_seed_track: false,
             })
             .await?;
         Ok(ArtistRadioResult {
@@ -555,6 +855,7 @@ impl DiscoveryEngine {
                 lastfm_api_key,
                 max_spotify_searches: 0,
                 allow_network_resolve: false,
+                include_seed_track: false,
             },
             true,
         )
@@ -717,6 +1018,45 @@ impl DiscoveryEngine {
         let mut tracks: Vec<Track> = Vec::new();
         let mut seen_uris: HashSet<String> = excluded_uris;
 
+        // Spotify-style Song Radio: resolve and include the seed song at #1 unless
+        // excluded (e.g., Autoplay passes include_seed_track = false & exclude_uris).
+        let mut seed_included = false;
+        if opts.include_seed_track
+            && let Some(seed_track_name) = opts.seed.seed_track()
+            && !seed_artist.is_empty()
+        {
+            match self
+                .resolve_track_budgeted(
+                    &seed_artist,
+                    seed_track_name,
+                    allow_network,
+                    &mut searches_remaining,
+                )
+                .await
+            {
+                Ok(Some(seed_t)) => {
+                    if !seed_t.uri.is_empty()
+                        && !blocklist.blocks_track(&seed_t)
+                        && seen_uris.insert(seed_t.uri.clone())
+                    {
+                        tracks.push(seed_t);
+                        seed_included = true;
+                    }
+                }
+                Ok(None) => {}
+                Err(DiscoveryError::Spotify(
+                    ApiError::QuotaExceeded { .. } | ApiError::RateLimited { .. },
+                )) => {
+                    quota_limited = true;
+                }
+                Err(err) => {
+                    log::debug!(
+                        "seed track resolve skipped for {seed_artist} — {seed_track_name}: {err}"
+                    );
+                }
+            }
+        }
+
         for cand in candidates {
             if tracks.len() >= limit {
                 break;
@@ -727,6 +1067,7 @@ impl DiscoveryEngine {
             if let Some(ref seed_t) = seed_track_lower
                 && cand.artist.trim().to_lowercase() == seed_artist_lower
                 && cand.track.trim().to_lowercase() == *seed_t
+                && (!opts.include_seed_track || seed_included)
             {
                 continue;
             }
@@ -761,6 +1102,48 @@ impl DiscoveryEngine {
                         cand.artist,
                         cand.track
                     );
+                }
+            }
+        }
+
+        // Weave up to 2 additional seed-artist cuts into Song Radio (around #4 & #9)
+        // when interactive Song Radio is enabled, matching Spotify's Song Radio mix shape.
+        if opts.include_seed_track
+            && seed_track_lower.is_some()
+            && !seed_artist.is_empty()
+            && !blocklist.blocks_candidate(&seed_artist)
+            && !quota_limited
+        {
+            let mut seed_artist_extras =
+                self.local_artist_tracks(&seed_artist, &blocklist, &seen_uris, 2)?;
+            if seed_artist_extras.len() < 2 && allow_network && searches_remaining > 0 {
+                let clean_artist = sanitize_search_term(&seed_artist);
+                if !clean_artist.is_empty() {
+                    let query = format!("artist:\"{clean_artist}\"");
+                    if let Ok(found) = self.api.search_tracks_paginated(&query, 5).await {
+                        for t in found {
+                            if seed_artist_extras.len() >= 2 {
+                                break;
+                            }
+                            if !t.uri.is_empty()
+                                && artist_matches(&seed_artist, &t.artists)
+                                && !blocklist.blocks_track(&t)
+                                && !seen_uris.contains(&t.uri)
+                                && !seed_artist_extras.iter().any(|x| x.uri == t.uri)
+                            {
+                                seed_artist_extras.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+            for (slot_idx, extra) in [3_usize, 8_usize].into_iter().zip(seed_artist_extras) {
+                if seen_uris.insert(extra.uri.clone()) {
+                    let insert_at = slot_idx.min(tracks.len());
+                    tracks.insert(insert_at, extra);
+                    if tracks.len() > limit {
+                        tracks.truncate(limit);
+                    }
                 }
             }
         }
@@ -817,11 +1200,409 @@ impl DiscoveryEngine {
         year: Option<u16>,
         limit: usize,
     ) -> Result<Vec<Track>, DiscoveryError> {
-        let mut query = format!("genre:\"{}\"", genre.trim());
+        let mut query = format!("genre:\"{}\"", sanitize_search_term(genre));
         if let Some(y) = year {
             query.push_str(&format!(" year:{y}"));
         }
         Ok(self.api.search_tracks_paginated(&query, limit).await?)
+    }
+
+    /// Builds local personalized "Made For You" mixes (Daylist, Daily Mix 1–3,
+    /// On Repeat, Repeat Rewind, Weekly Discovery) using Spotify top/saved/recent
+    /// items, SQLite `play_history` time-of-day buckets, and ListenBrainz / Last.fm
+    /// without hitting removed Spotify endpoints.
+    pub async fn build_made_for_you_mixes(
+        &self,
+        profile: &TasteProfile,
+        lb_username: Option<&str>,
+        lastfm_key: Option<&str>,
+        allow_network: bool,
+        force_refresh: bool,
+    ) -> Result<Vec<MadeForYouMix>, DiscoveryError> {
+        let (bucket_key, bucket_label, bucket_desc, accent) =
+            time_bucket_for_hour(profile.local_hour);
+        let cache_key = format!("spite:made_for_you:v1:{bucket_key}");
+        if !force_refresh
+            && let Some(cached) = self.store.get_api_cache(&cache_key)?
+            && cached.is_fresh
+            && let Ok(parsed) = serde_json::from_str::<Vec<MadeForYouMix>>(&cached.payload_json)
+            && !parsed.is_empty()
+        {
+            return Ok(parsed);
+        }
+
+        let blocklist = BlocklistFilter::load(&self.store)?;
+        let now_secs = now_epoch_secs();
+        let history_rows = self.store.recent_history(400)?;
+        let playlist_sample_raw = self.store.cached_playlist_tracks_sample(220)?;
+        let playlist_sample: Vec<Track> = playlist_sample_raw
+            .iter()
+            .filter_map(|raw| hydrate_cached_track_json(raw))
+            .collect();
+
+        let mut mixes: Vec<MadeForYouMix> = Vec::new();
+
+        // 1. spitefy Daylist — time-of-day listening profile from SQLite play_history
+        {
+            let mut bucket_scores: HashMap<String, (u32, i64, Track)> = HashMap::new();
+            for row in &history_rows {
+                let row_hour =
+                    ((row.played_at + profile.utc_offset_secs).rem_euclid(86_400) / 3600) as u8;
+                let (row_bucket, _, _, _) = time_bucket_for_hour(row_hour);
+                if row_bucket != bucket_key {
+                    continue;
+                }
+                let Some(track) = hydrate_cached_track_json(&row.track_json) else {
+                    continue;
+                };
+                if !track.uri.starts_with("spotify:track:") || blocklist.blocks_track(&track) {
+                    continue;
+                }
+                bucket_scores
+                    .entry(track.uri.clone())
+                    .and_modify(|(cnt, latest, _)| {
+                        *cnt = cnt.saturating_add(1);
+                        *latest = (*latest).max(row.played_at);
+                    })
+                    .or_insert((1, row.played_at, track));
+            }
+            let mut ranked_bucket: Vec<(u32, i64, Track)> = bucket_scores.into_values().collect();
+            ranked_bucket.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+            let mut daylist_pool: Vec<Track> =
+                ranked_bucket.into_iter().map(|(_, _, t)| t).collect();
+            daylist_pool.extend(profile.recently_played.iter().cloned());
+            daylist_pool.extend(profile.short_term_tracks.iter().cloned());
+
+            let daylist_seed_artist = daylist_pool
+                .first()
+                .and_then(|t| t.artists.first())
+                .map(|a| a.name.clone())
+                .or_else(|| profile.top_artists.first().map(|a| a.name.clone()));
+            if let Some(ref seed) = daylist_seed_artist {
+                let extra_radio = if allow_network && daylist_pool.len() < 12 {
+                    self.build_radio(RadioOptions {
+                        seed: RadioSeed::Artist { name: seed.clone() },
+                        popularity: DiscoveryPopularity::Balanced,
+                        limit: 8,
+                        exclude_uris: Vec::new(),
+                        lastfm_api_key: lastfm_key.map(str::to_owned),
+                        max_spotify_searches: 4,
+                        allow_network_resolve: true,
+                        include_seed_track: false,
+                    })
+                    .await
+                    .ok()
+                } else {
+                    self.cached_home_mix(
+                        seed,
+                        DiscoveryPopularity::Balanced,
+                        8,
+                        lastfm_key.map(str::to_owned),
+                    )
+                    .await
+                    .ok()
+                };
+                if let Some(mix) = extra_radio {
+                    daylist_pool.extend(mix.tracks);
+                }
+            }
+
+            let (tracks, cover_urls) = finalize_mix_tracks(daylist_pool, &blocklist, 24);
+            if !tracks.is_empty() {
+                let flavor = daylist_flavor(&tracks, &profile.top_artists);
+                let title = match flavor {
+                    Some(f) => format!("{bucket_label} {f} Daylist"),
+                    None => format!("{bucket_label} Daylist"),
+                };
+                let subtitle = summarize_artists(&tracks, 3);
+                mixes.push(MadeForYouMix {
+                    id: "daylist".to_owned(),
+                    kind: MadeForYouKind::Daylist,
+                    title,
+                    subtitle,
+                    description: bucket_desc.to_owned(),
+                    accent_hint: accent.to_owned(),
+                    cover_urls,
+                    tracks,
+                    updated_at: now_secs,
+                });
+            }
+        }
+
+        // 2. Daily Mix 1–3 — genre/artist clusters from top artists + cached/radio cuts
+        {
+            let clusters = cluster_top_artists(&profile.top_artists, 3);
+            let accents = ["#38BDF8", "#F97316", "#A855F7"];
+            let mut combined_user_pool: Vec<Track> = Vec::new();
+            combined_user_pool.extend(profile.short_term_tracks.iter().cloned());
+            combined_user_pool.extend(profile.long_term_tracks.iter().cloned());
+            combined_user_pool.extend(profile.saved_tracks.iter().cloned());
+            combined_user_pool.extend(profile.recently_played.iter().cloned());
+            combined_user_pool.extend(playlist_sample.iter().cloned());
+
+            for (idx, (genre_label, cluster_artists)) in clusters.into_iter().enumerate() {
+                let cluster_lower: HashSet<String> = cluster_artists
+                    .iter()
+                    .map(|a| a.to_lowercase())
+                    .collect();
+                let mut pool: Vec<Track> = combined_user_pool
+                    .iter()
+                    .filter(|t| {
+                        t.artists
+                            .iter()
+                            .any(|a| cluster_lower.contains(&a.name.trim().to_lowercase()))
+                    })
+                    .cloned()
+                    .collect();
+
+                if let Some(anchor) = cluster_artists.first() {
+                    let net_budget = if allow_network && pool.len() < 10 {
+                        3
+                    } else {
+                        0
+                    };
+                    let mix_res = if net_budget > 0 {
+                        self.build_radio(RadioOptions {
+                            seed: RadioSeed::Artist {
+                                name: anchor.clone(),
+                            },
+                            popularity: DiscoveryPopularity::Balanced,
+                            limit: 12,
+                            exclude_uris: Vec::new(),
+                            lastfm_api_key: lastfm_key.map(str::to_owned),
+                            max_spotify_searches: net_budget,
+                            allow_network_resolve: true,
+                            include_seed_track: false,
+                        })
+                        .await
+                        .ok()
+                    } else {
+                        self.cached_home_mix(
+                            anchor,
+                            DiscoveryPopularity::Balanced,
+                            12,
+                            lastfm_key.map(str::to_owned),
+                        )
+                        .await
+                        .ok()
+                    };
+                    if let Some(r) = mix_res {
+                        pool.extend(r.tracks);
+                    }
+                }
+
+                let (tracks, cover_urls) = finalize_mix_tracks(pool, &blocklist, 25);
+                if !tracks.is_empty() {
+                    let subtitle = if !cluster_artists.is_empty() {
+                        format!("{} & more", cluster_artists.join(", "))
+                    } else {
+                        summarize_artists(&tracks, 3)
+                    };
+                    let description = if let Some(g) = genre_label {
+                        format!("Tailored {g} mix anchored by {}.", cluster_artists.join(", "))
+                    } else {
+                        "Personalized daily blend from your top rotation and similar cuts."
+                            .to_owned()
+                    };
+                    mixes.push(MadeForYouMix {
+                        id: format!("daily_mix_{}", idx + 1),
+                        kind: MadeForYouKind::DailyMix,
+                        title: format!("Daily Mix {}", idx + 1),
+                        subtitle,
+                        description,
+                        accent_hint: accents[idx % accents.len()].to_owned(),
+                        cover_urls,
+                        tracks,
+                        updated_at: now_secs,
+                    });
+                }
+            }
+        }
+
+        // 3. On Repeat — heavy 30-day rotation + ShortTerm top tracks
+        {
+            let cutoff_30d = now_secs.saturating_sub(30 * 86_400);
+            let mut freq: HashMap<String, (u32, Track)> = HashMap::new();
+            for row in &history_rows {
+                if row.played_at < cutoff_30d {
+                    continue;
+                }
+                let Some(track) = hydrate_cached_track_json(&row.track_json) else {
+                    continue;
+                };
+                if !track.uri.starts_with("spotify:track:") || blocklist.blocks_track(&track) {
+                    continue;
+                }
+                freq.entry(track.uri.clone())
+                    .and_modify(|(c, _)| *c = c.saturating_add(2))
+                    .or_insert((2, track));
+            }
+            for (rank, track) in profile.short_term_tracks.iter().enumerate() {
+                if !track.uri.starts_with("spotify:track:") || blocklist.blocks_track(track) {
+                    continue;
+                }
+                let weight = (30_usize.saturating_sub(rank)).max(1) as u32;
+                freq.entry(track.uri.clone())
+                    .and_modify(|(c, _)| *c = c.saturating_add(weight))
+                    .or_insert_with(|| (weight, track.clone()));
+            }
+            let mut ranked: Vec<(u32, Track)> = freq.into_values().collect();
+            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+            let pool: Vec<Track> = ranked.into_iter().map(|(_, t)| t).collect();
+            let (tracks, cover_urls) = finalize_mix_tracks(pool, &blocklist, 25);
+            if !tracks.is_empty() {
+                mixes.push(MadeForYouMix {
+                    id: "on_repeat".to_owned(),
+                    kind: MadeForYouKind::OnRepeat,
+                    title: "On Repeat".to_owned(),
+                    subtitle: "Songs you've had on heavy rotation".to_owned(),
+                    description: "Ranked from your recent plays and current top tracks."
+                        .to_owned(),
+                    accent_hint: "#22C55E".to_owned(),
+                    cover_urls,
+                    tracks,
+                    updated_at: now_secs,
+                });
+            }
+        }
+
+        // 4. Repeat Rewind — long-term favorites not recently played (last 14d)
+        {
+            let cutoff_14d = now_secs.saturating_sub(14 * 86_400);
+            let mut recent_uris: HashSet<String> = profile
+                .recently_played
+                .iter()
+                .map(|t| t.uri.clone())
+                .collect();
+            for row in &history_rows {
+                if row.played_at >= cutoff_14d {
+                    recent_uris.insert(row.uri.clone());
+                }
+            }
+            let mut rewind_pool: Vec<Track> = Vec::new();
+            for t in profile
+                .long_term_tracks
+                .iter()
+                .chain(profile.saved_tracks.iter())
+            {
+                if !recent_uris.contains(&t.uri) {
+                    rewind_pool.push(t.clone());
+                }
+            }
+            if rewind_pool.is_empty() {
+                rewind_pool.extend(profile.long_term_tracks.iter().cloned());
+            }
+            let (tracks, cover_urls) = finalize_mix_tracks(rewind_pool, &blocklist, 25);
+            if !tracks.is_empty() {
+                mixes.push(MadeForYouMix {
+                    id: "repeat_rewind".to_owned(),
+                    kind: MadeForYouKind::RepeatRewind,
+                    title: "Repeat Rewind".to_owned(),
+                    subtitle: "Past favorites worth revisiting".to_owned(),
+                    description: "All-time favorites that haven't spun in the last couple weeks."
+                        .to_owned(),
+                    accent_hint: "#EC4899".to_owned(),
+                    cover_urls,
+                    tracks,
+                    updated_at: now_secs,
+                });
+            }
+        }
+
+        // 5. Weekly Discovery — ListenBrainz Created For You or Deep Cuts radio
+        {
+            let mut known_uris: Vec<String> = Vec::new();
+            let mut known_set = HashSet::new();
+            for t in profile
+                .short_term_tracks
+                .iter()
+                .chain(profile.long_term_tracks.iter())
+                .chain(profile.recently_played.iter())
+                .chain(profile.saved_tracks.iter())
+            {
+                if !t.uri.is_empty() && known_set.insert(t.uri.clone()) {
+                    known_uris.push(t.uri.clone());
+                }
+            }
+
+            let mut weekly_pool: Vec<Track> = Vec::new();
+            if let Some(user) = lb_username.map(str::trim).filter(|s| !s.is_empty())
+                && allow_network
+                && let Ok(playlists) = self.listenbrainz_personal_playlists(user).await
+                && let Some(weekly_pl) = playlists.into_iter().find(|p| {
+                    let lower = p.title.to_lowercase();
+                    lower.contains("weekly") || lower.contains("exploration")
+                })
+                && let Ok(resolved) = self
+                    .resolve_listenbrainz_playlist(&weekly_pl.identifier, 20, 8)
+                    .await
+            {
+                weekly_pool.extend(
+                    resolved
+                        .tracks
+                        .into_iter()
+                        .filter(|t| !known_set.contains(&t.uri)),
+                );
+            }
+
+            if weekly_pool.len() < 12
+                && let Some(seed_art) = profile
+                    .top_artists
+                    .first()
+                    .map(|a| a.name.clone())
+                    .or_else(|| {
+                        profile
+                            .short_term_tracks
+                            .first()
+                            .and_then(|t| t.artists.first())
+                            .map(|a| a.name.clone())
+                    })
+                && let Ok(deep_mix) = self
+                    .build_radio(RadioOptions {
+                        seed: RadioSeed::Artist { name: seed_art },
+                        popularity: DiscoveryPopularity::DeepCuts,
+                        limit: 20,
+                        exclude_uris: known_uris,
+                        lastfm_api_key: lastfm_key.map(str::to_owned),
+                        max_spotify_searches: if allow_network { 6 } else { 0 },
+                        allow_network_resolve: allow_network,
+                        include_seed_track: false,
+                    })
+                    .await
+            {
+                weekly_pool.extend(deep_mix.tracks);
+            }
+
+            let (tracks, cover_urls) = finalize_mix_tracks(weekly_pool, &blocklist, 20);
+            if !tracks.is_empty() {
+                mixes.push(MadeForYouMix {
+                    id: "weekly_discovery".to_owned(),
+                    kind: MadeForYouKind::WeeklyDiscovery,
+                    title: "Weekly Discovery".to_owned(),
+                    subtitle: "Fresh deep cuts outside your usual rotation".to_owned(),
+                    description: "Curated deep cuts and ListenBrainz picks tuned to your taste."
+                        .to_owned(),
+                    accent_hint: "#14B8A6".to_owned(),
+                    cover_urls,
+                    tracks,
+                    updated_at: now_secs,
+                });
+            }
+        }
+
+        if !mixes.is_empty()
+            && let Ok(json) = serde_json::to_string(&mixes)
+        {
+            let _ = self.store.set_api_cache(
+                &cache_key,
+                None,
+                &json,
+                MADE_FOR_YOU_CACHE_TTL_SECS,
+            );
+        }
+
+        Ok(mixes)
     }
 
     pub async fn listenbrainz_personal_playlists(
@@ -924,8 +1705,9 @@ impl DiscoveryEngine {
         })
     }
 
-    /// Resolves a ListenBrainz album entry using SQLite cache first, querying
-    /// Spotify Web API only on cache miss when `allow_network` is true.
+    /// Resolves a ListenBrainz album entry using SQLite cache first (with shorter
+    /// 24h TTL on negative hits), validating candidate matches against artist
+    /// and album tokens before caching.
     pub async fn resolve_album(
         &self,
         release: &FreshRelease,
@@ -937,28 +1719,29 @@ impl DiscoveryEngine {
             release.release_name.to_lowercase()
         );
         if let Some(cached) = self.store.get_discovery_mapping(&key, URI_MAPPING_TTL_SECS)? {
-            return Ok(cached
-                .payload_json
-                .and_then(|json| serde_json::from_str::<SimpleAlbum>(&json).ok()));
+            let expired_negative = cached.spotify_uri.is_none()
+                && now_epoch_secs() >= cached.resolved_at.saturating_add(NEGATIVE_URI_MAPPING_TTL_SECS);
+            if !expired_negative {
+                return Ok(cached
+                    .payload_json
+                    .and_then(|json| serde_json::from_str::<SimpleAlbum>(&json).ok()));
+            }
         }
-        if !allow_network
-            || release.release_name.trim().is_empty()
-            || release.artist_credit_name.trim().is_empty()
-        {
+        let clean_album = sanitize_search_term(&release.release_name);
+        let clean_artist = sanitize_search_term(&release.artist_credit_name);
+        if !allow_network || clean_album.is_empty() || clean_artist.is_empty() {
             return Ok(None);
         }
-        let query = format!(
-            "album:\"{}\" artist:\"{}\"",
-            release.release_name.trim(),
-            release.artist_credit_name.trim()
-        );
+        let query = format!("album:\"{clean_album}\" artist:\"{clean_artist}\"");
         let search = self
             .api
             .search(&query, &[SearchType::Album], 3, 0)
             .await?;
-        let matched = search
-            .albums
-            .and_then(|p| p.items.into_iter().next());
+        let matched = search.albums.and_then(|p| {
+            p.items
+                .into_iter()
+                .find(|a| album_matches_query(&release.artist_credit_name, &release.release_name, a))
+        });
         let json = matched
             .as_ref()
             .and_then(|a| serde_json::to_string(a).ok());
@@ -970,8 +1753,38 @@ impl DiscoveryEngine {
         Ok(matched)
     }
 
-    /// Resolves an artist + track title using SQLite cache first, querying
-    /// Spotify Web API only on cache miss when `allow_network` is true.
+    async fn resolve_album_budgeted(
+        &self,
+        release: &FreshRelease,
+        allow_network: bool,
+        searches_remaining: &mut usize,
+    ) -> Result<Option<SimpleAlbum>, DiscoveryError> {
+        if release.release_name.trim().is_empty() || release.artist_credit_name.trim().is_empty() {
+            return Ok(None);
+        }
+        let key = format!(
+            "album:{}::{}",
+            release.artist_credit_name.to_lowercase(),
+            release.release_name.to_lowercase()
+        );
+        if let Some(cached) = self.store.get_discovery_mapping(&key, URI_MAPPING_TTL_SECS)? {
+            let expired_negative = cached.spotify_uri.is_none()
+                && now_epoch_secs() >= cached.resolved_at.saturating_add(NEGATIVE_URI_MAPPING_TTL_SECS);
+            if !expired_negative {
+                return Ok(cached
+                    .payload_json
+                    .and_then(|json| serde_json::from_str::<SimpleAlbum>(&json).ok()));
+            }
+        }
+        if !allow_network || *searches_remaining == 0 {
+            return Ok(None);
+        }
+        *searches_remaining -= 1;
+        self.resolve_album(release, true).await
+    }
+
+    /// Resolves an artist + track title using SQLite cache first (with 24h TTL
+    /// on negative hits), validating candidate matches against artist & title.
     pub async fn resolve_track(
         &self,
         artist_name: &str,
@@ -984,25 +1797,29 @@ impl DiscoveryEngine {
             track_name.trim().to_lowercase()
         );
         if let Some(cached) = self.store.get_discovery_mapping(&key, URI_MAPPING_TTL_SECS)? {
-            return Ok(cached
-                .payload_json
-                .and_then(|json| serde_json::from_str::<Track>(&json).ok()));
+            let expired_negative = cached.spotify_uri.is_none()
+                && now_epoch_secs() >= cached.resolved_at.saturating_add(NEGATIVE_URI_MAPPING_TTL_SECS);
+            if !expired_negative {
+                return Ok(cached
+                    .payload_json
+                    .and_then(|json| serde_json::from_str::<Track>(&json).ok()));
+            }
         }
-        if !allow_network || artist_name.trim().is_empty() || track_name.trim().is_empty() {
+        let clean_track = sanitize_search_term(track_name);
+        let clean_artist = sanitize_search_term(artist_name);
+        if !allow_network || clean_artist.is_empty() || clean_track.is_empty() {
             return Ok(None);
         }
-        let query = format!(
-            "track:\"{}\" artist:\"{}\"",
-            track_name.trim(),
-            artist_name.trim()
-        );
+        let query = format!("track:\"{clean_track}\" artist:\"{clean_artist}\"");
         let search = self
             .api
             .search(&query, &[SearchType::Track], 3, 0)
             .await?;
-        let matched = search
-            .tracks
-            .and_then(|p| p.items.into_iter().next());
+        let matched = search.tracks.and_then(|p| {
+            p.items
+                .into_iter()
+                .find(|t| track_matches_query(artist_name, track_name, t))
+        });
         let json = matched
             .as_ref()
             .and_then(|t| serde_json::to_string(t).ok());
@@ -1032,9 +1849,13 @@ impl DiscoveryEngine {
             track_name.trim().to_lowercase()
         );
         if let Some(cached) = self.store.get_discovery_mapping(&key, URI_MAPPING_TTL_SECS)? {
-            return Ok(cached
-                .payload_json
-                .and_then(|json| serde_json::from_str::<Track>(&json).ok()));
+            let expired_negative = cached.spotify_uri.is_none()
+                && now_epoch_secs() >= cached.resolved_at.saturating_add(NEGATIVE_URI_MAPPING_TTL_SECS);
+            if !expired_negative {
+                return Ok(cached
+                    .payload_json
+                    .and_then(|json| serde_json::from_str::<Track>(&json).ok()));
+            }
         }
         if !allow_network || *searches_remaining == 0 {
             return Ok(None);
@@ -1220,6 +2041,43 @@ impl DiscoveryEngine {
         }
     }
 
+    fn local_artist_tracks(
+        &self,
+        seed_artist: &str,
+        blocklist: &BlocklistFilter,
+        excluded: &HashSet<String>,
+        limit: usize,
+    ) -> Result<Vec<Track>, DiscoveryError> {
+        if limit == 0 || seed_artist.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut seen = excluded.clone();
+        let mut try_push = |raw: &str| {
+            if out.len() >= limit {
+                return;
+            }
+            let Some(track) = hydrate_cached_track_json(raw) else {
+                return;
+            };
+            if track.uri.starts_with("spotify:track:")
+                && !track.name.trim().is_empty()
+                && artist_matches(seed_artist, &track.artists)
+                && !blocklist.blocks_track(&track)
+                && seen.insert(track.uri.clone())
+            {
+                out.push(track);
+            }
+        };
+        for row in self.store.recent_history(120)? {
+            try_push(&row.track_json);
+        }
+        for raw in self.store.cached_playlist_tracks_sample(160)? {
+            try_push(&raw);
+        }
+        Ok(out)
+    }
+
     fn local_fallback_tracks(
         &self,
         seed_artist: &str,
@@ -1280,6 +2138,356 @@ impl DiscoveryEngine {
         pool.sort_by_key(|(tier, _)| *tier);
         Ok(pool.into_iter().take(needed).map(|(_, t)| t).collect())
     }
+}
+
+fn now_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn sanitize_search_term(raw: &str) -> String {
+    raw.replace('"', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn strip_bracketed_suffixes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut paren_depth = 0_usize;
+    let mut bracket_depth = 0_usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ if paren_depth == 0 && bracket_depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        raw.trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn normalized_tokens(raw: &str) -> Vec<String> {
+    let stripped = strip_bracketed_suffixes(raw).to_lowercase();
+    let mut tokens = Vec::new();
+    for part in stripped.split(|c: char| !c.is_alphanumeric()) {
+        if !part.is_empty() && !tokens.iter().any(|t| t == part) {
+            tokens.push(part.to_owned());
+        }
+    }
+    tokens
+}
+
+fn artist_matches(expected_artist: &str, candidate_artists: &[SimpleArtist]) -> bool {
+    let exp_tokens = normalized_tokens(expected_artist);
+    if exp_tokens.is_empty() {
+        return true;
+    }
+    let exp_norm = exp_tokens.join(" ");
+    candidate_artists.iter().any(|cand| {
+        let cand_tokens = normalized_tokens(&cand.name);
+        if cand_tokens.is_empty() {
+            return false;
+        }
+        let cand_norm = cand_tokens.join(" ");
+        if cand_norm == exp_norm || cand_norm.contains(&exp_norm) || exp_norm.contains(&cand_norm) {
+            return true;
+        }
+        exp_tokens
+            .iter()
+            .filter(|t| t.len() >= 2 || exp_tokens.len() == 1)
+            .any(|t| cand_tokens.contains(t))
+    })
+}
+
+fn title_tokens_match(expected: &str, candidate: &str) -> bool {
+    let exp_tokens = normalized_tokens(expected);
+    if exp_tokens.is_empty() {
+        return true;
+    }
+    let cand_tokens = normalized_tokens(candidate);
+    if cand_tokens.is_empty() {
+        return false;
+    }
+    let exp_norm = exp_tokens.join(" ");
+    let cand_norm = cand_tokens.join(" ");
+    if cand_norm == exp_norm || cand_norm.contains(&exp_norm) || exp_norm.contains(&cand_norm) {
+        return true;
+    }
+    let overlap = exp_tokens
+        .iter()
+        .filter(|t| cand_tokens.contains(t))
+        .count();
+    let required = if exp_tokens.len() <= 2 {
+        1
+    } else {
+        exp_tokens.len().div_ceil(2)
+    };
+    overlap >= required
+}
+
+fn track_matches_query(expected_artist: &str, expected_title: &str, candidate: &Track) -> bool {
+    artist_matches(expected_artist, &candidate.artists)
+        && title_tokens_match(expected_title, &candidate.name)
+}
+
+fn album_matches_query(
+    expected_artist: &str,
+    expected_album: &str,
+    candidate: &SimpleAlbum,
+) -> bool {
+    artist_matches(expected_artist, &candidate.artists)
+        && title_tokens_match(expected_album, &candidate.name)
+}
+
+fn artist_credit_in_taste(credit: &str, taste_set: &HashSet<String>) -> bool {
+    let lower = credit.trim().to_lowercase();
+    if lower.is_empty() || taste_set.is_empty() {
+        return false;
+    }
+    if taste_set.contains(&lower) {
+        return true;
+    }
+    let credit_tokens = normalized_tokens(credit);
+    if credit_tokens.is_empty() {
+        return false;
+    }
+    let credit_norm = credit_tokens.join(" ");
+    taste_set.iter().any(|taste| {
+        let taste_tokens = normalized_tokens(taste);
+        if taste_tokens.is_empty() {
+            return false;
+        }
+        let taste_norm = taste_tokens.join(" ");
+        credit_norm == taste_norm
+            || credit_norm.contains(&taste_norm)
+            || (credit_tokens.len() == taste_tokens.len()
+                && credit_tokens.iter().all(|t| taste_tokens.contains(t)))
+    })
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn release_within_days(release_date: &str, days: u16, now_secs: i64) -> bool {
+    let trimmed = release_date.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut parts = trimmed.split('-');
+    let Some(year) = parts.next().and_then(|s| s.parse::<i64>().ok()) else {
+        return false;
+    };
+    let month = parts
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(6)
+        .clamp(1, 12);
+    let day = parts
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(15)
+        .clamp(1, 31);
+    let rel_days = days_from_civil(year, month, day);
+    let today_days = now_secs.div_euclid(86_400);
+    today_days - rel_days <= i64::from(days)
+}
+
+fn time_bucket_for_hour(hour: u8) -> (&'static str, &'static str, &'static str, &'static str) {
+    match hour {
+        5..12 => (
+            "morning",
+            "Morning",
+            "Fresh morning picks tuned to your AM listening.",
+            "#F59E0B",
+        ),
+        12..17 => (
+            "afternoon",
+            "Afternoon",
+            "Afternoon momentum blended from your favorite rotations.",
+            "#38BDF8",
+        ),
+        17..22 => (
+            "evening",
+            "Evening",
+            "Golden-hour and evening grooves from your history and mixes.",
+            "#A855F7",
+        ),
+        _ => (
+            "late_night",
+            "Late Night",
+            "After-hours favorites and mellow nocturnal cuts.",
+            "#6366F1",
+        ),
+    }
+}
+
+fn finalize_mix_tracks(
+    pool: Vec<Track>,
+    blocklist: &BlocklistFilter,
+    max_tracks: usize,
+) -> (Vec<Track>, Vec<String>) {
+    let mut seen_uris = HashSet::new();
+    let mut tracks = Vec::new();
+    let mut cover_urls = Vec::new();
+    let mut seen_covers = HashSet::new();
+    for track in pool {
+        if tracks.len() >= max_tracks {
+            break;
+        }
+        if !track.uri.starts_with("spotify:track:")
+            || track.name.trim().is_empty()
+            || blocklist.blocks_track(&track)
+            || !seen_uris.insert(track.uri.clone())
+        {
+            continue;
+        }
+        if cover_urls.len() < 4
+            && let Some(img) = track.album.images.first()
+            && !img.url.trim().is_empty()
+            && seen_covers.insert(img.url.clone())
+        {
+            cover_urls.push(img.url.clone());
+        }
+        tracks.push(track);
+    }
+    (tracks, cover_urls)
+}
+
+fn summarize_artists(tracks: &[Track], max_names: usize) -> String {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for t in tracks {
+        for a in &t.artists {
+            let clean = a.name.trim();
+            if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
+                names.push(clean.to_owned());
+                if names.len() >= max_names {
+                    return format!("{} & more", names.join(", "));
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        "Personalized mix".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
+fn title_case_phrase(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn daylist_flavor(tracks: &[Track], top_artists: &[Artist]) -> Option<String> {
+    let track_artists: HashSet<String> = tracks
+        .iter()
+        .flat_map(|t| t.artists.iter().map(|a| a.name.trim().to_lowercase()))
+        .collect();
+    let mut genre_counts: HashMap<String, usize> = HashMap::new();
+    for art in top_artists {
+        if track_artists.contains(&art.name.trim().to_lowercase()) {
+            for g in &art.genres {
+                let clean = g.trim().to_lowercase();
+                if !clean.is_empty() {
+                    *genre_counts.entry(clean).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    if let Some((best_genre, _)) = genre_counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+    {
+        return Some(title_case_phrase(&best_genre));
+    }
+    tracks
+        .first()
+        .and_then(|t| t.artists.first())
+        .map(|a| a.name.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn primary_genre_bucket(genres: &[String]) -> Option<String> {
+    for raw in genres {
+        let lower = raw.trim().to_lowercase();
+        for family in [
+            "rock",
+            "indie",
+            "electronic",
+            "hip hop",
+            "rap",
+            "pop",
+            "jazz",
+            "metal",
+            "folk",
+            "ambient",
+            "soul",
+            "r&b",
+            "punk",
+        ] {
+            if lower.contains(family) {
+                return Some(title_case_phrase(family));
+            }
+        }
+        if !lower.is_empty() {
+            return Some(title_case_phrase(&lower));
+        }
+    }
+    None
+}
+
+fn cluster_top_artists(top_artists: &[Artist], max_clusters: usize) -> Vec<(Option<String>, Vec<String>)> {
+    let mut clusters: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    for art in top_artists {
+        let name = art.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let bucket = primary_genre_bucket(&art.genres);
+        if let Some(ref b) = bucket
+            && let Some((_, members)) = clusters.iter_mut().find(|(g, _)| g.as_ref() == Some(b))
+        {
+            if members.len() < 4 && !members.iter().any(|m| m.eq_ignore_ascii_case(name)) {
+                members.push(name.to_owned());
+            }
+            continue;
+        }
+        if clusters.len() < max_clusters {
+            clusters.push((bucket, vec![name.to_owned()]));
+        } else if bucket.is_none()
+            && let Some((_, members)) = clusters.iter_mut().min_by_key(|(_, m)| m.len())
+            && members.len() < 4
+        {
+            members.push(name.to_owned());
+        }
+    }
+    clusters
 }
 
 fn upsert_similar_artist(
@@ -1625,6 +2833,7 @@ mod tests {
                 lastfm_api_key: None,
                 max_spotify_searches: 0,
                 allow_network_resolve: false,
+                include_seed_track: false,
             })
             .await
             .unwrap();
@@ -1632,5 +2841,353 @@ mod tests {
         assert_eq!(mix.tracks.len(), 1);
         assert_eq!(mix.tracks[0].uri, "spotify:track:h1");
         assert_eq!(mix.tracks[0].artists[0].name, "Artist One");
+    }
+
+    #[tokio::test]
+    async fn song_radio_includes_seed_track_first_when_enabled_and_excludes_for_autoplay() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .set_api_cache(
+                "lb:mbid:twenty one pilots",
+                None,
+                &serde_json::to_string(&Some("mbid-top".to_owned())).unwrap(),
+                3600,
+            )
+            .unwrap();
+
+        let sim = vec![SimilarArtist {
+            mbid: "mbid-gd".into(),
+            name: "Green Day".into(),
+            total_listen_count: 90_000,
+        }];
+        let radio = vec![LbRadioTrack {
+            recording_mbid: "r1".into(),
+            recording_name: "Boulevard of Broken Dreams".into(),
+            similar_artist_mbid: "mbid-gd".into(),
+            similar_artist_name: "Green Day".into(),
+            total_listen_count: 85_000,
+        }];
+        store
+            .set_api_cache(
+                "lb:radio:mbid-top:medium:0:100",
+                None,
+                &serde_json::to_string(&(sim, radio)).unwrap(),
+                3600,
+            )
+            .unwrap();
+
+        let seed_track = Track {
+            id: "seed1".into(),
+            uri: "spotify:track:seed1".into(),
+            name: "Redecorate".into(),
+            artists: vec![SimpleArtist {
+                id: "top".into(),
+                uri: "spotify:artist:top".into(),
+                name: "Twenty One Pilots".into(),
+            }],
+            ..Track::default()
+        };
+        let extra_seed_artist = Track {
+            id: "top2".into(),
+            uri: "spotify:track:top2".into(),
+            name: "Car Radio".into(),
+            artists: vec![SimpleArtist {
+                id: "top".into(),
+                uri: "spotify:artist:top".into(),
+                name: "Twenty One Pilots".into(),
+            }],
+            ..Track::default()
+        };
+        let sim_track = Track {
+            id: "gd1".into(),
+            uri: "spotify:track:gd1".into(),
+            name: "Boulevard of Broken Dreams".into(),
+            artists: vec![SimpleArtist {
+                id: "gd".into(),
+                uri: "spotify:artist:gd".into(),
+                name: "Green Day".into(),
+            }],
+            ..Track::default()
+        };
+        store
+            .set_discovery_mapping(
+                "track:twenty one pilots::redecorate",
+                Some("spotify:track:seed1"),
+                Some(&serde_json::to_string(&seed_track).unwrap()),
+            )
+            .unwrap();
+        store
+            .set_discovery_mapping(
+                "track:green day::boulevard of broken dreams",
+                Some("spotify:track:gd1"),
+                Some(&serde_json::to_string(&sim_track).unwrap()),
+            )
+            .unwrap();
+        store
+            .record_play_at(
+                "spotify:track:top2",
+                &serde_json::to_string(&extra_seed_artist).unwrap(),
+                None,
+                1_700_000_000,
+            )
+            .unwrap();
+
+        let auth = SpotifyAuth::new("0123456789abcdef0123456789abcdef");
+        let api = SpotifyApiClient::new(auth);
+        let engine = DiscoveryEngine::new(api, store);
+
+        // Interactive Song Radio: seed song at #1 + similar track + seed-artist cut woven in.
+        let interactive = engine
+            .build_radio(RadioOptions {
+                seed: RadioSeed::Track {
+                    name: "Redecorate".into(),
+                    artist: "Twenty One Pilots".into(),
+                },
+                popularity: DiscoveryPopularity::Balanced,
+                limit: 10,
+                exclude_uris: Vec::new(),
+                lastfm_api_key: None,
+                max_spotify_searches: 0,
+                allow_network_resolve: true,
+                include_seed_track: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(interactive.tracks[0].uri, "spotify:track:seed1");
+        assert!(interactive.tracks.iter().any(|t| t.uri == "spotify:track:gd1"));
+        assert!(interactive.tracks.iter().any(|t| t.uri == "spotify:track:top2"));
+
+        // Autoplay mode: seed song excluded when include_seed_track = false & in exclude_uris.
+        let autoplay = engine
+            .build_radio(RadioOptions {
+                seed: RadioSeed::Track {
+                    name: "Redecorate".into(),
+                    artist: "Twenty One Pilots".into(),
+                },
+                popularity: DiscoveryPopularity::Balanced,
+                limit: 10,
+                exclude_uris: vec!["spotify:track:seed1".into()],
+                lastfm_api_key: None,
+                max_spotify_searches: 0,
+                allow_network_resolve: true,
+                include_seed_track: false,
+            })
+            .await
+            .unwrap();
+        assert!(!autoplay.tracks.iter().any(|t| t.uri == "spotify:track:seed1"));
+        assert!(autoplay.tracks.iter().any(|t| t.uri == "spotify:track:gd1"));
+    }
+
+    #[test]
+    fn resolver_sanitizes_quotes_and_rejects_unrelated_search_hits() {
+        assert_eq!(sanitize_search_term(r#"  "Burden"   of Being  "#), "Burden of Being");
+
+        let right_track = Track {
+            id: "1".into(),
+            uri: "spotify:track:1".into(),
+            name: "Let It Happen (Soulwax Remix)".into(),
+            artists: vec![SimpleArtist {
+                id: "a1".into(),
+                uri: "spotify:artist:a1".into(),
+                name: "Tame Impala".into(),
+            }],
+            ..Track::default()
+        };
+        let wrong_track = Track {
+            id: "2".into(),
+            uri: "spotify:track:2".into(),
+            name: "Totally Different".into(),
+            artists: vec![SimpleArtist {
+                id: "a2".into(),
+                uri: "spotify:artist:a2".into(),
+                name: "Random Band".into(),
+            }],
+            ..Track::default()
+        };
+        assert!(track_matches_query("Tame Impala", "Let It Happen", &right_track));
+        assert!(!track_matches_query("Tame Impala", "Let It Happen", &wrong_track));
+
+        let right_album = SimpleAlbum {
+            id: "al1".into(),
+            uri: "spotify:album:al1".into(),
+            name: "Currents (Collector's Edition)".into(),
+            artists: vec![SimpleArtist {
+                id: "a1".into(),
+                uri: "spotify:artist:a1".into(),
+                name: "Tame Impala".into(),
+            }],
+            ..SimpleAlbum::default()
+        };
+        assert!(album_matches_query("Tame Impala", "Currents", &right_album));
+        assert!(!album_matches_query("Linkin Park", "Currents", &right_album));
+    }
+
+    #[test]
+    fn empty_sentinel_rows_do_not_break_release_filtering() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_artist_releases("art_empty", &[(EMPTY_ARTIST_RELEASE_SENTINEL_ID, "", "{}")])
+            .unwrap();
+        assert!(!store.artist_releases_stale("art_empty", 3600).unwrap());
+        let rows = store.latest_artist_releases(10).unwrap();
+        let albums: Vec<SimpleAlbum> = rows
+            .into_iter()
+            .filter(|r| r.album_id != EMPTY_ARTIST_RELEASE_SENTINEL_ID)
+            .filter_map(|r| serde_json::from_str::<SimpleAlbum>(&r.album_json).ok())
+            .collect();
+        assert!(albums.is_empty());
+    }
+
+    #[tokio::test]
+    async fn personalized_fresh_releases_filters_to_spotify_playable_taste_matches() {
+        let store = Store::open_in_memory().unwrap();
+        let lb_global = vec![
+            FreshRelease {
+                release_name: "Unrelated K-Pop Single".into(),
+                artist_credit_name: "Random Unknown Artist".into(),
+                release_date: "2026-12-16".into(),
+                release_mbid: "rel-unrelated".into(),
+                ..FreshRelease::default()
+            },
+            FreshRelease {
+                release_name: "From Zero (Deluxe)".into(),
+                artist_credit_name: "Linkin Park".into(),
+                release_date: "2026-12-15".into(),
+                release_mbid: "rel-lp".into(),
+                ..FreshRelease::default()
+            },
+        ];
+        store
+            .set_api_cache(
+                "lb:fresh_releases:14",
+                None,
+                &serde_json::to_string(&lb_global).unwrap(),
+                3600,
+            )
+            .unwrap();
+        let lp_album = SimpleAlbum {
+            id: "lp1".into(),
+            uri: "spotify:album:lp1".into(),
+            name: "From Zero (Deluxe)".into(),
+            release_date: "2026-12-15".into(),
+            artists: vec![SimpleArtist {
+                id: "lp".into(),
+                uri: "spotify:artist:lp".into(),
+                name: "Linkin Park".into(),
+            }],
+            ..SimpleAlbum::default()
+        };
+        store
+            .set_discovery_mapping(
+                "album:linkin park::from zero (deluxe)",
+                Some("spotify:album:lp1"),
+                Some(&serde_json::to_string(&lp_album).unwrap()),
+            )
+            .unwrap();
+
+        let auth = SpotifyAuth::new("0123456789abcdef0123456789abcdef");
+        let api = SpotifyApiClient::new(auth);
+        let engine = DiscoveryEngine::new(api, store);
+
+        let res = engine
+            .personalized_fresh_releases(14, 10, None, &["Linkin Park".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].release.artist_credit_name, "Linkin Park");
+        assert_eq!(
+            res[0].spotify_album.as_ref().map(|a| a.uri.as_str()),
+            Some("spotify:album:lp1")
+        );
+    }
+
+    #[tokio::test]
+    async fn made_for_you_generates_daylist_daily_mixes_on_repeat_and_repeat_rewind_offline() {
+        let store = Store::open_in_memory().unwrap();
+        let mk_track = |id: &str, name: &str, artist: &str| Track {
+            id: id.into(),
+            uri: format!("spotify:track:{id}"),
+            name: name.into(),
+            artists: vec![SimpleArtist {
+                id: artist.to_lowercase(),
+                uri: format!("spotify:artist:{}", artist.to_lowercase()),
+                name: artist.into(),
+            }],
+            album: SimpleAlbum {
+                id: format!("alb_{id}"),
+                uri: format!("spotify:album:alb_{id}"),
+                name: format!("Album {id}"),
+                images: vec![Image {
+                    url: format!("https://example.com/{id}.jpg"),
+                    width: None,
+                    height: None,
+                }],
+                ..SimpleAlbum::default()
+            },
+            ..Track::default()
+        };
+
+        let t1 = mk_track("t1", "Bandito", "Twenty One Pilots");
+        let t2 = mk_track("t2", "Faint", "Linkin Park");
+        let t3 = mk_track("t3", "Let It Happen", "Tame Impala");
+        let t4 = mk_track("t4", "In The End", "Linkin Park");
+
+        let now = now_epoch_secs();
+        // Record plays in the evening window (19:00 UTC when offset=0)
+        let evening_ts = (now / 86_400) * 86_400 + 19 * 3600;
+        store
+            .record_play_at(&t1.uri, &serde_json::to_string(&t1).unwrap(), None, evening_ts)
+            .unwrap();
+        store
+            .record_play_at(
+                &t1.uri,
+                &serde_json::to_string(&t1).unwrap(),
+                None,
+                evening_ts + 120,
+            )
+            .unwrap();
+
+        let profile = TasteProfile {
+            short_term_tracks: vec![t1.clone(), t2.clone()],
+            long_term_tracks: vec![t4.clone(), t3.clone()],
+            top_artists: vec![
+                Artist {
+                    id: "a1".into(),
+                    uri: "spotify:artist:a1".into(),
+                    name: "Twenty One Pilots".into(),
+                    genres: vec!["alternative rock".into()],
+                    ..Artist::default()
+                },
+                Artist {
+                    id: "a2".into(),
+                    uri: "spotify:artist:a2".into(),
+                    name: "Tame Impala".into(),
+                    genres: vec!["psychedelic pop".into()],
+                    ..Artist::default()
+                },
+            ],
+            recently_played: vec![t1.clone()],
+            saved_tracks: vec![t3.clone(), t4.clone()],
+            local_hour: 19,
+            utc_offset_secs: 0,
+        };
+
+        let auth = SpotifyAuth::new("0123456789abcdef0123456789abcdef");
+        let api = SpotifyApiClient::new(auth);
+        let engine = DiscoveryEngine::new(api, store);
+
+        let mixes = engine
+            .build_made_for_you_mixes(&profile, None, None, false, true)
+            .await
+            .unwrap();
+        assert!(mixes.iter().any(|m| m.kind == MadeForYouKind::Daylist));
+        assert!(mixes.iter().any(|m| m.kind == MadeForYouKind::DailyMix));
+        assert!(mixes.iter().any(|m| m.kind == MadeForYouKind::OnRepeat));
+        let rewind = mixes
+            .iter()
+            .find(|m| m.kind == MadeForYouKind::RepeatRewind)
+            .unwrap();
+        assert!(!rewind.tracks.iter().any(|t| t.uri == "spotify:track:t1"));
+        assert!(rewind.tracks.iter().any(|t| t.uri == "spotify:track:t4"));
     }
 }

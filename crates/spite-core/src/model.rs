@@ -2,9 +2,12 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use spite_api::{
-    AuthStatus, ConnectDevice, SimpleAlbum, SimplePlaylist, Track as ApiTrack,
+    Album as ApiAlbum, AuthStatus, ConnectDevice, SimpleAlbum, SimplePlaylist,
+    SimpleTrack as ApiSimpleTrack, Track as ApiTrack,
 };
-use spite_discovery::{CreatedForPlaylist, GenreShelf, RadioSource, ResolvedAlbum};
+use spite_discovery::{
+    CreatedForPlaylist, GenreShelf, MadeForYouKind, MadeForYouMix, RadioSource, ResolvedAlbum,
+};
 use spite_soloist::{
     RepeatMode, SoloistEntity, SoloistPosition, SoloistStatus, spotify_uri_id,
 };
@@ -77,6 +80,31 @@ impl TrackRef {
             artist_ids: track.artists.iter().map(|a| a.id.clone()).collect(),
             album_id: track.album.id.clone(),
             album_name: track.album.name.clone(),
+            cover_url,
+            duration_ms: track.duration_ms,
+            explicit: track.explicit,
+            source: if track.is_local {
+                TrackSource::Local(PathBuf::new())
+            } else {
+                TrackSource::Spotify
+            },
+        }
+    }
+
+    pub fn from_simple_track(track: &ApiSimpleTrack, album: &ApiAlbum) -> Self {
+        let cover_url = album
+            .images
+            .first()
+            .map(|img| img.url.clone())
+            .unwrap_or_default();
+        Self {
+            id: track.id.clone(),
+            uri: track.uri.clone(),
+            name: track.name.clone(),
+            artists: track.artists.iter().map(|a| a.name.clone()).collect(),
+            artist_ids: track.artists.iter().map(|a| a.id.clone()).collect(),
+            album_id: album.id.clone(),
+            album_name: album.name.clone(),
             cover_url,
             duration_ms: track.duration_ms,
             explicit: track.explicit,
@@ -226,6 +254,8 @@ pub struct QueueSnapshot {
     pub autoplay_uris: Vec<String>,
     #[serde(default)]
     pub local_queued_uris: Vec<String>,
+    #[serde(default)]
+    pub context_lookahead_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +322,37 @@ pub struct HomeDiscoveryMix {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalMix {
+    pub id: String,
+    pub kind: MadeForYouKind,
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub accent_hint: String,
+    #[serde(default)]
+    pub cover_urls: Vec<String>,
+    #[serde(default)]
+    pub tracks: Vec<TrackRef>,
+    pub updated_at: i64,
+}
+
+impl From<&MadeForYouMix> for PersonalMix {
+    fn from(mix: &MadeForYouMix) -> Self {
+        Self {
+            id: mix.id.clone(),
+            kind: mix.kind,
+            title: mix.title.clone(),
+            subtitle: mix.subtitle.clone(),
+            description: mix.description.clone(),
+            accent_hint: mix.accent_hint.clone(),
+            cover_urls: mix.cover_urls.clone(),
+            tracks: mix.tracks.iter().map(TrackRef::from_api_track).collect(),
+            updated_at: mix.updated_at,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchBundle {
     pub query: String,
     pub tracks: Vec<TrackRef>,
@@ -332,6 +393,8 @@ pub struct HomeDashboard {
     pub saved_albums: Vec<AlbumSummary>,
     #[serde(default)]
     pub home_mix: Option<HomeDiscoveryMix>,
+    #[serde(default)]
+    pub made_for_you: Vec<PersonalMix>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,6 +404,8 @@ pub struct DiscoverFeed {
     pub genre_shelves: Vec<GenreShelf>,
     #[serde(default)]
     pub created_for_playlists: Vec<CreatedForPlaylist>,
+    #[serde(default)]
+    pub made_for_you: Vec<PersonalMix>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

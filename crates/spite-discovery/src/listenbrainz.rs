@@ -152,6 +152,34 @@ impl ListenBrainzClient {
         parse_fresh_releases_json(&text)
     }
 
+    pub async fn user_fresh_releases(
+        &self,
+        username: &str,
+        days: u16,
+        sort: &str,
+    ) -> Result<Vec<FreshRelease>, ListenBrainzError> {
+        let trimmed = username.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let days = days.clamp(1, 90).to_string();
+        let url = format!("{LB_API_BASE}/user/{trimmed}/fresh_releases");
+        let resp = self
+            .http
+            .get(&url)
+            .query(&[
+                ("days", days.as_str()),
+                ("sort", sort),
+                ("past", "true"),
+                ("future", "false"),
+            ])
+            .send()
+            .await
+            .map_err(|e| ListenBrainzError::Network(e.to_string()))?;
+        let text = check_status_and_text(resp).await?;
+        parse_fresh_releases_json(&text)
+    }
+
     /// Resolves an artist name to a canonical MusicBrainz Artist MBID.
     pub async fn find_artist_mbid(&self, artist_name: &str) -> Result<Option<String>, ListenBrainzError> {
         let trimmed = artist_name.trim();
@@ -585,6 +613,24 @@ mod tests {
         assert_eq!(releases.len(), 1);
         assert_eq!(releases[0].release_name, "Hypernova");
         assert_eq!(releases[0].artist_credit_name, "Nora Synth");
+
+        let user_json = r#"{
+            "payload": {
+                "releases": [
+                    {
+                        "release_name": "Clancy",
+                        "artist_credit_name": "Twenty One Pilots",
+                        "release_date": "2026-12-10",
+                        "release_mbid": "rel-user-1"
+                    }
+                ],
+                "user_id": "tester"
+            }
+        }"#;
+        let user_releases = parse_fresh_releases_json(user_json).unwrap();
+        assert_eq!(user_releases.len(), 1);
+        assert_eq!(user_releases[0].release_name, "Clancy");
+        assert_eq!(user_releases[0].artist_credit_name, "Twenty One Pilots");
     }
 
     #[test]

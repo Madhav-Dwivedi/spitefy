@@ -474,17 +474,16 @@ async fn cmd_jam(engine: &AppEngine, args: &[String]) -> Result<(), String> {
 
 async fn cmd_discover(engine: &AppEngine, args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err("usage: spite-cli discover <fresh|radar|radio <artist>>".to_owned());
+        return Err("usage: spite-cli discover <fresh|radar|mixes|radio <artist>>".to_owned());
     };
     match sub {
         "fresh" => {
-            let list = engine
-                .discovery()
-                .fresh_releases(14, 10)
+            let feed = engine
+                .load_discover(14)
                 .await
                 .map_err(|e| e.to_string())?;
-            println!("ListenBrainz Fresh Releases (top {}):", list.len());
-            for item in list {
+            println!("Personalized Spotify Fresh Releases ({}):", feed.fresh_releases.len());
+            for item in feed.fresh_releases {
                 let spotify = item
                     .spotify_album
                     .as_ref()
@@ -496,6 +495,23 @@ async fn cmd_discover(engine: &AppEngine, args: &[String]) -> Result<(), String>
                     item.release.artist_credit_name,
                     item.release.release_name,
                     spotify
+                );
+            }
+            Ok(())
+        }
+        "mixes" => {
+            let mixes = engine
+                .load_made_for_you_mixes(false)
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("Made For You Mixes ({}):", mixes.len());
+            for m in mixes {
+                println!(
+                    "  - [{}] {} — {} ({} tracks)",
+                    m.id,
+                    m.title,
+                    m.subtitle,
+                    m.tracks.len()
                 );
             }
             Ok(())
@@ -798,7 +814,7 @@ fn print_usage() {
     println!("  queue                              Show Spotify Connect current track and queue");
     println!("  devices                            List Spotify Connect devices");
     println!("  jam status|queue <uri>|devices     Inspect Connect Jam status, queue tracks, list device flags");
-    println!("  discover fresh | radar | radio <artist>");
+    println!("  discover fresh | radar | mixes | radio <artist>");
     println!("  radio <artist <name> | song <track> --artist <artist>> [--popularity mainstream|balanced|deep]");
     println!("  blocklist [list|add-track <uri> [name]|add-artist <name>|remove <kind> <key>|clear]");
 }

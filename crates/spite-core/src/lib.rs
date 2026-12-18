@@ -14,7 +14,8 @@ pub use jam::{ConnectSessionMeta, JamCoordinator, validate_jam_invite_url};
 pub use model::{
     AlbumSummary, AppState, ArtistDetail, ArtistSummary, AutoplayState, AutoplayStatus,
     DiscoverFeed, HistoryEntry, HomeDashboard, HomeDiscoveryMix, JamRole, JamSessionState,
-    PlaybackSnapshot, PlaybackStatus, PlaybackTarget, PlaylistSummary, QueueSnapshot, SearchBundle,
-    TrackRef, TrackSource,
+    PersonalMix, PlaybackSnapshot, PlaybackStatus, PlaybackTarget, PlaylistSummary, QueueSnapshot,
+    SearchBundle, TrackRef, TrackSource,
 };
 pub use playback::{LocalPlaybackBackend, PlaybackController, RouteTarget, choose_route};
+pub use spite_discovery::MadeForYouKind;

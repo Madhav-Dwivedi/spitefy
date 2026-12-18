@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -166,7 +167,9 @@ pub struct PlaybackController {
     connect_meta: Mutex<ConnectSessionMeta>,
     local_queued_uris: Mutex<Vec<(String, Instant)>>,
     soloist_base_queue: Mutex<Vec<TrackRef>>,
+    remote_base_queue: Mutex<Vec<TrackRef>>,
     extended_connect_tail: Mutex<Vec<TrackRef>>,
+    context_lookahead: Mutex<(Option<String>, Vec<TrackRef>)>,
     last_local_play_at: Mutex<Option<Instant>>,
     cmd_lock: AsyncMutex<()>,
 }
@@ -192,7 +195,9 @@ impl PlaybackController {
             connect_meta: Mutex::new(ConnectSessionMeta::default()),
             local_queued_uris: Mutex::new(Vec::new()),
             soloist_base_queue: Mutex::new(Vec::new()),
+            remote_base_queue: Mutex::new(Vec::new()),
             extended_connect_tail: Mutex::new(Vec::new()),
+            context_lookahead: Mutex::new((None, Vec::new())),
             last_local_play_at: Mutex::new(None),
             cmd_lock: AsyncMutex::new(()),
         })
@@ -256,19 +261,163 @@ impl PlaybackController {
     }
 
     pub fn set_remote_upcoming(&self, upcoming: Vec<TrackRef>, autoplay_uris: Vec<String>) {
+        *self.soloist_base_queue.lock() = Vec::new();
+        *self.remote_base_queue.lock() = upcoming;
+        *self.extended_connect_tail.lock() = Vec::new();
+        self.queue_tx.send_modify(|q| {
+            q.autoplay_uris = autoplay_uris;
+        });
+        self.refresh_context_lookahead_from_store();
+    }
+
+    pub fn refresh_context_lookahead_from_store(&self) {
+        const MAX_QUEUE_DEPTH: usize = 85;
+        let snap = self.snapshot_tx.borrow().clone();
+        let (head, head_count) = {
+            let s_base = self.soloist_base_queue.lock().clone();
+            let r_base = self.remote_base_queue.lock().clone();
+            let tail = self.extended_connect_tail.lock().clone();
+            let base = if !s_base.is_empty() { s_base } else { r_base };
+            let mut combined = base;
+            combined.extend(tail);
+            let len = combined.len();
+            (combined, len)
+        };
+
+        if snap.shuffle || snap.context_uri.is_none() || head_count >= MAX_QUEUE_DEPTH {
+            *self.context_lookahead.lock() = (snap.context_uri.clone(), Vec::new());
+            self.rebuild_upcoming_queue();
+            return;
+        }
+
+        let ctx_uri = snap.context_uri.as_deref().unwrap_or("");
+        let context_tracks: Vec<TrackRef> = if let Some(pid) = ctx_uri.strip_prefix("spotify:playlist:") {
+            self.store
+                .get_playlist_tracks(pid)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|raw| serde_json::from_str::<TrackRef>(&raw).ok())
+                .collect()
+        } else if let Some(aid) = ctx_uri.strip_prefix("spotify:album:") {
+            self.store
+                .get_api_cache(&format!("album_tracks:{aid}"))
+                .ok()
+                .flatten()
+                .and_then(|entry| serde_json::from_str::<Vec<TrackRef>>(&entry.payload_json).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let mut lookahead = Vec::new();
+        if !context_tracks.is_empty() {
+            let start_idx = head
+                .iter()
+                .rev()
+                .find_map(|ht| {
+                    context_tracks
+                        .iter()
+                        .position(|ct| !ct.uri.is_empty() && ct.uri == ht.uri)
+                        .map(|idx| idx + 1)
+                })
+                .or_else(|| {
+                    snap.current_track.as_ref().and_then(|cur| {
+                        context_tracks
+                            .iter()
+                            .position(|ct| !ct.uri.is_empty() && ct.uri == cur.uri)
+                            .map(|idx| idx + 1)
+                    })
+                });
+
+            if let Some(start) = start_idx {
+                let mut seen: HashSet<String> = head.iter().map(|t| t.uri.clone()).collect();
+                if let Some(ref cur) = snap.current_track {
+                    seen.insert(cur.uri.clone());
+                }
+                let budget = MAX_QUEUE_DEPTH.saturating_sub(head_count);
+                for tr in context_tracks.into_iter().skip(start) {
+                    if lookahead.len() >= budget {
+                        break;
+                    }
+                    if !tr.uri.is_empty() && seen.insert(tr.uri.clone()) {
+                        lookahead.push(tr);
+                    }
+                }
+            }
+        }
+
+        *self.context_lookahead.lock() = (snap.context_uri, lookahead);
+        self.rebuild_upcoming_queue();
+    }
+
+    fn rebuild_upcoming_queue(&self) {
+        const MAX_QUEUE_DEPTH: usize = 85;
         let current_uri = self
             .snapshot_tx
             .borrow()
             .current_track
             .as_ref()
             .map(|t| t.uri.clone());
-        let local_uris = self.prune_local_queued_uris(current_uri.as_deref(), &upcoming);
-        *self.soloist_base_queue.lock() = Vec::new();
-        *self.extended_connect_tail.lock() = Vec::new();
-        self.queue_tx.send_modify(|q| {
-            q.upcoming = upcoming;
-            q.autoplay_uris = autoplay_uris;
-            q.local_queued_uris = local_uris;
+
+        let (combined, lookahead_len) = {
+            let s_base = self.soloist_base_queue.lock().clone();
+            let r_base = self.remote_base_queue.lock().clone();
+            let tail = self.extended_connect_tail.lock().clone();
+            let (_, lookahead) = self.context_lookahead.lock().clone();
+
+            let base = if !s_base.is_empty() { s_base } else { r_base };
+            let mut out = Vec::with_capacity(
+                (base.len() + tail.len() + lookahead.len()).min(MAX_QUEUE_DEPTH),
+            );
+            let mut seen = HashSet::new();
+            if let Some(ref cur) = current_uri {
+                seen.insert(cur.clone());
+            }
+            for t in base.into_iter().chain(tail) {
+                if out.len() >= MAX_QUEUE_DEPTH {
+                    break;
+                }
+                if !t.uri.is_empty() && seen.insert(t.uri.clone()) {
+                    out.push(t);
+                }
+            }
+            let head_len = out.len();
+            for t in lookahead {
+                if out.len() >= MAX_QUEUE_DEPTH {
+                    break;
+                }
+                if !t.uri.is_empty() && seen.insert(t.uri.clone()) {
+                    out.push(t);
+                }
+            }
+            let added_lookahead = out.len().saturating_sub(head_len);
+            (out, added_lookahead)
+        };
+
+        let local_uris = self.prune_local_queued_uris(current_uri.as_deref(), &combined);
+        self.queue_tx.send_if_modified(|q| {
+            let mut changed = false;
+            if q.upcoming != combined {
+                q.upcoming = combined.clone();
+                changed = true;
+            }
+            let prev_auto_len = q.autoplay_uris.len();
+            q.autoplay_uris.retain(|uri| {
+                Some(uri.as_str()) != current_uri.as_deref()
+                    && q.upcoming.iter().any(|t| t.uri == *uri)
+            });
+            if q.autoplay_uris.len() != prev_auto_len {
+                changed = true;
+            }
+            if q.local_queued_uris != local_uris {
+                q.local_queued_uris = local_uris.clone();
+                changed = true;
+            }
+            if q.context_lookahead_count != lookahead_len {
+                q.context_lookahead_count = lookahead_len;
+                changed = true;
+            }
+            changed
         });
     }
 
@@ -371,14 +520,7 @@ impl PlaybackController {
             self.maybe_record_spotify_play(&track, ctx.as_deref());
         }
 
-        let current_uri = self
-            .snapshot_tx
-            .borrow()
-            .current_track
-            .as_ref()
-            .map(|t| t.uri.clone());
-
-        let (merged_upcoming, tail_snapshot) = {
+        {
             let mut base = self.soloist_base_queue.lock();
             for tr in base.iter_mut() {
                 if tr.name.trim().is_empty()
@@ -390,35 +532,17 @@ impl PlaybackController {
             let base_ref = if !base.is_empty() {
                 base.clone()
             } else {
-                self.queue_tx.borrow().upcoming.clone()
-            };
-            let new_tail = extract_extended_connect_tail(&base_ref, &queue_refs);
-            *self.extended_connect_tail.lock() = new_tail.clone();
-
-            let combined = if base.is_empty() && !queue_refs.is_empty() {
                 queue_refs.clone()
-            } else {
-                let mut combined = base_ref;
-                combined.extend(new_tail.clone());
-                combined
             };
-            (combined, new_tail)
-        };
-
-        let local_uris = self.prune_local_queued_uris(current_uri.as_deref(), &merged_upcoming);
-        self.queue_tx.send_if_modified(|q| {
-            let mut changed = false;
-            if q.upcoming != merged_upcoming {
-                q.upcoming = merged_upcoming.clone();
-                changed = true;
+            if base.is_empty() && !queue_refs.is_empty() {
+                *self.remote_base_queue.lock() = queue_refs.clone();
+                *self.extended_connect_tail.lock() = Vec::new();
+            } else {
+                let new_tail = extract_extended_connect_tail(&base_ref, &queue_refs);
+                *self.extended_connect_tail.lock() = new_tail;
             }
-            if q.local_queued_uris != local_uris {
-                q.local_queued_uris = local_uris.clone();
-                changed = true;
-            }
-            let _ = &tail_snapshot;
-            changed
-        });
+        }
+        self.refresh_context_lookahead_from_store();
     }
 
     /// Updates internal playback and queue snapshots from one inbound Soloist
@@ -485,6 +609,7 @@ impl PlaybackController {
                         speed: 1.0,
                     };
                 });
+                self.refresh_context_lookahead_from_store();
             }
             SoloistEvent::PlaybackChanged { status } => {
                 if !soloist_currently_active && is_remote_target {
@@ -519,10 +644,12 @@ impl PlaybackController {
             SoloistEvent::DeviceChanged { is_active, .. } => {
                 if *is_active {
                     *self.explicit_remote_device.lock() = false;
+                    *self.remote_base_queue.lock() = Vec::new();
                     self.clear_connect_meta();
                 } else {
                     *self.soloist_base_queue.lock() = Vec::new();
                     *self.extended_connect_tail.lock() = Vec::new();
+                    *self.context_lookahead.lock() = (None, Vec::new());
                 }
                 self.snapshot_tx.send_modify(|cur| {
                     if *is_active {
@@ -536,19 +663,28 @@ impl PlaybackController {
                 if !soloist_currently_active && is_remote_target {
                     return None;
                 }
+                let next_uri = (!context.uri.is_empty()).then(|| context.uri.clone());
+                if self.context_lookahead.lock().0 != next_uri {
+                    *self.context_lookahead.lock() = (next_uri.clone(), Vec::new());
+                }
                 self.snapshot_tx.send_modify(|cur| {
-                    cur.context_uri = (!context.uri.is_empty()).then(|| context.uri.clone());
+                    cur.context_uri = next_uri;
                     cur.context_name = (!context.name.is_empty()).then(|| context.name.clone());
                 });
+                self.refresh_context_lookahead_from_store();
             }
             SoloistEvent::OptionsChanged { shuffle, repeat } => {
                 if !soloist_currently_active && is_remote_target {
                     return None;
                 }
+                if *shuffle {
+                    *self.context_lookahead.lock() = (None, Vec::new());
+                }
                 self.snapshot_tx.send_modify(|cur| {
                     cur.shuffle = *shuffle;
                     cur.repeat = *repeat;
                 });
+                self.refresh_context_lookahead_from_store();
             }
             SoloistEvent::QueueChanged { upcoming } => {
                 if !soloist_currently_active && is_remote_target {
@@ -573,12 +709,12 @@ impl PlaybackController {
                     })
                     .collect();
 
-                let merged_items = {
+                {
                     *self.soloist_base_queue.lock() = merged_base.clone();
+                    *self.remote_base_queue.lock() = Vec::new();
                     let mut tail = self.extended_connect_tail.lock();
                     if merged_base.is_empty() {
                         tail.clear();
-                        merged_base
                     } else {
                         while let Some(front) = tail.first() {
                             if Some(front.uri.as_str()) == current_uri.as_deref()
@@ -589,25 +725,15 @@ impl PlaybackController {
                                 break;
                             }
                         }
-                        let mut combined = merged_base;
-                        combined.extend(tail.clone());
-                        combined
                     }
-                };
-                let local_uris =
-                    self.prune_local_queued_uris(current_uri.as_deref(), &merged_items);
-                self.queue_tx.send_modify(|q| {
-                    q.upcoming = merged_items;
-                    q.autoplay_uris.retain(|uri| {
-                        Some(uri.as_str()) != current_uri.as_deref()
-                            && q.upcoming.iter().any(|t| t.uri == *uri)
-                    });
-                    q.local_queued_uris = local_uris;
-                });
+                }
+                self.refresh_context_lookahead_from_store();
             }
             SoloistEvent::Disconnected => {
                 *self.soloist_base_queue.lock() = Vec::new();
+                *self.remote_base_queue.lock() = Vec::new();
                 *self.extended_connect_tail.lock() = Vec::new();
+                *self.context_lookahead.lock() = (None, Vec::new());
                 self.snapshot_tx.send_modify(|cur| {
                     if matches!(cur.target, PlaybackTarget::Soloist) {
                         cur.target = PlaybackTarget::None;
@@ -1696,6 +1822,79 @@ mod tests {
         });
         assert_eq!(ctrl.queue().upcoming.len(), 20);
         assert_eq!(ctrl.queue().upcoming[10].uri, "spotify:track:t11");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_lookahead_extends_unshuffled_playlist_queue_past_20_and_clears_on_shuffle() {
+        use spite_api::SpotifyAuth;
+        use spite_soloist::{SoloistConfig, SoloistEntity, SoloistSnapshot};
+
+        let dir = std::env::temp_dir().join(format!("spite_pb_lookahead_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = spite_store::AppPaths::in_dir(dir.clone());
+        paths.ensure_dirs().unwrap();
+        let store = Store::open(&paths.db_path).unwrap();
+        let auth = SpotifyAuth::new(String::new());
+        let api = SpotifyApiClient::new(auth);
+        let soloist = SoloistManager::new(SoloistConfig::new(paths.soloist_root.clone()));
+        let ctrl = PlaybackController::new(soloist, api, Arc::clone(&store), None);
+
+        let playlist_tracks: Vec<String> = (1..=50)
+            .map(|i| {
+                serde_json::to_string(&TrackRef {
+                    id: format!("p{i}"),
+                    uri: format!("spotify:track:p{i}"),
+                    name: format!("Track {i}"),
+                    artists: vec!["Artist".into()],
+                    ..TrackRef::default()
+                })
+                .unwrap()
+            })
+            .collect();
+        store
+            .replace_playlist_snapshot("pl_deep", "snap1", "\"Deep\"", &playlist_tracks)
+            .unwrap();
+
+        ctrl.apply_soloist_event(&SoloistEvent::PlaybackState(Box::new(SoloistSnapshot {
+            status: "playing".into(),
+            item: SoloistEntity {
+                uri: "spotify:track:p1".into(),
+                name: "Track 1".into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            },
+            context: SoloistEntity {
+                uri: "spotify:playlist:pl_deep".into(),
+                name: "Deep".into(),
+                ..Default::default()
+            },
+            shuffle: false,
+            is_active: true,
+            ..Default::default()
+        })));
+        let ten_next: Vec<SoloistEntity> = (2..=11)
+            .map(|i| SoloistEntity {
+                uri: format!("spotify:track:p{i}"),
+                name: format!("Track {i}"),
+                ..Default::default()
+            })
+            .collect();
+        ctrl.apply_soloist_event(&SoloistEvent::QueueChanged { upcoming: ten_next });
+
+        let q = ctrl.queue();
+        assert_eq!(q.upcoming.len(), 49);
+        assert_eq!(q.context_lookahead_count, 39);
+        assert_eq!(q.upcoming.last().unwrap().uri, "spotify:track:p50");
+
+        ctrl.apply_soloist_event(&SoloistEvent::OptionsChanged {
+            shuffle: true,
+            repeat: RepeatMode::Off,
+        });
+        let q_shuf = ctrl.queue();
+        assert_eq!(q_shuf.upcoming.len(), 10);
+        assert_eq!(q_shuf.context_lookahead_count, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

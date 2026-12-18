@@ -394,6 +394,7 @@ impl AutoplayCoordinator {
                 lastfm_api_key,
                 max_spotify_searches: 8,
                 allow_network_resolve: true,
+                include_seed_track: false,
             })
             .await
         {

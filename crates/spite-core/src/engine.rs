@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use spite_api::{
-    ApiError, AuthStart, ConnectDevice, Paging, PlayOffset, Playlist, PlaylistTrackItem,
-    SearchType, SpotifyApiClient, SpotifyAuth, TimeRange,
+    ApiError, Artist, AuthStart, ConnectDevice, Paging, PlayOffset, Playlist, PlaylistTrackItem,
+    SearchType, SpotifyApiClient, SpotifyAuth, TimeRange, Track as ApiTrack,
 };
 use spite_discovery::{
     DiscoveryEngine, DiscoveryError, DiscoveryPopularity, RadioMixResult, RadioOptions, RadioSeed,
-    ResolvedLbPlaylist,
+    ResolvedLbPlaylist, TasteProfile,
 };
 use spite_soloist::{
     RepeatMode, SoloistCommand, SoloistConfig, SoloistError, SoloistEvent, SoloistManager,
@@ -25,8 +25,8 @@ use crate::autoplay::AutoplayCoordinator;
 use crate::jam::JamCoordinator;
 use crate::model::{
     AlbumSummary, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HistoryEntry, HomeDashboard,
-    HomeDiscoveryMix, JamSessionState, PlaybackSnapshot, PlaybackStatus, PlaylistSummary,
-    SearchBundle, TrackRef, TrackSource,
+    HomeDiscoveryMix, JamSessionState, PersonalMix, PlaybackSnapshot, PlaybackStatus,
+    PlaylistSummary, SearchBundle, TrackRef, TrackSource,
 };
 use crate::playback::{LocalPlaybackBackend, PlaybackController, PlaybackError};
 
@@ -560,11 +560,20 @@ impl AppEngine {
         );
 
         let raw_recent: Vec<TrackRef> = match recently_played_api {
-            Some(cursor) => cursor
-                .items
-                .iter()
-                .map(|item| TrackRef::from_api_track(&item.track))
-                .collect(),
+            Some(cursor) => {
+                let api_recent: Vec<ApiTrack> =
+                    cursor.items.iter().map(|item| item.track.clone()).collect();
+                if let Ok(json) = serde_json::to_string(&api_recent) {
+                    let _ = self
+                        .store
+                        .set_api_cache("spotify:recently_played:30", None, &json, 900);
+                }
+                cursor
+                    .items
+                    .iter()
+                    .map(|item| TrackRef::from_api_track(&item.track))
+                    .collect()
+            }
             None => self
                 .store
                 .recent_history(24)
@@ -585,10 +594,28 @@ impl AppEngine {
             }
         }
 
-        let top_tracks = propagate_critical_api_err(top_tracks_res)?
+        let top_tracks_page = propagate_critical_api_err(top_tracks_res)?;
+        if top_range == TimeRange::ShortTerm
+            && let Some(ref p) = top_tracks_page
+            && let Ok(json) = serde_json::to_string(&p.items)
+        {
+            let _ = self
+                .store
+                .set_api_cache("spotify:top_tracks:short_term", None, &json, 6 * 3600);
+        }
+        let top_tracks = top_tracks_page
             .map(|p| p.items.iter().map(TrackRef::from_api_track).collect())
             .unwrap_or_default();
-        let top_artists: Vec<ArtistSummary> = propagate_critical_api_err(top_artists_res)?
+
+        let top_artists_page = propagate_critical_api_err(top_artists_res)?;
+        if let Some(ref p) = top_artists_page
+            && let Ok(json) = serde_json::to_string(&p.items)
+        {
+            let _ = self
+                .store
+                .set_api_cache("spotify:top_artists:short_term", None, &json, 6 * 3600);
+        }
+        let top_artists: Vec<ArtistSummary> = top_artists_page
             .map(|p| {
                 p.items
                     .into_iter()
@@ -638,11 +665,12 @@ impl AppEngine {
                     .first()
                     .and_then(|t| t.artists.first().cloned())
             });
-        let home_mix = self
-            .load_home_discovery_mix_internal(false, seed_hint.as_deref())
-            .await
-            .ok()
-            .flatten();
+        let (home_mix_res, made_for_you_res) = tokio::join!(
+            self.load_home_discovery_mix_internal(false, seed_hint.as_deref()),
+            self.load_made_for_you_mixes(false),
+        );
+        let home_mix = home_mix_res.ok().flatten();
+        let made_for_you = made_for_you_res.unwrap_or_default();
 
         Ok(HomeDashboard {
             recently_played,
@@ -651,26 +679,204 @@ impl AppEngine {
             quick_playlists,
             saved_albums,
             home_mix,
+            made_for_you,
         })
     }
 
     pub async fn load_discover(&self, fresh_days: u16) -> Result<DiscoverFeed, AppError> {
         let lb_user = self.settings.lock().listenbrainz_username.trim().to_owned();
-        let radar = if self.auth.status().connected {
+        let lb_opt = (!lb_user.is_empty()).then_some(lb_user.as_str());
+        let connected = self.auth.status().connected;
+
+        let radar = if connected {
             self.discovery.release_radar(20, 8).await.unwrap_or_default()
         } else {
             Vec::new()
         };
-        let (fresh, created_for_playlists) = tokio::join!(
-            self.discovery.fresh_releases(fresh_days, 12),
+
+        let mut taste_artists: Vec<String> = Vec::new();
+        for a in &radar {
+            for art in &a.artists {
+                if !art.name.trim().is_empty() {
+                    taste_artists.push(art.name.clone());
+                }
+            }
+        }
+        if let Some(cached_top) =
+            read_cached_json::<Vec<Artist>>(&self.store, "spotify:top_artists:short_term")
+        {
+            for art in cached_top {
+                if !art.name.trim().is_empty() {
+                    taste_artists.push(art.name);
+                }
+            }
+        }
+
+        let (fresh, created_for_playlists, made_for_you) = tokio::join!(
+            self.discovery
+                .personalized_fresh_releases(fresh_days, 16, lb_opt, &taste_artists),
             self.discovery.listenbrainz_personal_playlists(&lb_user),
+            self.load_made_for_you_mixes(false),
         );
         Ok(DiscoverFeed {
             release_radar: radar.iter().map(AlbumSummary::from).collect(),
             fresh_releases: fresh.unwrap_or_default(),
             genre_shelves: DiscoveryEngine::curated_genres(),
             created_for_playlists: created_for_playlists.unwrap_or_default(),
+            made_for_you: made_for_you.unwrap_or_default(),
         })
+    }
+
+    pub async fn load_made_for_you_mixes(
+        &self,
+        force_refresh: bool,
+    ) -> Result<Vec<PersonalMix>, AppError> {
+        let connected = self.auth.status().connected;
+        let (local_hour, utc_offset_secs) = local_hour_and_utc_offset();
+
+        let short_term_tracks = match read_cached_json::<Vec<ApiTrack>>(
+            &self.store,
+            "spotify:top_tracks:short_term",
+        ) {
+            Some(v) => v,
+            None if connected => match self.api.top_tracks(TimeRange::ShortTerm, 30, 0).await {
+                Ok(p) => {
+                    if let Ok(json) = serde_json::to_string(&p.items) {
+                        let _ = self.store.set_api_cache(
+                            "spotify:top_tracks:short_term",
+                            None,
+                            &json,
+                            6 * 3600,
+                        );
+                    }
+                    p.items
+                }
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+
+        let long_term_tracks = match read_cached_json::<Vec<ApiTrack>>(
+            &self.store,
+            "spotify:top_tracks:long_term",
+        ) {
+            Some(v) => v,
+            None if connected => match self.api.top_tracks(TimeRange::LongTerm, 30, 0).await {
+                Ok(p) => {
+                    if let Ok(json) = serde_json::to_string(&p.items) {
+                        let _ = self.store.set_api_cache(
+                            "spotify:top_tracks:long_term",
+                            None,
+                            &json,
+                            24 * 3600,
+                        );
+                    }
+                    p.items
+                }
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+
+        let top_artists = match read_cached_json::<Vec<Artist>>(
+            &self.store,
+            "spotify:top_artists:short_term",
+        ) {
+            Some(v) => v,
+            None if connected => match self.api.top_artists(TimeRange::ShortTerm, 15, 0).await {
+                Ok(p) => {
+                    if let Ok(json) = serde_json::to_string(&p.items) {
+                        let _ = self.store.set_api_cache(
+                            "spotify:top_artists:short_term",
+                            None,
+                            &json,
+                            6 * 3600,
+                        );
+                    }
+                    p.items
+                }
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+
+        let saved_tracks = match read_cached_json::<Vec<ApiTrack>>(
+            &self.store,
+            "spotify:saved_tracks:30",
+        ) {
+            Some(v) => v,
+            None if connected => match self.api.saved_tracks(30, 0).await {
+                Ok(p) => {
+                    let tracks: Vec<ApiTrack> = p.items.into_iter().map(|s| s.track).collect();
+                    if let Ok(json) = serde_json::to_string(&tracks) {
+                        let _ = self.store.set_api_cache(
+                            "spotify:saved_tracks:30",
+                            None,
+                            &json,
+                            6 * 3600,
+                        );
+                    }
+                    tracks
+                }
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+
+        let recently_played = match read_cached_json::<Vec<ApiTrack>>(
+            &self.store,
+            "spotify:recently_played:30",
+        ) {
+            Some(v) => v,
+            None if connected => match self.api.recently_played(30).await {
+                Ok(p) => {
+                    let tracks: Vec<ApiTrack> = p.items.into_iter().map(|i| i.track).collect();
+                    if let Ok(json) = serde_json::to_string(&tracks) {
+                        let _ = self.store.set_api_cache(
+                            "spotify:recently_played:30",
+                            None,
+                            &json,
+                            900,
+                        );
+                    }
+                    tracks
+                }
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+
+        let profile = TasteProfile {
+            short_term_tracks,
+            long_term_tracks,
+            top_artists,
+            recently_played,
+            saved_tracks,
+            local_hour,
+            utc_offset_secs,
+        };
+
+        let (lb_user, lastfm_key) = {
+            let s = self.settings.lock();
+            let lb = s.listenbrainz_username.trim().to_owned();
+            let lfm = s.lastfm_api_key.trim().to_owned();
+            (
+                (!lb.is_empty()).then_some(lb),
+                (!lfm.is_empty()).then_some(lfm),
+            )
+        };
+
+        let raw = self
+            .discovery
+            .build_made_for_you_mixes(
+                &profile,
+                lb_user.as_deref(),
+                lastfm_key.as_deref(),
+                connected,
+                force_refresh,
+            )
+            .await?;
+        Ok(raw.iter().map(PersonalMix::from).collect())
     }
 
     pub async fn load_library(&self) -> Result<LibraryOverview, AppError> {
@@ -1007,6 +1213,7 @@ impl AppEngine {
                 lastfm_api_key: key,
                 max_spotify_searches: 15,
                 allow_network_resolve: true,
+                include_seed_track: true,
             })
             .await?)
     }
@@ -1138,6 +1345,7 @@ impl AppEngine {
                     lastfm_api_key: lastfm_key,
                     max_spotify_searches: 8,
                     allow_network_resolve: true,
+                    include_seed_track: false,
                 })
                 .await?
         } else {
@@ -1342,6 +1550,7 @@ impl AppEngine {
                 &meta,
                 &track_jsons,
             );
+            self.playback.refresh_context_lookahead_from_store();
         }
         Ok(playlist)
     }
@@ -1393,7 +1602,24 @@ impl AppEngine {
     }
 
     pub async fn load_album(&self, album_id: &str) -> Result<spite_api::Album, AppError> {
-        Ok(self.api.album(album_id).await?)
+        let album = self.api.album(album_id).await?;
+        if let Some(ref tracks) = album.tracks {
+            let refs: Vec<TrackRef> = tracks
+                .items
+                .iter()
+                .map(|t| TrackRef::from_simple_track(t, &album))
+                .collect();
+            if let Ok(json) = serde_json::to_string(&refs) {
+                let _ = self.store.set_api_cache(
+                    &format!("album_tracks:{album_id}"),
+                    None,
+                    &json,
+                    24 * 3600,
+                );
+                self.playback.refresh_context_lookahead_from_store();
+            }
+        }
+        Ok(album)
     }
 
     pub async fn load_artist_detail(&self, artist_id: &str) -> Result<ArtistDetail, AppError> {
@@ -2053,6 +2279,79 @@ impl AppEngine {
             changed
         });
     }
+}
+
+fn read_cached_json<T: for<'de> Deserialize<'de>>(store: &Store, key: &str) -> Option<T> {
+    let cached = store.get_api_cache(key).ok().flatten()?;
+    if !cached.is_fresh {
+        return None;
+    }
+    serde_json::from_str::<T>(&cached.payload_json).ok()
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(windows)]
+fn local_hour_and_utc_offset() -> (u8, i64) {
+    #[repr(C)]
+    struct SystemTimeWin {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+    unsafe extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+    let mut local = SystemTimeWin {
+        w_year: 0,
+        w_month: 0,
+        w_day_of_week: 0,
+        w_day: 0,
+        w_hour: 0,
+        w_minute: 0,
+        w_second: 0,
+        w_milliseconds: 0,
+    };
+    unsafe { GetLocalTime(&mut local) };
+    let local_hour = (local.w_hour % 24) as u8;
+    let now_utc = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let local_days = days_from_civil(
+        i64::from(local.w_year),
+        i64::from(local.w_month.clamp(1, 12)),
+        i64::from(local.w_day.clamp(1, 31)),
+    );
+    let local_secs = local_days * 86_400
+        + i64::from(local.w_hour) * 3600
+        + i64::from(local.w_minute) * 60
+        + i64::from(local.w_second);
+    let raw_diff = local_secs - now_utc;
+    let rounded = ((raw_diff + if raw_diff >= 0 { 450 } else { -450 }) / 900) * 900;
+    (local_hour, rounded.clamp(-12 * 3600, 14 * 3600))
+}
+
+#[cfg(not(windows))]
+fn local_hour_and_utc_offset() -> (u8, i64) {
+    let now_utc = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    (((now_utc.rem_euclid(86_400)) / 3600) as u8, 0)
 }
 
 fn collect_recent_playlist_ids(

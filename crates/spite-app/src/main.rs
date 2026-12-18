@@ -7,10 +7,13 @@ mod fonts;
 mod preset;
 mod renderer;
 mod shader;
+mod single_instance;
 mod state;
 mod theme;
 mod views;
 mod win_backdrop;
+mod win_smtc;
+mod win_tray;
 
 use std::cell::Cell;
 
@@ -29,6 +32,16 @@ fn load_early_settings() -> (spite_store::AppSettings, std::path::PathBuf) {
 
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    let mut instance_guard = match single_instance::acquire_or_forward() {
+        single_instance::AcquireResult::Primary(guard) => Some(guard),
+        single_instance::AcquireResult::SecondaryForwarded => {
+            log::info!("forwarded launch to existing spitefy instance; exiting");
+            return Ok(());
+        }
+        single_instance::AcquireResult::Bypassed => None,
+    };
+    let initial_uri = single_instance::extract_spotify_uri_arg();
 
     let (early_settings, settings_path) = load_early_settings();
     let active_renderer = renderer::init(&early_settings.renderer);
@@ -88,13 +101,14 @@ fn main() -> eframe::Result<()> {
                 );
             }
 
-            if let Some(h) = hwnd(cc) {
+            let raw_hwnd = hwnd(cc);
+            if let Some(h) = raw_hwnd {
                 win_backdrop::prepare(h);
                 views::titlebar::set_hwnd(h, gl_vendor.as_deref());
             }
 
             let bg = shader::Background::register(cc);
-            let app = views::SpiteApp::new(cc, bg)
+            let app = views::SpiteApp::new(cc, bg, raw_hwnd, initial_uri.clone())
                 .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.into() })?;
 
             started.set(true);
@@ -122,6 +136,8 @@ fn main() -> eframe::Result<()> {
             .and_then(|exe| std::process::Command::new(exe).args(&args).spawn())
             .is_ok()
     };
+
+    drop(instance_guard.take());
 
     if let Err(error) = &run
         && !started.get()

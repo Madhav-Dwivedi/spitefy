@@ -43,17 +43,38 @@ pub struct SpiteApp {
     karaoke_state: KaraokeState,
     last_preset_id: String,
     last_theme_light: Option<bool>,
+    smtc: Option<crate::win_smtc::WinSmtc>,
+    force_quit: bool,
+    pending_open_uri: Option<String>,
     #[cfg(debug_assertions)]
     qa: QaDriver,
 }
 
 impl SpiteApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, bg: Background) -> Result<Self, String> {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        bg: Background,
+        raw_hwnd: Option<*mut std::ffi::c_void>,
+        initial_uri: Option<String>,
+    ) -> Result<Self, String> {
         let bridge = Bridge::new(cc.egui_ctx.clone())?;
         let covers = CoverCache::new(bridge.runtime_handle());
         let initial_app = bridge.initial_state();
         let dotenv_id = read_dotenv_client_id();
         let mut state = UiState::new(initial_app, dotenv_id);
+
+        crate::single_instance::set_egui_ctx(&cc.egui_ctx);
+        crate::win_tray::set_egui_ctx(&cc.egui_ctx);
+        let smtc = raw_hwnd.and_then(|h| {
+            let _ = crate::win_tray::init(h);
+            match crate::win_smtc::WinSmtc::new(h) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    log::warn!("WinSmtc init skipped: {err}");
+                    None
+                }
+            }
+        });
 
         preset::set_active(&state.app.settings.theme_id);
         let p = preset::active();
@@ -87,9 +108,33 @@ impl SpiteApp {
             karaoke_state: KaraokeState::default(),
             last_preset_id: p.id.clone(),
             last_theme_light: Some(is_light),
+            smtc,
+            force_quit: false,
+            pending_open_uri: initial_uri,
             #[cfg(debug_assertions)]
             qa: QaDriver::from_env(),
         })
+    }
+
+    fn handle_spotify_uri(&mut self, uri: &str, reqs: &mut Vec<UiRequest>) {
+        if let Some(id) = uri.strip_prefix("spotify:playlist:")
+            && !id.is_empty()
+        {
+            self.state.navigate(Route::Playlist(id.to_owned()));
+            self.sync_route_load(reqs);
+        } else if let Some(id) = uri.strip_prefix("spotify:album:")
+            && !id.is_empty()
+        {
+            self.state.navigate(Route::Album(id.to_owned()));
+            self.sync_route_load(reqs);
+        } else if let Some(id) = uri.strip_prefix("spotify:artist:")
+            && !id.is_empty()
+        {
+            self.state.navigate(Route::Artist(id.to_owned()));
+            self.sync_route_load(reqs);
+        } else if uri.starts_with("spotify:") {
+            reqs.push(UiRequest::PlayUri(uri.to_owned()));
+        }
     }
 
     fn drain_responses(&mut self, reqs: &mut Vec<UiRequest>) {
@@ -1243,6 +1288,8 @@ impl eframe::App for SpiteApp {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        crate::win_tray::remove();
+        self.smtc = None;
         self.bg.destroy(gl);
     }
 
@@ -1267,8 +1314,65 @@ impl eframe::App for SpiteApp {
             self.poll_qa(&ctx, &mut reqs);
             self.apply_qa_overrides();
         }
+        if self.state.app.auth.connected
+            && let Some(uri) = self.pending_open_uri.take()
+        {
+            self.handle_spotify_uri(&uri, &mut reqs);
+        }
+        for msg in crate::single_instance::drain_messages() {
+            match msg {
+                crate::single_instance::InstanceMessage::Show => {
+                    crate::win_tray::show_window();
+                }
+                crate::single_instance::InstanceMessage::OpenUri(uri) => {
+                    crate::win_tray::show_window();
+                    if self.state.app.auth.connected {
+                        self.handle_spotify_uri(&uri, &mut reqs);
+                    } else {
+                        self.pending_open_uri = Some(uri);
+                    }
+                }
+            }
+        }
+        for tray_act in crate::win_tray::drain_actions() {
+            match tray_act {
+                crate::win_tray::TrayAction::Show => crate::win_tray::show_window(),
+                crate::win_tray::TrayAction::ToggleShow => crate::win_tray::toggle_window_visibility(),
+                crate::win_tray::TrayAction::PlayPause => {
+                    if self.state.app.playback.status == PlaybackStatus::Playing {
+                        reqs.push(UiRequest::Pause);
+                    } else {
+                        reqs.push(UiRequest::Play);
+                    }
+                }
+                crate::win_tray::TrayAction::Next => reqs.push(UiRequest::Next),
+                crate::win_tray::TrayAction::Prev => reqs.push(UiRequest::Prev),
+                crate::win_tray::TrayAction::Quit => {
+                    self.force_quit = true;
+                    crate::win_tray::show_window();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
         self.sync_current_track(&ctx, &mut reqs);
         self.tick_sleep_timer(&ctx, now, &mut reqs);
+        if let Some(smtc) = self.smtc.as_mut() {
+            smtc.sync(&self.state.app.playback, self.state.app.settings.smtc_enabled);
+        }
+        if crate::win_tray::is_active() {
+            let tip = match self.state.app.playback.current_track.as_ref() {
+                Some(t) => {
+                    let suffix = if self.state.app.playback.status == PlaybackStatus::Paused {
+                        " [Paused]"
+                    } else {
+                        ""
+                    };
+                    format!("spitefy — {} — {}{suffix}", t.name, t.artist_line())
+                }
+                None => "spitefy".to_owned(),
+            };
+            crate::win_tray::update_tooltip(&tip);
+        }
 
         for action in titlebar::drain_media_actions() {
             match action {
@@ -1335,6 +1439,18 @@ impl eframe::App for SpiteApp {
         );
 
         // Global modifier shortcuts (always active)
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Q)) {
+            self.force_quit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.state.app.settings.close_to_tray
+            && !self.force_quit
+            && crate::win_tray::is_active()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            crate::win_tray::hide_window();
+        }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
             self.state.context_menu = None;
             self.state.settings_overlay_open = false;
@@ -1932,6 +2048,7 @@ impl SpiteApp {
         for token in cmds.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             match token {
                 "close" => {
+                    self.force_quit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 "seed_demo" => {

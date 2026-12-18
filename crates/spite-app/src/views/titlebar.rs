@@ -711,6 +711,12 @@ pub enum MediaAction {
 
 static MEDIA_QUEUE: parking_lot::Mutex<Vec<MediaAction>> = parking_lot::Mutex::new(Vec::new());
 
+pub fn push_media_action(action: MediaAction) {
+    MEDIA_QUEUE.lock().push(action);
+    #[cfg(windows)]
+    frame::request_repaint();
+}
+
 pub fn drain_media_actions() -> Vec<MediaAction> {
     let mut q = MEDIA_QUEUE.lock();
     std::mem::take(&mut *q)
@@ -751,6 +757,12 @@ mod frame {
 
     static STRIPPED: AtomicU32 = AtomicU32::new(0);
     static SNAP_LAYOUTS: AtomicBool = AtomicBool::new(false);
+
+    pub fn request_repaint() {
+        if let Some(ctx) = &SNAP.lock().unwrap_or_else(|e| e.into_inner()).ctx {
+            ctx.request_repaint();
+        }
+    }
 
     pub fn windhawk() -> bool {
         unsafe { GetModuleHandleW(w!("libc++.whl")).is_ok() }
@@ -955,6 +967,9 @@ mod frame {
             if msg == WM_NCDESTROY {
                 let _ = RemoveWindowSubclass(hwnd, Some(proc), 1);
                 return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+            if let Some(res) = crate::win_tray::handle_window_message(hwnd, msg, wparam, lparam) {
+                return res;
             }
             const WM_APPCOMMAND: u32 = 0x0319;
             if msg == WM_APPCOMMAND {

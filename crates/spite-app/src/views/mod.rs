@@ -491,6 +491,17 @@ impl SpiteApp {
                     }
                     self.state.lyrics_cache.insert(track_key, result);
                 }
+                UiResponse::LocalFilesLoaded(tracks) => {
+                    self.state.local_tracks = tracks;
+                    self.state.local_loaded = true;
+                    self.state.local_scan_loading = false;
+                }
+                UiResponse::LastFmAuthStarted => {
+                    self.state.lastfm_auth_pending = true;
+                }
+                UiResponse::LastFmAuthCompleted => {
+                    self.state.lastfm_auth_pending = false;
+                }
                 UiResponse::Toast(msg) => self.state.set_toast(msg),
                 UiResponse::Error(err) => {
                     self.state.loading_home = false;
@@ -501,6 +512,7 @@ impl SpiteApp {
                     self.state.lb_playlist_loading = false;
                     self.state.loading_search = false;
                     self.state.loading_library = false;
+                    self.state.local_scan_loading = false;
                     self.state.loading_detail = false;
                     self.state.loading_queue = false;
                     self.state.loading_history = false;
@@ -2143,6 +2155,7 @@ impl SpiteApp {
                         "liked" => LibraryTab::SavedTracks,
                         "albums" => LibraryTab::SavedAlbums,
                         "artists" => LibraryTab::FollowedArtists,
+                        "local" => LibraryTab::LocalFiles,
                         _ => self.state.library_tab,
                     };
                 }
@@ -2154,6 +2167,7 @@ impl SpiteApp {
                         "window" => SettingsCategory::Window,
                         "spotify" => SettingsCategory::Spotify,
                         "discovery" => SettingsCategory::Discovery,
+                        "integrations" => SettingsCategory::Integrations,
                         "data" => SettingsCategory::Data,
                         _ => self.state.settings_tab,
                     };
@@ -2947,6 +2961,79 @@ impl SpiteApp {
         }
         if self.state.app.devices.is_empty() {
             self.state.app.devices = Self::qa_demo_devices();
+        }
+        if !self.state.local_loaded {
+            let make_local = |file: &str, title: &str, artist: &str, album: &str, dur_ms: u32| {
+                let p = std::path::PathBuf::from(file);
+                TrackRef {
+                    id: format!("local:file:{file}"),
+                    uri: format!("local:file:{file}"),
+                    name: title.into(),
+                    artists: vec![artist.into()],
+                    artist_ids: Vec::new(),
+                    album_id: String::new(),
+                    album_name: album.into(),
+                    cover_url: String::new(),
+                    duration_ms: dur_ms,
+                    explicit: false,
+                    source: TrackSource::Local(p),
+                }
+            };
+            self.state.app.settings.local_music_dirs = vec![
+                r"D:\Music\Lossless FLAC".to_owned(),
+                r"C:\Users\maddy\Music\Live Sets".to_owned(),
+            ];
+            self.state.local_tracks = vec![
+                make_local(
+                    r"D:\Music\Lossless FLAC\Bandito (24-bit).flac",
+                    "Bandito (24-bit Master)",
+                    "Twenty One Pilots",
+                    "Trench (FLAC)",
+                    330_000,
+                ),
+                make_local(
+                    r"D:\Music\Lossless FLAC\Let It Happen.flac",
+                    "Let It Happen (Lossless)",
+                    "Tame Impala",
+                    "Currents (FLAC)",
+                    467_000,
+                ),
+                make_local(
+                    r"C:\Users\maddy\Music\Live Sets\Midnight City (Live).wav",
+                    "Midnight City (Red Rocks Live)",
+                    "M83",
+                    "Live Archive (WAV)",
+                    264_000,
+                ),
+                make_local(
+                    r"C:\Users\maddy\Music\Live Sets\Veridis Quo.mp3",
+                    "Veridis Quo (320kbps)",
+                    "Daft Punk",
+                    "Discovery",
+                    345_000,
+                ),
+            ];
+            self.state.local_loaded = true;
+            self.state.local_scan_loading = false;
+            self.state.app.settings.close_to_tray = true;
+            self.state.app.settings.smtc_enabled = true;
+            self.state.app.settings.discord_rpc_enabled = true;
+            self.state.app.settings.scrobble_listenbrainz = true;
+            self.state.app.settings.scrobble_lastfm = true;
+            self.state.app.discord = spite_core::DiscordRpcStatus::Connected;
+            self.state.app.scrobble = spite_core::ScrobbleStatus {
+                listenbrainz_enabled: true,
+                listenbrainz_configured: true,
+                lastfm_enabled: true,
+                lastfm_connected: true,
+                lastfm_username: Some("maddy_scrobbles".to_owned()),
+                lastfm_has_api_secret: true,
+                lastfm_auth_pending: false,
+                pending_retries: 0,
+                total_scrobbled: 42,
+                last_scrobbled_track: Some("Twenty One Pilots — Bandito".to_owned()),
+                last_error: None,
+            };
         }
     }
 

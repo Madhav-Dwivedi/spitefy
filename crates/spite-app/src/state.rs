@@ -59,6 +59,7 @@ pub enum LibraryTab {
     SavedTracks,
     SavedAlbums,
     FollowedArtists,
+    LocalFiles,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,16 +154,18 @@ pub enum SettingsCategory {
     Window,
     Spotify,
     Discovery,
+    Integrations,
     Data,
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Playback,
         Self::Window,
         Self::Spotify,
         Self::Discovery,
+        Self::Integrations,
         Self::Data,
     ];
 
@@ -173,6 +176,7 @@ impl SettingsCategory {
             Self::Window => "Window & Chrome",
             Self::Spotify => "Spotify & Soloist",
             Self::Discovery => "Discovery & Autoplay",
+            Self::Integrations => "Integrations & Scrobbling",
             Self::Data => "Storage & Diagnostics",
         }
     }
@@ -217,6 +221,11 @@ pub struct UiState {
     pub library_loaded: bool,
     pub library_tab: LibraryTab,
     pub liked_sort: TrackSort,
+    pub local_tracks: Vec<TrackRef>,
+    pub local_loaded: bool,
+    pub local_scan_loading: bool,
+    pub local_sort: TrackSort,
+    pub local_dir_input: String,
 
     pub playlist_detail: Option<Playlist>,
     pub playlist_following: Option<bool>,
@@ -272,6 +281,11 @@ pub struct UiState {
     pub setup_client_id_input: String,
     pub soloist_key_input: String,
     pub lb_user_input: String,
+    pub lb_token_input: String,
+    pub discord_client_id_input: String,
+    pub lastfm_api_key_input: String,
+    pub lastfm_api_secret_input: String,
+    pub lastfm_auth_pending: bool,
     pub cache_limit_input: String,
     pub jam_invite_input: String,
     pub jam_banner_dismissed: bool,
@@ -337,6 +351,8 @@ impl UiState {
             dotenv_client_id.unwrap_or_default()
         };
         let lb_user_input = initial_app.settings.listenbrainz_username.clone();
+        let discord_client_id_input = initial_app.settings.discord_client_id.clone();
+        let lastfm_api_key_input = initial_app.settings.lastfm_api_key.clone();
         let radio_popularity =
             DiscoveryPopularity::from_key(&initial_app.settings.discovery_popularity);
         let cache_limit_input = initial_app.settings.soloist_cache_limit_mb.to_string();
@@ -378,6 +394,11 @@ impl UiState {
             library_loaded: false,
             library_tab: LibraryTab::Playlists,
             liked_sort: TrackSort::Default,
+            local_tracks: Vec::new(),
+            local_loaded: false,
+            local_scan_loading: false,
+            local_sort: TrackSort::Default,
+            local_dir_input: String::new(),
             playlist_detail: None,
             playlist_following: None,
             playlist_sort: TrackSort::Default,
@@ -425,6 +446,11 @@ impl UiState {
             setup_client_id_input: client_id_prefill,
             soloist_key_input: String::new(),
             lb_user_input,
+            lb_token_input: String::new(),
+            discord_client_id_input,
+            lastfm_api_key_input,
+            lastfm_api_secret_input: String::new(),
+            lastfm_auth_pending: false,
             cache_limit_input,
             jam_invite_input: String::new(),
             jam_banner_dismissed: false,

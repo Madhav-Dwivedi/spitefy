@@ -45,6 +45,7 @@ pub fn draw(
             (LibraryTab::SavedTracks, "Liked Songs"),
             (LibraryTab::SavedAlbums, "Albums"),
             (LibraryTab::FollowedArtists, "Artists"),
+            (LibraryTab::LocalFiles, "Local Files"),
         ] {
             if widgets::chip(ui, label, state.library_tab == tab, accent).clicked() {
                 state.library_tab = tab;
@@ -53,8 +54,13 @@ pub fn draw(
     });
     ui.add_space(16.0);
 
+    if state.library_tab == LibraryTab::LocalFiles {
+        draw_local_files(ui, state, covers, accent, reqs);
+        return;
+    }
+
     if !state.app.auth.connected {
-        home::empty_panel(ui, "Sign in with Spotify to browse and manage your library.");
+        home::empty_panel(ui, "Sign in with Spotify to browse your Spotify library, or switch to Local Files to play local audio.");
         return;
     }
 
@@ -416,6 +422,219 @@ pub fn draw(
                     reqs.push(UiRequest::LoadFollowedArtistsMore { after });
                 }
             }
+        }
+        LibraryTab::LocalFiles => {}
+    }
+}
+
+fn draw_local_files(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    if !state.local_loaded && !state.local_scan_loading {
+        state.local_scan_loading = true;
+        reqs.push(UiRequest::ScanLocalFiles);
+    }
+
+    let current_uri = state
+        .app
+        .playback
+        .current_track
+        .as_ref()
+        .map(|t| t.uri.clone())
+        .unwrap_or_default();
+    let is_playing = state.app.playback.status == PlaybackStatus::Playing;
+    let filter = if state.page_filter_open {
+        state.page_filter_query.trim().to_owned()
+    } else {
+        String::new()
+    };
+
+    let mut tracks: Vec<_> = state
+        .local_tracks
+        .iter()
+        .filter(|t| widgets::matches_filter(&filter, &[&t.name, &t.artist_line(), &t.album_name]))
+        .cloned()
+        .collect();
+    if state.local_sort != TrackSort::Default {
+        widgets::sort_tracks(&mut tracks, state.local_sort, |t| {
+            (
+                &t.name,
+                t.artists.first().map(String::as_str).unwrap_or(""),
+                &t.album_name,
+                t.duration_ms,
+            )
+        });
+    }
+
+    egui::Frame::NONE
+        .fill(theme::glass(0.05))
+        .stroke(egui::Stroke::new(1.0, theme::glass(0.09)))
+        .corner_radius(egui::CornerRadius::same(theme::panel_radius()))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            widgets::row_wrapped_centered(ui, 36.0, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                let input_w = (ui.available_width() - 310.0).clamp(180.0, 420.0);
+                let r = widgets::text_input(
+                    ui,
+                    &mut state.local_dir_input,
+                    input_w,
+                    "Add music folder path (e.g. D:\\Music\\FLAC)",
+                );
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (widgets::secondary_btn(ui, "+ Add Folder").clicked() || enter)
+                    && !state.local_dir_input.trim().is_empty()
+                {
+                    let dir = state.local_dir_input.trim().to_owned();
+                    state.local_dir_input.clear();
+                    state.local_scan_loading = true;
+                    reqs.push(UiRequest::AddLocalMusicDir(dir));
+                }
+                let rescan_label = if state.local_scan_loading {
+                    "Scanning…"
+                } else {
+                    "Rescan"
+                };
+                if widgets::secondary_btn(ui, rescan_label).clicked() && !state.local_scan_loading {
+                    state.local_scan_loading = true;
+                    reqs.push(UiRequest::ScanLocalFiles);
+                }
+                if !tracks.is_empty() && widgets::primary_btn(ui, "Play All", accent).clicked() {
+                    reqs.push(UiRequest::PlayLocalTracks {
+                        tracks: tracks.clone(),
+                        start_index: 0,
+                    });
+                }
+            });
+
+            if !state.app.settings.local_music_dirs.is_empty() {
+                ui.add_space(10.0);
+                let dirs = state.app.settings.local_music_dirs.clone();
+                widgets::row_wrapped_centered(ui, 30.0, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    ui.label(fonts::rich_regular("Folders:", 12.5, theme::text_dim()));
+                    for dir in &dirs {
+                        egui::Frame::NONE
+                            .fill(theme::glass(0.07))
+                            .stroke(egui::Stroke::new(1.0, theme::glass(0.11)))
+                            .corner_radius(egui::CornerRadius::same(14))
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(fonts::rich_mono(dir, 11.5, theme::text()));
+                                    if widgets::ghost_icon_btn(
+                                        ui,
+                                        crate::fonts::icon::X,
+                                        12.0,
+                                        18.0,
+                                        "Remove folder",
+                                    )
+                                    .clicked()
+                                    {
+                                        state.local_scan_loading = true;
+                                        reqs.push(UiRequest::RemoveLocalMusicDir(dir.clone()));
+                                    }
+                                });
+                            });
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.label(fonts::rich_regular(
+                format!(
+                    "{} track(s) indexed · Supports FLAC, MP3, OGG, WAV, M4A, AAC · Embedded cover art & Gapless local audio engine",
+                    state.local_tracks.len()
+                ),
+                12.0,
+                theme::text_faint(),
+            ));
+        });
+
+    ui.add_space(12.0);
+
+    if state.local_scan_loading && state.local_tracks.is_empty() {
+        widgets::row_centered(ui, 24.0, |ui| {
+            let r = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover()).0;
+            widgets::paint_loader(ui, r.center(), 8.0, accent);
+            ui.add_space(6.0);
+            ui.label(fonts::rich_regular(
+                "Scanning local audio folders…",
+                13.5,
+                theme::text_dim(),
+            ));
+        });
+        return;
+    }
+
+    if state.local_tracks.is_empty() {
+        home::empty_panel(
+            ui,
+            "No local audio tracks indexed yet. Add a folder containing FLAC, MP3, OGG, WAV, M4A, or AAC files above.",
+        );
+        return;
+    }
+
+    if tracks.is_empty() {
+        home::empty_panel(ui, &format!("No local tracks match \"{filter}\"."));
+        return;
+    }
+
+    widgets::track_sort_chips(ui, &mut state.local_sort, accent);
+    ui.add_space(6.0);
+
+    let width = ui.available_width();
+    for (idx, tr) in tracks.iter().enumerate() {
+        let is_cur = tr.uri == current_uri;
+        let row = widgets::track_row(
+            ui,
+            covers,
+            ("lib_local", idx, &tr.uri),
+            width,
+            Some(idx),
+            &tr.cover_url,
+            &tr.name,
+            &tr.artist_line(),
+            (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
+            tr.duration_ms,
+            is_cur,
+            is_playing,
+            false,
+            accent,
+            true,
+        );
+        if row.play {
+            if is_cur {
+                if is_playing {
+                    reqs.push(UiRequest::Pause);
+                } else {
+                    reqs.push(UiRequest::Play);
+                }
+            } else {
+                reqs.push(UiRequest::PlayLocalTracks {
+                    tracks: tracks.clone(),
+                    start_index: idx,
+                });
+            }
+        } else if row.menu {
+            let pos = row
+                .menu_pos
+                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                .unwrap_or(row.rect.center());
+            state.open_context_menu(
+                ui.ctx(),
+                pos,
+                ContextMenuTarget::Track {
+                    track: tr.clone(),
+                    playlist_ctx: None,
+                },
+            );
         }
     }
 }

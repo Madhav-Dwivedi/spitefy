@@ -230,11 +230,17 @@ impl CoverCache {
 }
 
 async fn fetch_and_decode(http: &reqwest::Client, url: &str) -> Result<DecodedCover, ()> {
-    let resp = http.get(url).send().await.map_err(|_| ())?;
-    if !resp.status().is_success() {
-        return Err(());
-    }
-    let bytes = resp.bytes().await.map_err(|_| ())?;
+    let bytes = if let Some(local_path) = url.strip_prefix("local_art:") {
+        tokio::fs::read(local_path).await.map_err(|_| ())?
+    } else if !url.starts_with("http://") && !url.starts_with("https://") {
+        tokio::fs::read(url).await.map_err(|_| ())?
+    } else {
+        let resp = http.get(url).send().await.map_err(|_| ())?;
+        if !resp.status().is_success() {
+            return Err(());
+        }
+        resp.bytes().await.map_err(|_| ())?.to_vec()
+    };
     tokio::task::spawn_blocking(move || decode_cover(&bytes))
         .await
         .map_err(|_| ())?

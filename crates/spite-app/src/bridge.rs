@@ -185,6 +185,32 @@ pub enum UiRequest {
         track_key: String,
         offset_ms: i32,
     },
+
+    // Phase 6: Local Files, Tray/SMTC, Discord RPC & Scrobbling
+    ScanLocalFiles,
+    AddLocalMusicDir(String),
+    RemoveLocalMusicDir(String),
+    PlayLocalTracks {
+        tracks: Vec<TrackRef>,
+        start_index: usize,
+    },
+    SetCloseToTray(bool),
+    SetSmtcEnabled(bool),
+    SetDiscordRpc {
+        enabled: bool,
+        client_id: String,
+    },
+    SetListenBrainzScrobble(bool),
+    SaveListenBrainzToken(String),
+    ClearListenBrainzToken,
+    SetLastFmScrobble(bool),
+    SaveLastFmCredentials {
+        api_key: String,
+        api_secret: String,
+    },
+    StartLastFmAuth,
+    CompleteLastFmAuth,
+    DisconnectLastFm,
 }
 
 pub enum UiResponse {
@@ -250,6 +276,9 @@ pub enum UiResponse {
         track_key: String,
         result: Result<Option<Lyrics>, String>,
     },
+    LocalFilesLoaded(Vec<TrackRef>),
+    LastFmAuthStarted,
+    LastFmAuthCompleted,
     Toast(String),
     Error(String),
 }
@@ -1370,6 +1399,171 @@ async fn handle_request(
         } => {
             spite_lyrics::cache::save_offset(cache_dir, &track_key, offset_ms);
         }
+        UiRequest::ScanLocalFiles => match engine.scan_local_files(None).await {
+            Ok(tracks) => {
+                let _ = tx.send(UiResponse::LocalFilesLoaded(tracks));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::AddLocalMusicDir(dir) => match engine.add_local_music_dir(&dir) {
+            Ok(_) => match engine.scan_local_files(None).await {
+                Ok(tracks) => {
+                    let count = tracks.len();
+                    let _ = tx.send(UiResponse::LocalFilesLoaded(tracks));
+                    let _ = tx.send(UiResponse::Toast(format!(
+                        "Added folder and scanned {count} local track(s)."
+                    )));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            },
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::RemoveLocalMusicDir(dir) => match engine.remove_local_music_dir(&dir) {
+            Ok(_) => match engine.scan_local_files(None).await {
+                Ok(tracks) => {
+                    let _ = tx.send(UiResponse::LocalFilesLoaded(tracks));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            },
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::PlayLocalTracks { tracks, start_index } => {
+            if let Err(err) = engine.play_local_tracks(tracks, start_index).await {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetCloseToTray(on) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_close_to_tray(on) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetSmtcEnabled(on) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_smtc_enabled(on) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetDiscordRpc { enabled, client_id } => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_discord_client_id(&client_id) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+                return;
+            }
+            if let Err(err) = engine.set_discord_rpc_enabled(enabled) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            } else {
+                let _ = tx.send(UiResponse::Toast(if enabled {
+                    "Discord Rich Presence settings saved.".to_owned()
+                } else {
+                    "Discord Rich Presence disabled.".to_owned()
+                }));
+            }
+        }
+        UiRequest::SetListenBrainzScrobble(on) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_scrobble_listenbrainz(on) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SaveListenBrainzToken(token) => {
+            let _guard = mutation_lock.lock().await;
+            match engine.save_listenbrainz_token(&token).await {
+                Ok(()) => {
+                    let _ = tx.send(UiResponse::Toast(
+                        "ListenBrainz user token stored in OS credential store.".to_owned(),
+                    ));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::ClearListenBrainzToken => {
+            let _guard = mutation_lock.lock().await;
+            match engine.clear_listenbrainz_token().await {
+                Ok(()) => {
+                    let _ = tx.send(UiResponse::Toast("ListenBrainz token cleared.".to_owned()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::SetLastFmScrobble(on) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_scrobble_lastfm(on) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SaveLastFmCredentials {
+            api_key,
+            api_secret,
+        } => {
+            let _guard = mutation_lock.lock().await;
+            let trimmed_key = api_key.trim().to_owned();
+            if let Err(err) = engine.save_lastfm_api_key(&trimmed_key).await {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+                return;
+            }
+            if !api_secret.trim().is_empty()
+                && let Err(err) = engine.save_lastfm_api_secret(&api_secret).await
+            {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+                return;
+            }
+            let _ = tx.send(UiResponse::Toast(
+                "Saved Last.fm API credentials.".to_owned(),
+            ));
+        }
+        UiRequest::StartLastFmAuth => match engine.start_lastfm_auth().await {
+            Ok(url) => {
+                if url.starts_with("https://www.last.fm/") {
+                    open_browser(&url);
+                    let _ = tx.send(UiResponse::LastFmAuthStarted);
+                    let _ = tx.send(UiResponse::Toast(
+                        "Opened Last.fm authorization page in your browser — click Complete Authorization after approving."
+                            .to_owned(),
+                    ));
+                } else {
+                    let _ = tx.send(UiResponse::Error(
+                        "Unexpected Last.fm authorization URL scheme.".to_owned(),
+                    ));
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::CompleteLastFmAuth => match engine.complete_lastfm_auth().await {
+            Ok(user) => {
+                let _ = tx.send(UiResponse::LastFmAuthCompleted);
+                let _ = tx.send(UiResponse::Toast(format!(
+                    "Connected Last.fm scrobbling as {user}."
+                )));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::DisconnectLastFm => match engine.disconnect_lastfm().await {
+            Ok(()) => {
+                let _ = tx.send(UiResponse::Toast("Disconnected Last.fm session.".to_owned()));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
     }
 }
 

@@ -1,0 +1,27 @@
+[package]
+name = "spite-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "spite-fy"
+path = "src/main.rs"
+
+[dependencies]
+spite-api = { path = "../spite-api" }
+spite-core = { path = "../spite-core" }
+spite-discovery = { path = "../spite-discovery" }
+spite-soloist = { path = "../spite-soloist" }
+spite-store = { path = "../spite-store" }
+
+eframe.workspace = true
+egui.workspace = true
+env_logger.workspace = true
+image.workspace = true
+log.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+wgpu.workspace = true

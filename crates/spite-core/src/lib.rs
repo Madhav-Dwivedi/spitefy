@@ -8,8 +8,8 @@ pub mod playback;
 
 pub use engine::{AppCommand, AppEngine, AppError, AppEvent, LibraryOverview};
 pub use model::{
-    AlbumSummary, AppState, ArtistSummary, DiscoverFeed, HomeDashboard, PlaybackSnapshot,
-    PlaybackStatus, PlaybackTarget, PlaylistSummary, QueueSnapshot, SearchBundle, TrackRef,
-    TrackSource,
+    AlbumSummary, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HomeDashboard,
+    PlaybackSnapshot, PlaybackStatus, PlaybackTarget, PlaylistSummary, QueueSnapshot,
+    SearchBundle, TrackRef, TrackSource,
 };
 pub use playback::{LocalPlaybackBackend, PlaybackController, RouteTarget, choose_route};

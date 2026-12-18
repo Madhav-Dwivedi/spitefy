@@ -7,6 +7,7 @@ members = [
     "crates/spite-discovery",
     "crates/spite-core",
     "crates/spite-cli",
+    "crates/spite-app",
 ]
 
 [workspace.package]
@@ -19,9 +20,12 @@ publish = false
 [workspace.dependencies]
 base64 = "0.22"
 directories = "6"
+eframe = { version = "0.38.0", default-features = false, features = ["wgpu_no_default_features", "default_fonts", "system_fonts", "links", "clipboard", "accesskit"] }
+egui = "0.38.0"
 env_logger = "0.11"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 keyring = { version = "3.6", default-features = false, features = ["windows-native", "apple-native"] }
 log = "0.4"
 parking_lot = "0.12"
@@ -36,6 +40,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = "0.28"
 url = "2.5"
+wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "vulkan"] }
 windows = "0.62"
 zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
 

@@ -128,6 +128,14 @@ pub struct ArtistSummary {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtistDetail {
+    pub artist: ArtistSummary,
+    pub following: bool,
+    pub top_tracks: Vec<TrackRef>,
+    pub albums: Vec<AlbumSummary>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaylistSummary {
     pub id: String,
     pub uri: String,

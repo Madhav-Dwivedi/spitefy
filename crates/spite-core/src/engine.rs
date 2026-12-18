@@ -14,8 +14,8 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::model::{
-    AlbumSummary, AppState, ArtistSummary, DiscoverFeed, HomeDashboard, PlaybackSnapshot,
-    PlaylistSummary, SearchBundle, TrackRef,
+    AlbumSummary, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HomeDashboard,
+    PlaybackSnapshot, PlaylistSummary, SearchBundle, TrackRef,
 };
 use crate::playback::{LocalPlaybackBackend, PlaybackController, PlaybackError};
 
@@ -192,6 +192,20 @@ impl AppEngine {
 
     pub fn settings(&self) -> AppSettings {
         self.settings.lock().clone()
+    }
+
+    pub fn save_settings(
+        &self,
+        mutate: impl FnOnce(&mut AppSettings),
+    ) -> Result<AppSettings, AppError> {
+        let updated = {
+            let mut settings = self.settings.lock();
+            mutate(&mut settings);
+            settings.save_atomic(&self.paths.settings_path)?;
+            settings.clone()
+        };
+        self.sync_state();
+        Ok(updated)
     }
 
     /// Restores keyring tokens & probes the Soloist binary/key asynchronously.
@@ -531,6 +545,115 @@ impl AppEngine {
         Ok(self.api.queue().await?)
     }
 
+    pub async fn load_top_tracks(
+        &self,
+        range: TimeRange,
+        limit: u32,
+    ) -> Result<Vec<TrackRef>, AppError> {
+        let paging = self.api.top_tracks(range, limit, 0).await?;
+        Ok(paging
+            .items
+            .iter()
+            .map(TrackRef::from_api_track)
+            .collect())
+    }
+
+    pub async fn load_album(&self, album_id: &str) -> Result<spite_api::Album, AppError> {
+        Ok(self.api.album(album_id).await?)
+    }
+
+    pub async fn load_artist_detail(&self, artist_id: &str) -> Result<ArtistDetail, AppError> {
+        let artist_ids = [artist_id];
+        let (artist_res, albums_res, follow_res) = tokio::join!(
+            self.api.artist(artist_id),
+            self.api.artist_albums(artist_id, "album,single", 10, 0),
+            self.api.check_following_artists(&artist_ids),
+        );
+        let artist = artist_res?;
+        let albums = albums_res
+            .map(|p| p.items.iter().map(AlbumSummary::from).collect())
+            .unwrap_or_default();
+        let following = follow_res
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .unwrap_or(false);
+        let top_tracks = self
+            .discovery
+            .artist_top_tracks(&artist.name, 10)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(TrackRef::from_api_track)
+            .collect();
+        Ok(ArtistDetail {
+            artist: ArtistSummary {
+                id: artist.id,
+                uri: artist.uri,
+                name: artist.name,
+                image_url: artist
+                    .images
+                    .first()
+                    .map(|i| i.url.clone())
+                    .unwrap_or_default(),
+                genres: artist.genres,
+            },
+            following,
+            top_tracks,
+            albums,
+        })
+    }
+
+    pub async fn toggle_follow_artist(&self, artist_id: &str) -> Result<bool, AppError> {
+        let following = self
+            .api
+            .check_following_artists(&[artist_id])
+            .await?
+            .into_iter()
+            .next()
+            .unwrap_or(false);
+        if following {
+            self.api.unfollow_artists(&[artist_id]).await?;
+            Ok(false)
+        } else {
+            self.api.follow_artists(&[artist_id]).await?;
+            Ok(true)
+        }
+    }
+
+    pub async fn toggle_save_album(&self, album_id: &str) -> Result<bool, AppError> {
+        let saved = self
+            .api
+            .check_saved_albums(&[album_id])
+            .await?
+            .into_iter()
+            .next()
+            .unwrap_or(false);
+        if saved {
+            self.api.remove_albums(&[album_id]).await?;
+            Ok(false)
+        } else {
+            self.api.save_albums(&[album_id]).await?;
+            Ok(true)
+        }
+    }
+
+    pub async fn update_playlist_details(
+        &self,
+        playlist_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        public: Option<bool>,
+    ) -> Result<(), AppError> {
+        self.api
+            .update_playlist_details(playlist_id, name, description, public)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn check_saved_tracks(&self, ids: &[&str]) -> Result<Vec<bool>, AppError> {
+        Ok(self.api.check_saved_tracks(ids).await?)
+    }
+
     pub async fn add_to_playlist(
         &self,
         playlist_id: &str,
@@ -724,6 +847,31 @@ mod tests {
         assert_eq!(changed.as_ref().unwrap().name, "Test Anthem");
         assert_eq!(engine.playback().snapshot().volume, 80);
         assert_eq!(engine.store().recent_history(5).unwrap().len(), 1);
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_settings_persists_atomically_and_updates_state() {
+        let dir = std::env::temp_dir().join(format!("spite_core_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::in_dir(dir.clone());
+        let engine = AppEngine::boot(paths.clone(), None).unwrap();
+
+        let updated = engine
+            .save_settings(|s| {
+                s.setup_completed = true;
+                s.listenbrainz_username = "maddy_lb".into();
+                s.soloist_cache_limit_mb = 4096;
+            })
+            .unwrap();
+        assert!(updated.setup_completed);
+        assert_eq!(engine.state().settings.listenbrainz_username, "maddy_lb");
+
+        let reloaded = AppSettings::load_or_default(&paths.settings_path);
+        assert!(reloaded.setup_completed);
+        assert_eq!(reloaded.soloist_cache_limit_mb, 4096);
 
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

@@ -151,7 +151,7 @@ impl DiscoveryEngine {
                         self.store.upsert_artist_releases(artist_id, &refs)?;
                     }
                 }
-                Err(ApiError::RateLimited { .. }) => break,
+                Err(ApiError::RateLimited { .. } | ApiError::QuotaExceeded { .. }) => break,
                 Err(err) => {
                     log::debug!("skipping artist {artist_id} release refresh: {err}");
                 }
@@ -240,19 +240,23 @@ impl DiscoveryEngine {
 
         if resolved.len() < limit && authenticated {
             let fallback_query = format!("artist:\"{}\"", artist_name.trim());
-            if let Ok(extra) = self
+            match self
                 .api
                 .search_tracks_paginated(&fallback_query, limit)
                 .await
             {
-                for track in extra {
-                    if resolved.len() >= limit {
-                        break;
-                    }
-                    if seen_uris.insert(track.uri.clone()) {
-                        resolved.push(track);
+                Ok(extra) => {
+                    for track in extra {
+                        if resolved.len() >= limit {
+                            break;
+                        }
+                        if seen_uris.insert(track.uri.clone()) {
+                            resolved.push(track);
+                        }
                     }
                 }
+                Err(err @ ApiError::QuotaExceeded { .. }) => return Err(err.into()),
+                Err(_) => {}
             }
         }
         Ok(resolved)
@@ -277,7 +281,37 @@ impl DiscoveryEngine {
                 tracks: Vec::new(),
             });
         }
-        let (similar_artists, lb_tracks) = self.lb.artist_radio(&mbid, "medium", 10).await?;
+        let (similar_artists, mut lb_tracks) = self.lb.artist_radio(&mbid, "medium", 10).await?;
+        lb_tracks.sort_by_key(|t| std::cmp::Reverse(t.total_listen_count));
+
+        let candidate_cap = limit.saturating_mul(3).max(15);
+        let mut missing_mbids: Vec<String> = Vec::new();
+        for item in lb_tracks.iter().take(candidate_cap) {
+            if item.recording_name.is_empty()
+                && !item.recording_mbid.is_empty()
+                && !missing_mbids.contains(&item.recording_mbid)
+            {
+                missing_mbids.push(item.recording_mbid.clone());
+            }
+        }
+        if !missing_mbids.is_empty() {
+            let refs: Vec<&str> = missing_mbids.iter().map(String::as_str).collect();
+            match self.lb.recording_names(&refs).await {
+                Ok(names) => {
+                    for item in &mut lb_tracks {
+                        if item.recording_name.is_empty()
+                            && let Some(name) = names.get(&item.recording_mbid)
+                        {
+                            item.recording_name = name.clone();
+                        }
+                    }
+                }
+                Err(err) => {
+                    log::debug!("failed to enrich ListenBrainz radio recording names: {err}");
+                }
+            }
+        }
+
         let authenticated = self.api.auth().status().connected;
         let mut tracks = Vec::new();
         let mut seen = HashSet::new();
@@ -288,12 +322,18 @@ impl DiscoveryEngine {
             if item.recording_name.is_empty() {
                 continue;
             }
-            if let Some(track) = self
+            match self
                 .resolve_track(&item.similar_artist_name, &item.recording_name, authenticated)
-                .await?
-                && seen.insert(track.uri.clone())
+                .await
             {
-                tracks.push(track);
+                Ok(Some(track)) => {
+                    if seen.insert(track.uri.clone()) {
+                        tracks.push(track);
+                    }
+                }
+                Ok(None) => {}
+                Err(DiscoveryError::Spotify(ApiError::QuotaExceeded { .. })) => break,
+                Err(err) => return Err(err),
             }
         }
         Ok(ArtistRadioResult {

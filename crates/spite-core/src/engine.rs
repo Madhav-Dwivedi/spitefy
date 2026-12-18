@@ -482,10 +482,9 @@ impl AppEngine {
     pub async fn load_playlist(&self, playlist_id: &str) -> Result<Playlist, AppError> {
         let playlist = self.api.playlist(playlist_id).await?;
         let track_jsons: Vec<String> = playlist
-            .tracks
-            .items
+            .item_list()
             .iter()
-            .filter_map(|item| item.track.as_ref())
+            .filter_map(|item| item.track())
             .filter_map(|t| serde_json::to_string(&TrackRef::from_api_track(t)).ok())
             .collect();
         if let Ok(meta) = serde_json::to_string(&playlist.name) {
@@ -505,15 +504,8 @@ impl AppEngine {
         description: Option<&str>,
         public: bool,
     ) -> Result<PlaylistSummary, AppError> {
-        let user_id = self
-            .auth
-            .status()
-            .user_id
-            .ok_or_else(|| AppError::Api(ApiError::NotAuthenticated))?;
-        let created = self
-            .api
-            .create_playlist(&user_id, name, description, public)
-            .await?;
+        let created = self.api.create_playlist(name, description, public).await?;
+        let track_count = created.total_items();
         Ok(PlaylistSummary {
             id: created.id,
             uri: created.uri,
@@ -524,7 +516,7 @@ impl AppEngine {
                 .display_name
                 .unwrap_or(created.owner.id),
             snapshot_id: created.snapshot_id,
-            track_count: created.tracks.total,
+            track_count,
             cover_url: created
                 .images
                 .as_ref()
@@ -533,6 +525,10 @@ impl AppEngine {
                 .unwrap_or_default(),
             public: created.public.unwrap_or(false),
         })
+    }
+
+    pub async fn load_queue(&self) -> Result<spite_api::ConnectQueue, AppError> {
+        Ok(self.api.queue().await?)
     }
 
     pub async fn add_to_playlist(

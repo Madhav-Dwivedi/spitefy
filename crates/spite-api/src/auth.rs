@@ -20,8 +20,7 @@ const VAULT_SERVICE: &str = "spite-fy";
 const VAULT_USER: &str = "spotify-web-api-grant";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
 
-pub const DEFAULT_SCOPES: &str = "user-read-private user-read-email \
-user-library-read user-library-modify \
+pub const DEFAULT_SCOPES: &str = "user-library-read user-library-modify \
 user-follow-read user-follow-modify \
 user-top-read user-read-recently-played \
 playlist-read-private playlist-read-collaborative \
@@ -278,6 +277,37 @@ impl SpotifyAuth {
         let client_id = validate_client_id(initial_client_id).unwrap_or_default();
         let initial_session = AuthSession {
             client_id,
+            ..AuthSession::default()
+        };
+        let initial_status = build_status(&initial_session);
+        let (status_tx, _) = watch::channel(initial_status);
+        Arc::new(Self {
+            http: Client::new(),
+            redirect_uri: REDIRECT_URI.to_owned(),
+            vault: VaultMode::Memory(Arc::new(Mutex::new(None))),
+            session: Mutex::new(initial_session),
+            op_lock: AsyncMutex::new(()),
+            refresh_lock: AsyncMutex::new(()),
+            status_tx,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_in_memory_authenticated(initial_client_id: &str, token: &str) -> Arc<Self> {
+        let client_id = validate_client_id(initial_client_id).unwrap_or_default();
+        let grant = StoredGrant {
+            client_id: client_id.clone(),
+            user_id: "test_user".to_owned(),
+            display_name: Some("Test User".to_owned()),
+            access_token: token.to_owned(),
+            refresh_token: "test_refresh".to_owned(),
+            expires_at: now_secs().saturating_add(3600),
+            scopes: DEFAULT_SCOPES.to_owned(),
+        };
+        let initial_session = AuthSession {
+            client_id,
+            grant: Some(grant),
+            loaded: true,
             ..AuthSession::default()
         };
         let initial_status = build_status(&initial_session);

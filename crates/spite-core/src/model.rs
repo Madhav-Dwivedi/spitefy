@@ -153,7 +153,7 @@ impl From<&SimplePlaylist> for PlaylistSummary {
                 .clone()
                 .unwrap_or_else(|| p.owner.id.clone()),
             snapshot_id: p.snapshot_id.clone(),
-            track_count: p.tracks.total,
+            track_count: p.items.total,
             cover_url: p
                 .images
                 .as_ref()

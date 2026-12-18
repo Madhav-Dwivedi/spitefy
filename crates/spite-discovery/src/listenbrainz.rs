@@ -199,12 +199,41 @@ impl ListenBrainzClient {
                 ("mode", mode),
                 ("max_similar_artists", max_sim.as_str()),
                 ("max_recordings_per_artist", "3"),
+                ("pop_begin", "0"),
+                ("pop_end", "100"),
             ])
             .send()
             .await
             .map_err(|e| ListenBrainzError::Network(e.to_string()))?;
         let text = check_status_and_text(resp).await?;
         parse_lb_radio_json(&text)
+    }
+
+    pub async fn recording_names(
+        &self,
+        mbids: &[&str],
+    ) -> Result<BTreeMap<String, String>, ListenBrainzError> {
+        let mut clean: Vec<&str> = Vec::new();
+        for mbid in mbids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if !clean.contains(&mbid) {
+                clean.push(mbid);
+            }
+        }
+        let mut out = BTreeMap::new();
+        for chunk in clean.chunks(50) {
+            let joined = chunk.join(",");
+            let url = format!("{LB_API_BASE}/metadata/recording/");
+            let resp = self
+                .http
+                .get(&url)
+                .query(&[("recording_mbids", joined.as_str())])
+                .send()
+                .await
+                .map_err(|e| ListenBrainzError::Network(e.to_string()))?;
+            let text = check_status_and_text(resp).await?;
+            out.extend(parse_recording_metadata_names(&text)?);
+        }
+        Ok(out)
     }
 
     pub async fn user_created_for_playlists(
@@ -346,6 +375,29 @@ pub fn parse_lb_radio_json(
     Ok((artists, tracks))
 }
 
+pub fn parse_recording_metadata_names(
+    raw: &str,
+) -> Result<BTreeMap<String, String>, ListenBrainzError> {
+    let value: Value =
+        serde_json::from_str(raw).map_err(|e| ListenBrainzError::Decode(e.to_string()))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| ListenBrainzError::Decode("expected recording metadata map".into()))?;
+    let mut names = BTreeMap::new();
+    for (mbid, entry) in obj {
+        if let Some(name) = entry
+            .get("recording")
+            .and_then(|r| r.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            names.insert(mbid.clone(), name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
 pub fn parse_created_for_json(raw: &str) -> Result<Vec<CreatedForPlaylist>, ListenBrainzError> {
     let value: Value =
         serde_json::from_str(raw).map_err(|e| ListenBrainzError::Decode(e.to_string()))?;
@@ -477,5 +529,17 @@ mod tests {
         let lists = parse_created_for_json(json).unwrap();
         assert_eq!(lists.len(), 1);
         assert_eq!(lists[0].title, "Weekly Exploration for tester");
+    }
+
+    #[test]
+    fn parses_recording_metadata_names_payload() {
+        let json = r#"{
+            "mbid-1": { "recording": { "name": "Papercut", "length": 184000 } },
+            "mbid-2": { "recording": { "name": "" } },
+            "mbid-3": {}
+        }"#;
+        let names = parse_recording_metadata_names(json).unwrap();
+        assert_eq!(names.len(), 1);
+        assert_eq!(names.get("mbid-1").map(String::as_str), Some("Papercut"));
     }
 }

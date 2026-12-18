@@ -66,6 +66,8 @@ async fn run_command(engine: &Arc<AppEngine>, args: &[String]) -> Result<(), Str
             cmd_search(engine, &query).await
         }
         "library" => cmd_library(engine).await,
+        "playlist" => cmd_playlist(engine, &args[1..]).await,
+        "queue" => cmd_queue(engine).await,
         "devices" => cmd_devices(engine).await,
         "discover" => cmd_discover(engine, &args[1..]).await,
         other => Err(format!("unknown command '{other}'. Run 'spite-cli --help'.")),
@@ -291,6 +293,47 @@ async fn cmd_library(engine: &AppEngine) -> Result<(), String> {
     Ok(())
 }
 
+async fn cmd_playlist(engine: &AppEngine, args: &[String]) -> Result<(), String> {
+    let Some(id) = args.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Err("usage: spite-cli playlist <playlist_id>".to_owned());
+    };
+    let playlist = engine.load_playlist(id).await.map_err(|e| e.to_string())?;
+    let items = playlist.item_list();
+    println!(
+        "Playlist: {} [{}] (snapshot={}, total={})",
+        playlist.name,
+        playlist.id,
+        playlist.snapshot_id,
+        playlist.total_items()
+    );
+    for (idx, item) in items.iter().take(15).enumerate() {
+        if let Some(t) = item.track() {
+            let artists: Vec<&str> = t.artists.iter().map(|a| a.name.as_str()).collect();
+            println!("  {:>2}. {} — {} ({})", idx + 1, t.name, artists.join(", "), t.uri);
+        } else {
+            println!("  {:>2}. <unavailable or non-track item>", idx + 1);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_queue(engine: &AppEngine) -> Result<(), String> {
+    let queue = engine.load_queue().await.map_err(|e| e.to_string())?;
+    match queue.currently_playing {
+        Some(ref t) => {
+            let artists: Vec<&str> = t.artists.iter().map(|a| a.name.as_str()).collect();
+            println!("Now Playing: {} — {} ({})", t.name, artists.join(", "), t.uri);
+        }
+        None => println!("Now Playing: <nothing>"),
+    }
+    println!("Up Next ({}):", queue.queue.len());
+    for (idx, t) in queue.queue.iter().take(15).enumerate() {
+        let artists: Vec<&str> = t.artists.iter().map(|a| a.name.as_str()).collect();
+        println!("  {:>2}. {} — {} ({})", idx + 1, t.name, artists.join(", "), t.uri);
+    }
+    Ok(())
+}
+
 async fn cmd_devices(engine: &AppEngine) -> Result<(), String> {
     let devices = engine.devices().await.map_err(|e| e.to_string())?;
     if devices.is_empty() {
@@ -454,6 +497,8 @@ fn print_usage() {
     println!("  soloist play [uri] | pause | next | prev | activate");
     println!("  search <query>                     Search Spotify Web API");
     println!("  library                            List user playlists, saved albums, followed artists");
+    println!("  playlist <playlist_id>             Fetch playlist metadata and tracks");
+    println!("  queue                              Show Spotify Connect current track and queue");
     println!("  devices                            List Spotify Connect devices");
     println!("  discover fresh | radar | radio <artist>");
 }

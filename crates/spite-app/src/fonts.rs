@@ -1,98 +1,321 @@
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, RichText};
 
-const SEMIBOLD_FAMILY: &str = "semibold";
-const BOLD_FAMILY: &str = "bold";
+use crate::preset::{Preset, Weight};
 
-pub fn install(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
+/// Inter (SIL OFL 1.1) — primary interface typeface across all weights.
+const INTER: [&[u8]; 5] = [
+    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/Inter-ExtraBold.ttf"),
+    include_bytes!("../assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../assets/fonts/Inter-Light.ttf"),
+];
 
-    load_windows_font(
-        &mut fonts,
-        "segoe_ui_regular",
-        &[r"C:\Windows\Fonts\segoeui.ttf"],
-        FontFamily::Proportional,
-    );
-    load_windows_font(
-        &mut fonts,
-        "segoe_ui_semibold",
-        &[r"C:\Windows\Fonts\seguisb.ttf"],
-        FontFamily::Name(SEMIBOLD_FAMILY.into()),
-    );
-    load_windows_font(
-        &mut fonts,
-        "segoe_ui_bold",
-        &[r"C:\Windows\Fonts\segoeuib.ttf"],
-        FontFamily::Name(BOLD_FAMILY.into()),
-    );
-    load_windows_font(
-        &mut fonts,
-        "windows_mono",
-        &[
-            r"C:\Windows\Fonts\CascadiaMono.ttf",
-            r"C:\Windows\Fonts\consola.ttf",
+/// Lucide icon font (ISC) — subset to monochrome UI icons.
+const LUCIDE: &[u8] = include_bytes!("../assets/fonts/lucide.ttf");
+
+/// Bundled lyric / preset typefaces (all SIL OFL 1.1).
+const LYRIC_FONTS: &[(&str, [&[u8]; 5])] = &[
+    (
+        "dmsans",
+        [
+            include_bytes!("../assets/fonts/DMSans-Regular.ttf"),
+            include_bytes!("../assets/fonts/DMSans-SemiBold.ttf"),
+            include_bytes!("../assets/fonts/DMSans-Bold.ttf"),
+            include_bytes!("../assets/fonts/DMSans-Medium.ttf"),
+            include_bytes!("../assets/fonts/DMSans-Regular.ttf"),
         ],
-        FontFamily::Monospace,
-    );
+    ),
+    (
+        "googlesansflex",
+        [
+            include_bytes!("../assets/fonts/GoogleSansFlex-Regular.ttf"),
+            include_bytes!("../assets/fonts/GoogleSansFlex-SemiBold.ttf"),
+            include_bytes!("../assets/fonts/GoogleSansFlex-Bold.ttf"),
+            include_bytes!("../assets/fonts/GoogleSansFlex-Medium.ttf"),
+            include_bytes!("../assets/fonts/GoogleSansFlex-Regular.ttf"),
+        ],
+    ),
+    (
+        "figtree",
+        [
+            include_bytes!("../assets/fonts/Figtree-Regular.ttf"),
+            include_bytes!("../assets/fonts/Figtree-SemiBold.ttf"),
+            include_bytes!("../assets/fonts/Figtree-ExtraBold.ttf"),
+            include_bytes!("../assets/fonts/Figtree-Medium.ttf"),
+            include_bytes!("../assets/fonts/Figtree-Regular.ttf"),
+        ],
+    ),
+    (
+        "instrumentsans",
+        [
+            include_bytes!("../assets/fonts/InstrumentSans-Regular.ttf"),
+            include_bytes!("../assets/fonts/InstrumentSans-SemiBold.ttf"),
+            include_bytes!("../assets/fonts/InstrumentSans-SemiBold.ttf"),
+            include_bytes!("../assets/fonts/InstrumentSans-Medium.ttf"),
+            include_bytes!("../assets/fonts/InstrumentSans-Regular.ttf"),
+        ],
+    ),
+];
 
-    // Ensure semibold and bold families fall back to Proportional + default egui fonts.
-    let prop_fallbacks: Vec<String> = fonts
+/// Lucide glyph codepoints matching the bundled `lucide.ttf` font.
+#[allow(dead_code)]
+pub mod icon {
+    pub const HOUSE: char = '\u{e0f5}';
+    pub const COMPASS: char = '\u{e09b}';
+    pub const LIBRARY: char = '\u{e100}';
+    pub const SEARCH: char = '\u{e151}';
+    pub const CHEVRON_LEFT: char = '\u{e06e}';
+    pub const CHEVRON_RIGHT: char = '\u{e06f}';
+    pub const CHEVRON_UP: char = '\u{e070}';
+    pub const CHEVRON_DOWN: char = '\u{e06d}';
+    pub const PLAY: char = '\u{e13c}';
+    pub const PAUSE: char = '\u{e12e}';
+    pub const SKIP_BACK: char = '\u{e15f}';
+    pub const SKIP_FORWARD: char = '\u{e160}';
+    pub const SHUFFLE: char = '\u{e15e}';
+    pub const REPEAT: char = '\u{e146}';
+    pub const REPEAT_1: char = '\u{e1fd}';
+    pub const VOLUME_2: char = '\u{e1ab}';
+    pub const VOLUME_1: char = '\u{e1aa}';
+    pub const VOLUME_X: char = '\u{e1ac}';
+    pub const HEART: char = '\u{e0f2}';
+    pub const THUMBS_DOWN: char = '\u{e189}';
+    pub const LIST_MUSIC: char = '\u{e2e0}';
+    pub const MONITOR_SPEAKER: char = '\u{e210}';
+    pub const MIC_VOCAL: char = '\u{e349}';
+    pub const X: char = '\u{e1b2}';
+    pub const HISTORY: char = '\u{e1f5}';
+    pub const TRASH_2: char = '\u{e18e}';
+    pub const ELLIPSIS_VERTICAL: char = '\u{e0b7}';
+    pub const LIST_PLUS: char = '\u{e23f}';
+    pub const LIST_MINUS: char = '\u{e23e}';
+    pub const LIST_CHECKS: char = '\u{e1d0}';
+    pub const RADIO: char = '\u{e142}';
+    pub const DISC_3: char = '\u{e494}';
+    pub const USER: char = '\u{e19f}';
+    pub const SETTINGS: char = '\u{e154}';
+    pub const LOG_OUT: char = '\u{e10e}';
+    pub const MUSIC: char = '\u{e122}';
+    pub const SPARKLES: char = '\u{e412}';
+    pub const CHECK: char = '\u{e06c}';
+    pub const CIRCLE_USER: char = '\u{e461}';
+    pub const EXPAND: char = '\u{e21a}';
+    pub const SHRINK: char = '\u{e220}';
+    pub const UPLOAD: char = '\u{e19e}';
+    pub const USERS: char = '\u{e1a4}';
+    pub const COPY: char = '\u{e09e}';
+    pub const LINK: char = '\u{e102}';
+    pub const HEADPHONES: char = '\u{e0f1}';
+    pub const DOWNLOAD: char = '\u{e0b2}';
+    pub const FOLDER_OPEN: char = '\u{e247}';
+    pub const PIN: char = '\u{e259}';
+    pub const PIN_OFF: char = '\u{e2b6}';
+    pub const MAXIMIZE_2: char = '\u{e113}';
+    pub const PLUS: char = '\u{e13d}';
+}
+
+static SEMIBOLD: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("semibold".into()));
+static BOLD: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("bold".into()));
+static MEDIUM: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("medium".into()));
+static LIGHT: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("light".into()));
+static EXTRABOLD: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("extrabold".into()));
+static ICONS: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("icons".into()));
+
+static INSTALLED_UI_KEY: Mutex<Option<&'static str>> = Mutex::new(None);
+
+fn lyric_key(name: &str) -> &'static str {
+    match name.to_ascii_lowercase().replace(' ', "").as_str() {
+        "dmsans" => "dmsans",
+        "googlesansflex" | "googlesans" => "googlesansflex",
+        "figtree" | "spotifymixuititle" | "spotifymix" | "circular" => "figtree",
+        "switzer" | "instrumentsans" => "instrumentsans",
+        _ => "inter",
+    }
+}
+
+#[allow(dead_code)]
+pub fn install(ctx: &egui::Context) {
+    install_ui_font(ctx, "inter");
+}
+
+pub fn install_for_preset(ctx: &egui::Context, preset: &Preset) {
+    let key = lyric_key(&preset.app.font);
+    install_ui_font(ctx, key);
+}
+
+pub fn install_ui_font(ctx: &egui::Context, ui_key: &'static str) {
+    {
+        let mut cur = INSTALLED_UI_KEY.lock().unwrap();
+        if *cur == Some(ui_key) {
+            return;
+        }
+        *cur = Some(ui_key);
+    }
+
+    let mut defs = FontDefinitions::default();
+    let egui_default = defs
         .families
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
 
-    for fam in [
-        FontFamily::Name(SEMIBOLD_FAMILY.into()),
-        FontFamily::Name(BOLD_FAMILY.into()),
-    ] {
-        let entry = fonts.families.entry(fam).or_default();
-        for fb in &prop_fallbacks {
-            if !entry.contains(fb) {
-                entry.push(fb.clone());
+    defs.font_data.insert(
+        "lucide".into(),
+        Arc::new(FontData::from_static(LUCIDE)),
+    );
+    defs.families
+        .insert(ICONS.clone(), vec!["lucide".to_owned()]);
+
+    // Optional system fallbacks for non-Latin scripts and color emoji.
+    let mut fallbacks = Vec::new();
+    #[cfg(windows)]
+    {
+        for (k, path) in [
+            ("sys_segoe", r"C:\Windows\Fonts\segoeui.ttf"),
+            ("sys_sym", r"C:\Windows\Fonts\seguisym.ttf"),
+            ("sys_ja", r"C:\Windows\Fonts\YuGothM.ttc"),
+            ("sys_zh", r"C:\Windows\Fonts\msyh.ttc"),
+            ("sys_ko", r"C:\Windows\Fonts\malgun.ttf"),
+            ("sys_emoji", r"C:\Windows\Fonts\seguiemj.ttf"),
+        ] {
+            if let Ok(bytes) = std::fs::read(path) {
+                defs.font_data
+                    .insert(k.to_owned(), Arc::new(FontData::from_owned(bytes)));
+                fallbacks.push(k.to_owned());
             }
         }
     }
 
-    ctx.set_fonts(fonts);
-}
-
-fn load_windows_font(
-    fonts: &mut FontDefinitions,
-    key: &str,
-    candidates: &[&str],
-    family: FontFamily,
-) {
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert(key.to_owned(), Arc::new(FontData::from_owned(bytes)));
-            fonts
-                .families
-                .entry(family)
-                .or_default()
-                .insert(0, key.to_owned());
-            return;
+    let mut seen_default = HashSet::new();
+    for name in &egui_default {
+        if name != "Ubuntu-Light" && seen_default.insert(name.clone()) {
+            fallbacks.push(name.clone());
         }
     }
+
+    let mut groups: Vec<(&'static str, [&'static [u8]; 5])> = vec![("inter", INTER)];
+    groups.extend(LYRIC_FONTS.iter().copied());
+
+    for (key, faces) in &groups {
+        for (w, bytes) in faces.iter().enumerate() {
+            let font_id = format!("{key}-{w}");
+            defs.font_data
+                .insert(font_id.clone(), Arc::new(FontData::from_static(bytes)));
+            let mut chain = vec![font_id.clone()];
+            if *key != "inter" {
+                chain.push(format!("inter-{w}"));
+            }
+            chain.extend(fallbacks.iter().cloned());
+            defs.families
+                .insert(FontFamily::Name(font_id.clone().into()), chain.clone());
+
+            if *key == ui_key {
+                let target_family = match w {
+                    0 => FontFamily::Proportional,
+                    1 => SEMIBOLD.clone(),
+                    2 => EXTRABOLD.clone(),
+                    3 => MEDIUM.clone(),
+                    _ => LIGHT.clone(),
+                };
+                defs.families.insert(target_family, chain.clone());
+                if w == 2 {
+                    defs.families.insert(BOLD.clone(), chain);
+                }
+            }
+        }
+        // Alias weight 5 (ExtraBold) for lyric fonts too.
+        let bold_chain = defs.families[&FontFamily::Name(format!("{key}-2").into())].clone();
+        defs.families
+            .insert(FontFamily::Name(format!("{key}-5").into()), bold_chain);
+    }
+
+    if let Some(mono) = defs.families.get_mut(&FontFamily::Monospace) {
+        #[cfg(windows)]
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\CascadiaMono.ttf") {
+            defs.font_data
+                .insert("cascadia_mono".into(), Arc::new(FontData::from_owned(bytes)));
+            mono.insert(0, "cascadia_mono".to_owned());
+        }
+        for fb in &fallbacks {
+            if !mono.contains(fb) {
+                mono.push(fb.clone());
+            }
+        }
+    }
+
+    ctx.set_fonts(defs);
 }
 
 pub fn regular(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Proportional)
+    if crate::preset::active().app.all_bold {
+        return bold(size);
+    }
+    FontId::proportional(size)
 }
 
 pub fn semibold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(SEMIBOLD_FAMILY.into()))
+    if crate::preset::active().app.all_bold {
+        return bold(size);
+    }
+    FontId::new(size, SEMIBOLD.clone())
+}
+
+pub fn medium(size: f32) -> FontId {
+    if crate::preset::active().app.all_bold {
+        return bold(size);
+    }
+    FontId::new(size, MEDIUM.clone())
+}
+
+pub fn light_face(size: f32) -> FontId {
+    if crate::preset::active().app.all_bold {
+        return bold(size);
+    }
+    FontId::new(size, LIGHT.clone())
 }
 
 pub fn bold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(BOLD_FAMILY.into()))
+    FontId::new(size, BOLD.clone())
+}
+
+pub fn extra_bold(size: f32) -> FontId {
+    FontId::new(size, EXTRABOLD.clone())
+}
+
+pub fn weighted(w: Weight, size: f32) -> FontId {
+    match w {
+        Weight::ExtraBold => extra_bold(size),
+        Weight::Regular => regular(size),
+        Weight::Semibold => semibold(size),
+        Weight::Bold => bold(size),
+        Weight::Medium => medium(size),
+        Weight::Light => light_face(size),
+    }
 }
 
 pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
+}
+
+pub fn icon_font(size: f32) -> FontId {
+    FontId::new(size, ICONS.clone())
+}
+
+pub fn lyric_font(name: &str, weight: Weight, size: f32) -> FontId {
+    let key = lyric_key(name);
+    let w = match weight {
+        Weight::Regular => 0,
+        Weight::Semibold => 1,
+        Weight::Bold => 2,
+        Weight::Medium => 3,
+        Weight::Light => 4,
+        Weight::ExtraBold => 5,
+    };
+    FontId::new(size, FontFamily::Name(format!("{key}-{w}").into()))
 }
 
 pub fn rich_regular(text: impl Into<String>, size: f32, color: Color32) -> RichText {
@@ -105,6 +328,15 @@ pub fn rich_semibold(text: impl Into<String>, size: f32, color: Color32) -> Rich
 
 pub fn rich_bold(text: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(text).font(bold(size)).color(color)
+}
+
+pub fn rich_weighted(
+    text: impl Into<String>,
+    w: Weight,
+    size: f32,
+    color: Color32,
+) -> RichText {
+    RichText::new(text).font(weighted(w, size)).color(color)
 }
 
 pub fn rich_mono(text: impl Into<String>, size: f32, color: Color32) -> RichText {

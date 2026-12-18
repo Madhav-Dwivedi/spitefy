@@ -1,0 +1,1054 @@
+//! Shared data-driven widgets matching `ytm-rs` visual language (cards, horizontal
+//! shelves, borderless track rows, pill chips, frosted popovers, and buttons).
+
+use egui::{
+    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Image, Layout, Margin, Pos2, Rect,
+    Response, ScrollArea, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+};
+
+use crate::covers::CoverCache;
+use crate::fonts::{self, icon};
+use crate::preset::{self, ChipStyle};
+use crate::shader;
+use crate::theme;
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Default)]
+pub struct CardResponse {
+    pub open: bool,
+    pub play: bool,
+    pub menu: bool,
+    pub hovered: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Default)]
+pub struct RowResponse {
+    pub play: bool,
+    pub artist_clicked: bool,
+    pub album_clicked: bool,
+    pub toggle_save: bool,
+    pub menu: bool,
+    pub hovered: bool,
+}
+
+pub fn named(resp: Response, name: &str) -> Response {
+    let text = name.to_owned();
+    resp.on_hover_text(text)
+}
+
+/// Computes `(columns, item_width)` for responsive grids.
+pub fn grid_metrics(available_w: f32, min_card_w: f32, gap: f32) -> (usize, f32) {
+    let cols = ((available_w + gap) / (min_card_w + gap)).floor().max(1.0) as usize;
+    let total_gap = gap * (cols.saturating_sub(1) as f32);
+    let card_w = ((available_w - total_gap) / cols as f32).max(120.0);
+    (cols, card_w)
+}
+
+pub fn section_heading(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
+    let app = &preset::active().app;
+    ui.horizontal(|ui| {
+        ui.label(fonts::rich_weighted(
+            title,
+            app.heading_weight,
+            app.heading_px,
+            theme::text(),
+        ));
+        if let Some(sub) = subtitle
+            && !sub.is_empty()
+        {
+            ui.add_space(6.0);
+            ui.label(fonts::rich_regular(sub, 13.0, theme::text_dim()));
+        }
+    });
+}
+
+/// Paints rounded or circular art (or themed placeholder) with smooth hover zoom & dim.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_cover(
+    ui: &Ui,
+    covers: &mut CoverCache,
+    url: &str,
+    rect: Rect,
+    radius: f32,
+    circle: bool,
+    hover_t: f32,
+    zoom_amt: f32,
+    dim_amt: f32,
+    tint: Color32,
+) {
+    let painter = ui.painter();
+    let r = if circle {
+        CornerRadius::same(255)
+    } else {
+        CornerRadius::same(radius.clamp(0.0, 255.0) as u8)
+    };
+    let img_rect = if zoom_amt > 0.0 && hover_t > 0.001 {
+        rect.expand(rect.width().min(rect.height()) * (zoom_amt * 0.5 * hover_t))
+    } else {
+        rect
+    };
+
+    if let Some(tex) = covers.get(ui.ctx(), url) {
+        let mut clipped = painter.clone();
+        clipped.set_clip_rect(painter.clip_rect().intersect(rect));
+        Image::new(tex)
+            .fit_to_exact_size(img_rect.size())
+            .corner_radius(r)
+            .tint(tint)
+            .paint_at(ui, img_rect);
+    } else {
+        painter.rect_filled(rect, r, theme::glass(0.08));
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            icon::MUSIC.to_string(),
+            fonts::icon_font((rect.width().min(rect.height()) * 0.34).clamp(14.0, 36.0)),
+            theme::text_faint(),
+        );
+    }
+
+    if dim_amt > 0.0 && hover_t > 0.001 {
+        painter.rect_filled(rect, r, theme::shade((dim_amt * hover_t).clamp(0.0, 0.85)));
+    }
+}
+
+/// Paints a card matching `ytm-rs` presets (hover lift, shadow, image zoom, bottom-right/center Play, 3-dot menu).
+#[allow(clippy::too_many_arguments)]
+pub fn media_card(
+    ui: &mut Ui,
+    covers: &mut CoverCache,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    width: f32,
+    title: &str,
+    subtitle: &str,
+    art_url: &str,
+    circle: bool,
+    is_playing: bool,
+    accent: Color32,
+) -> CardResponse {
+    let app = &preset::active().app;
+    let look = &app.card_look;
+    let radius = theme::card_radius();
+    let pad = 6.0;
+    let art_dim = (width - pad * 2.0).max(64.0);
+    let card_h = pad + art_dim + 8.0 + 20.0 + if subtitle.is_empty() { 4.0 } else { 18.0 } + 6.0;
+
+    let id = ui.make_persistent_id(&id_salt);
+    let (alloc_rect, resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
+    let hover_raw = resp.hovered()
+        || ui.rect_contains_pointer(alloc_rect);
+    let h = theme::anim_bool(ui.ctx(), id.with("h"), hover_raw, 0.14);
+    let lift = look.lift_px * h;
+    let rect = alloc_rect.translate(vec2(0.0, -lift));
+
+    let mut out = CardResponse {
+        hovered: hover_raw,
+        ..Default::default()
+    };
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let card_r = CornerRadius::same((radius + 6.0).clamp(0.0, 36.0) as u8);
+
+        if let Some([y_off, blur, a]) = look.shadow
+            && (h > 0.01 || look.shadow_rest)
+        {
+            let sa = if look.shadow_rest { a } else { a * h };
+            p.rect_filled(
+                rect.translate(vec2(0.0, y_off * 0.5)).expand(blur * 0.06),
+                card_r,
+                theme::shade(sa * 0.35),
+            );
+        }
+
+        if app.card_fill > 0.0 || h > 0.01 {
+            let fill_a = app.card_fill + 0.055 * h * theme::hover_k();
+            p.rect_filled(rect, card_r, theme::glass(fill_a));
+        }
+        if app.card_stroke > 0.0 {
+            p.rect_stroke(
+                rect,
+                card_r,
+                Stroke::new(1.0, theme::glass(app.card_stroke)),
+                StrokeKind::Inside,
+            );
+        }
+
+        let art_rect = Rect::from_min_size(
+            pos2(rect.left() + pad, rect.top() + pad),
+            vec2(art_dim, art_dim),
+        );
+        paint_cover(
+            ui,
+            covers,
+            art_url,
+            art_rect,
+            radius,
+            circle,
+            h,
+            look.image_zoom,
+            look.image_dim,
+            Color32::WHITE,
+        );
+
+        if look.image_outline > 0.0 {
+            let r = if circle {
+                CornerRadius::same(255)
+            } else {
+                CornerRadius::same(radius.clamp(0.0, 255.0) as u8)
+            };
+            p.rect_stroke(
+                art_rect,
+                r,
+                Stroke::new(1.0, theme::glass(look.image_outline)),
+                StrokeKind::Inside,
+            );
+        }
+
+        // Play button overlay on hover or active playing card
+        let play_vis = if is_playing { 1.0 } else { h };
+        if play_vis > 0.02 {
+            let btn_sz = (look.play_px * (0.9 + 0.1 * play_vis)).min(art_dim * 0.45);
+            let center = if look.play_center {
+                art_rect.center()
+            } else {
+                pos2(
+                    art_rect.right() - btn_sz * 0.5 - 10.0,
+                    art_rect.bottom() - btn_sz * 0.5 - 10.0,
+                )
+            };
+            let play_rect = Rect::from_center_size(center, vec2(btn_sz, btn_sz));
+            let play_resp = ui.interact(play_rect, id.with("play"), Sense::click());
+            let ph = theme::anim_bool(ui.ctx(), id.with("ph"), play_resp.hovered(), 0.1);
+            let scale = 1.0 + (look.play_hover_scale - 1.0) * ph;
+            let draw_r = Rect::from_center_size(center, vec2(btn_sz * scale, btn_sz * scale));
+
+            if let Some(glass) = app.glass.card_play
+                && shader::glass_ready()
+                && !look.play_bare
+            {
+                shader::frost(
+                    p,
+                    draw_r,
+                    shader::Frost {
+                        look: glass,
+                        radius: draw_r.width() * 0.5,
+                        opacity: play_vis,
+                        fade: 0.0,
+                    },
+                );
+            }
+
+            if !look.play_bare {
+                let fill = if !look.play_color.is_empty() {
+                    preset::paint(&look.play_color, accent)
+                } else if (look.play_hover_accent && ph > 0.1) || is_playing {
+                    accent
+                } else {
+                    theme::shade(
+                        look.play_hover_alpha
+                            .filter(|_| ph > 0.1)
+                            .unwrap_or(look.play_alpha)
+                            .max(0.55),
+                    )
+                };
+                p.circle_filled(
+                    draw_r.center(),
+                    draw_r.width() * 0.5,
+                    theme::with_alpha(fill, play_vis),
+                );
+                if look.play_ring > 0.0 {
+                    p.circle_stroke(
+                        draw_r.center(),
+                        draw_r.width() * 0.5,
+                        Stroke::new(look.play_ring, theme::glass(0.28 * play_vis)),
+                    );
+                }
+            }
+
+            let glyph_col = if !look.play_glyph_color.is_empty() {
+                preset::paint(&look.play_glyph_color, accent)
+            } else if is_playing || (look.play_hover_accent && ph > 0.1) || look.play_color == "accent" {
+                theme::on_fill(accent)
+            } else {
+                Color32::WHITE
+            };
+            let glyph = if is_playing { icon::PAUSE } else { icon::PLAY };
+            p.text(
+                draw_r.center() + vec2(if is_playing { 0.0 } else { 1.0 }, 0.0),
+                egui::Align2::CENTER_CENTER,
+                glyph.to_string(),
+                fonts::icon_font((look.play_glyph_px * 1.45).clamp(13.0, 22.0)),
+                theme::with_alpha(glyph_col, play_vis),
+            );
+            if play_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if play_resp.clicked() {
+                out.play = true;
+            }
+        }
+
+        // Top-right 3-dot overflow menu button on hover
+        if h > 0.08 {
+            let menu_r = Rect::from_center_size(
+                pos2(art_rect.right() - 18.0, art_rect.top() + 18.0),
+                vec2(26.0, 26.0),
+            );
+            let menu_resp = ui.interact(menu_r, id.with("menu"), Sense::click());
+            let mh = theme::anim_bool(ui.ctx(), id.with("mh"), menu_resp.hovered(), 0.1);
+            p.circle_filled(
+                menu_r.center(),
+                13.0,
+                theme::shade((0.55 + 0.2 * mh) * h),
+            );
+            p.text(
+                menu_r.center(),
+                egui::Align2::CENTER_CENTER,
+                icon::ELLIPSIS_VERTICAL.to_string(),
+                fonts::icon_font(14.0),
+                Color32::WHITE.gamma_multiply(h),
+            );
+            if menu_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if menu_resp.clicked() {
+                out.menu = true;
+            }
+        }
+
+        // Card title & subtitle
+        let text_left = rect.left() + pad + 2.0;
+        let text_w = (art_dim - 4.0).max(40.0);
+        let title_col = if is_playing {
+            if theme::light() {
+                theme::deepen(accent, theme::bg(), 3.2)
+            } else {
+                accent
+            }
+        } else {
+            theme::text()
+        };
+        let title_galley = p.layout(
+            ellipsis(title, 34),
+            fonts::weighted(look.title_weight, look.title_px),
+            title_col,
+            text_w,
+        );
+        let title_pos = pos2(text_left, art_rect.bottom() + 8.0);
+        p.galley(title_pos, title_galley, title_col);
+
+        if !subtitle.is_empty() {
+            let sub_col = theme::with_alpha(theme::text_dim(), look.subtitle_alpha);
+            let sub_galley = p.layout(
+                ellipsis(subtitle, 38),
+                fonts::regular(12.5),
+                sub_col,
+                text_w,
+            );
+            p.galley(
+                pos2(text_left, title_pos.y + look.title_px + 4.0),
+                sub_galley,
+                sub_col,
+            );
+        }
+    }
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if resp.clicked() && !out.play && !out.menu {
+        out.open = true;
+    }
+    if resp.secondary_clicked() {
+        out.menu = true;
+    }
+    out
+}
+
+/// Horizontal scrolling shelf with hover left/right scroll buttons, matching `ytm-rs`.
+pub fn horizontal_shelf(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    title: &str,
+    subtitle: Option<&str>,
+    height: f32,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let salt = Id::unique(id);
+    let offset_id = salt.with("scroll_x");
+    let mut scroll_x = ui.data(|d| d.get_temp::<f32>(offset_id).unwrap_or(0.0));
+
+    ui.horizontal(|ui| {
+        section_heading(ui, title, subtitle);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let btn_right = ghost_icon_btn(ui, icon::CHEVRON_RIGHT, 16.0, 28.0, "Scroll right");
+            let btn_left = ghost_icon_btn(ui, icon::CHEVRON_LEFT, 16.0, 28.0, "Scroll left");
+            if btn_right.clicked() {
+                scroll_x += 380.0;
+            }
+            if btn_left.clicked() {
+                scroll_x = (scroll_x - 380.0).max(0.0);
+            }
+        });
+    });
+    ui.add_space(10.0);
+
+    let scroll = ScrollArea::horizontal()
+        .id_salt(salt.with("area"))
+        .horizontal_scroll_offset(scroll_x)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            ui.set_min_height(height);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                add_contents(ui);
+            });
+        });
+
+    let clamped = scroll.state.clamped_offset().x.max(0.0);
+    ui.data_mut(|d| d.insert_temp(offset_id, clamped));
+}
+
+/// Borderless track row styled from `preset::active().app.row_look`.
+#[allow(clippy::too_many_arguments)]
+pub fn track_row(
+    ui: &mut Ui,
+    covers: &mut CoverCache,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    width: f32,
+    index: Option<usize>,
+    thumb_url: &str,
+    title: &str,
+    artist: &str,
+    album: Option<&str>,
+    duration_ms: u32,
+    is_current: bool,
+    is_saved: bool,
+    accent: Color32,
+    show_like: bool,
+) -> RowResponse {
+    let app = &preset::active().app;
+    let look = &app.row_look;
+    let h_px = look.height.max(46.0);
+    let thumb_px = look.thumb_px.clamp(32.0, h_px - 8.0);
+    let id = ui.make_persistent_id(&id_salt);
+    let (alloc_rect, resp) = ui.allocate_exact_size(vec2(width, h_px), Sense::click());
+    let hovered = resp.hovered() || ui.rect_contains_pointer(alloc_rect);
+    let h = theme::anim_bool(ui.ctx(), id.with("h"), hovered, 0.12);
+    let rect = alloc_rect.translate(vec2(0.0, -look.hover_lift * h));
+
+    let mut out = RowResponse {
+        hovered,
+        ..Default::default()
+    };
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let row_r = CornerRadius::same(look.radius.clamp(0.0, 24.0) as u8);
+
+        if is_current {
+            let cur_col = if !look.current_color.is_empty() {
+                preset::paint(&look.current_color, accent)
+            } else {
+                theme::glass(look.current)
+            };
+            p.rect_filled(rect, row_r, cur_col);
+            if look.current_bar > 0.0 {
+                let bar = Rect::from_min_size(
+                    pos2(rect.left() + 2.0, rect.top() + 8.0),
+                    vec2(look.current_bar, rect.height() - 16.0),
+                );
+                p.rect_filled(bar, CornerRadius::same(2), accent);
+            }
+        } else if h > 0.01 {
+            p.rect_filled(rect, row_r, theme::glass(look.hover * h * theme::hover_k()));
+        }
+
+        if look.hover_border > 0.0 && h > 0.01 {
+            p.rect_stroke(
+                rect,
+                row_r,
+                Stroke::new(1.0, theme::glass(look.hover_border * h)),
+                StrokeKind::Inside,
+            );
+        }
+        if look.separator > 0.0 {
+            p.hline(
+                rect.left() + look.pad..=rect.right() - look.pad,
+                rect.bottom(),
+                Stroke::new(1.0, theme::glass(look.separator)),
+            );
+        }
+
+        let mut x = rect.left() + look.pad;
+        if let Some(idx) = index {
+            let num_rect = Rect::from_center_size(
+                pos2(x + 12.0, rect.center().y),
+                vec2(24.0, 24.0),
+            );
+            if hovered {
+                p.text(
+                    num_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if is_current { icon::PAUSE } else { icon::PLAY }.to_string(),
+                    fonts::icon_font(13.5),
+                    if is_current { accent } else { theme::text() },
+                );
+            } else {
+                let num_col = if is_current { accent } else { theme::text_faint() };
+                p.text(
+                    num_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{}", idx + 1),
+                    fonts::mono(12.0),
+                    num_col,
+                );
+            }
+            x += 30.0;
+        }
+
+        let thumb_rect = Rect::from_center_size(
+            pos2(x + thumb_px * 0.5, rect.center().y),
+            vec2(thumb_px, thumb_px),
+        );
+        let tr = look.thumb_radius.unwrap_or(theme::thumb_radius());
+        paint_cover(
+            ui,
+            covers,
+            thumb_url,
+            thumb_rect,
+            tr,
+            false,
+            if is_current { 1.0 } else { h },
+            look.image_zoom,
+            if is_current || hovered { look.image_dim } else { 0.0 },
+            Color32::WHITE,
+        );
+        if (hovered || is_current) && index.is_none() {
+            let play_glyph = if is_current { icon::PAUSE } else { icon::PLAY };
+            p.text(
+                thumb_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                play_glyph.to_string(),
+                fonts::icon_font(15.0),
+                Color32::WHITE,
+            );
+        }
+
+        // Right-side controls: [duration] [heart] [3-dot menu]
+        let mut right_x = rect.right() - look.pad;
+        if !look.hover_menu || h > 0.05 {
+            let menu_r = Rect::from_center_size(pos2(right_x - 14.0, rect.center().y), vec2(28.0, 28.0));
+            let m_resp = ui.interact(menu_r, id.with("menu"), Sense::click());
+            if m_resp.hovered() {
+                p.circle_filled(menu_r.center(), 13.0, theme::glass(0.10));
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            p.text(
+                menu_r.center(),
+                egui::Align2::CENTER_CENTER,
+                icon::ELLIPSIS_VERTICAL.to_string(),
+                fonts::icon_font(14.5),
+                theme::text_dim(),
+            );
+            if m_resp.clicked() {
+                out.menu = true;
+            }
+        }
+        right_x -= 34.0;
+
+        if show_like {
+            let heart_r = Rect::from_center_size(pos2(right_x - 14.0, rect.center().y), vec2(28.0, 28.0));
+            let l_resp = ui.interact(heart_r, id.with("like"), Sense::click());
+            if l_resp.hovered() {
+                p.circle_filled(heart_r.center(), 13.0, theme::glass(0.10));
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let heart_col = if is_saved {
+                if theme::light() {
+                    theme::deepen(accent, theme::bg(), 3.0)
+                } else {
+                    accent
+                }
+            } else if h > 0.05 {
+                theme::text_dim()
+            } else {
+                theme::text_faint()
+            };
+            p.text(
+                heart_r.center(),
+                egui::Align2::CENTER_CENTER,
+                icon::HEART.to_string(),
+                fonts::icon_font(14.5),
+                heart_col,
+            );
+            if l_resp.clicked() {
+                out.toggle_save = true;
+            }
+            right_x -= 32.0;
+        }
+
+        if duration_ms > 0 {
+            p.text(
+                pos2(right_x - 4.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                theme::format_ms(duration_ms),
+                fonts::mono(12.0),
+                theme::text_faint(),
+            );
+            right_x -= 52.0;
+        }
+
+        // Title + Artist (+ optional Album column on wide rows)
+        let text_left = thumb_rect.right() + 12.0;
+        let show_album = album.is_some_and(|a| !a.is_empty()) && width > 620.0;
+        let album_w = if show_album { (width * 0.24).clamp(110.0, 220.0) } else { 0.0 };
+        let main_w = (right_x - text_left - album_w - 12.0).max(80.0);
+
+        let title_col = if is_current {
+            if theme::light() {
+                theme::deepen(accent, theme::bg(), 3.2)
+            } else {
+                accent
+            }
+        } else {
+            theme::text()
+        };
+
+        let title_y = rect.center().y - 9.0;
+        let title_galley = p.layout(
+            ellipsis(title, 64),
+            fonts::semibold(14.0),
+            title_col,
+            main_w,
+        );
+        p.galley(pos2(text_left, title_y - 1.0), title_galley, title_col);
+
+        let byline_col = theme::with_alpha(theme::text_dim(), look.byline_alpha);
+        let artist_txt = ellipsis(artist, 56);
+        let artist_galley = p.layout_no_wrap(artist_txt, fonts::regular(12.5), byline_col);
+        let artist_rect = Rect::from_min_size(
+            pos2(text_left, rect.center().y + 3.0),
+            vec2(artist_galley.size().x.min(main_w), 16.0),
+        );
+        let artist_resp = ui.interact(artist_rect, id.with("artist"), Sense::click());
+        if artist_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        p.galley(
+            artist_rect.min,
+            artist_galley,
+            if artist_resp.hovered() {
+                theme::text()
+            } else {
+                byline_col
+            },
+        );
+        if artist_resp.clicked() {
+            out.artist_clicked = true;
+        }
+
+        if let Some(alb) = album
+            && show_album
+        {
+            let alb_x = text_left + main_w + 10.0;
+            let alb_galley = p.layout(
+                ellipsis(alb, 36),
+                fonts::regular(12.5),
+                theme::text_dim(),
+                album_w,
+            );
+            let alb_rect = Rect::from_min_size(
+                pos2(alb_x, rect.center().y - 8.0),
+                vec2(alb_galley.size().x.min(album_w), 18.0),
+            );
+            let alb_resp = ui.interact(alb_rect, id.with("album"), Sense::click());
+            if alb_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            p.galley(
+                alb_rect.min,
+                alb_galley,
+                if alb_resp.hovered() {
+                    theme::text()
+                } else {
+                    theme::text_dim()
+                },
+            );
+            if alb_resp.clicked() {
+                out.album_clicked = true;
+            }
+        }
+    }
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if resp.clicked() && !out.menu && !out.toggle_save && !out.artist_clicked && !out.album_clicked {
+        out.play = true;
+    }
+    if resp.secondary_clicked() {
+        out.menu = true;
+    }
+    out
+}
+
+/// Filter / navigation chip styled by `preset::active().app.chip` & `chip_look`.
+pub fn chip(ui: &mut Ui, label: &str, selected: bool, accent: Color32) -> Response {
+    let app = &preset::active().app;
+    let look = &app.chip_look;
+    let h = look.height.max(28.0);
+    let r = app.chip_radius.unwrap_or(h * 0.5).clamp(0.0, 28.0) as u8;
+    let w = if selected {
+        look.selected_weight.unwrap_or(look.weight)
+    } else {
+        look.weight
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), fonts::weighted(w, 13.0), theme::text());
+    let desired = vec2((galley.size().x + 26.0).max(52.0), h);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let hv = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let draw_rect = rect.translate(vec2(0.0, -look.hover_lift * hv));
+        let (fill, stroke, text_col) = match (app.chip, selected) {
+            (ChipStyle::Accent, true) => {
+                let f = if !look.selected_fill.is_empty() {
+                    preset::paint(&look.selected_fill, accent)
+                } else {
+                    accent
+                };
+                (
+                    theme::with_alpha(f, look.selected_alpha),
+                    Stroke::NONE,
+                    theme::on_fill(f),
+                )
+            }
+            (_, true) => {
+                let f = if !look.selected_fill.is_empty() {
+                    preset::paint(&look.selected_fill, accent)
+                } else if theme::light() {
+                    Color32::from_gray(22)
+                } else {
+                    Color32::WHITE
+                };
+                let tc = if !look.selected_text.is_empty() {
+                    preset::paint(&look.selected_text, accent)
+                } else {
+                    theme::on_fill(f)
+                };
+                (theme::with_alpha(f, look.selected_alpha), Stroke::NONE, tc)
+            }
+            (ChipStyle::Outline, false) => (
+                theme::glass(0.04 + 0.06 * hv),
+                Stroke::new(1.0, theme::glass(look.border.max(0.18))),
+                theme::text(),
+            ),
+            (ChipStyle::Ghost, false) => (
+                theme::glass(0.08 * hv),
+                Stroke::NONE,
+                theme::lerp_color(theme::text_dim(), theme::text(), hv),
+            ),
+            (_, false) => {
+                let base_a = look.fill.unwrap_or(0.09);
+                let hov_a = look.hover.unwrap_or(0.07);
+                (
+                    theme::glass(base_a + hov_a * hv),
+                    if look.border > 0.0 {
+                        Stroke::new(1.0, theme::glass(look.border))
+                    } else {
+                        Stroke::NONE
+                    },
+                    theme::text(),
+                )
+            }
+        };
+        p.rect_filled(draw_rect, CornerRadius::same(r), fill);
+        if stroke != Stroke::NONE {
+            p.rect_stroke(draw_rect, CornerRadius::same(r), stroke, StrokeKind::Inside);
+        }
+        let g = p.layout_no_wrap(label.to_owned(), fonts::weighted(w, 13.0), text_col);
+        p.galley(draw_rect.center() - g.size() * 0.5, g, text_col);
+    }
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
+}
+
+pub fn primary_btn(ui: &mut Ui, label: &str, accent: Color32) -> Response {
+    let fg = theme::on_fill(accent);
+    let r = CornerRadius::same(preset::active().chrome.radius.clamp(6.0, 28.0) as u8);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), fonts::semibold(13.5), fg);
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2((galley.size().x + 30.0).max(76.0), 36.0),
+        Sense::click(),
+    );
+    let hv = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+    if ui.is_rect_visible(rect) {
+        let fill = theme::lerp_color(accent, Color32::WHITE, 0.08 * hv);
+        ui.painter().rect_filled(rect, r, fill);
+        ui.painter()
+            .galley(rect.center() - galley.size() * 0.5, galley, fg);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
+}
+
+pub fn secondary_btn(ui: &mut Ui, label: &str) -> Response {
+    let fg = theme::text();
+    let r = CornerRadius::same(preset::active().chrome.radius.clamp(6.0, 28.0) as u8);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), fonts::semibold(13.0), fg);
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2((galley.size().x + 26.0).max(68.0), 34.0),
+        Sense::click(),
+    );
+    let hv = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+    if ui.is_rect_visible(rect) {
+        let ctrl = &preset::active().app.controls;
+        ui.painter().rect_filled(
+            rect,
+            r,
+            theme::glass(ctrl.button_fill + ctrl.button_hover * hv),
+        );
+        if ctrl.ghost_outline > 0.0 {
+            ui.painter().rect_stroke(
+                rect,
+                r,
+                Stroke::new(1.0, theme::glass(ctrl.ghost_outline)),
+                StrokeKind::Inside,
+            );
+        }
+        ui.painter()
+            .galley(rect.center() - galley.size() * 0.5, galley, fg);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
+}
+
+pub fn ghost_icon_btn(ui: &mut Ui, glyph: char, glyph_px: f32, box_px: f32, tip: &str) -> Response {
+    ghost_icon_btn_colored(ui, glyph, glyph_px, box_px, theme::text_dim(), theme::text(), tip)
+}
+
+pub fn ghost_icon_btn_colored(
+    ui: &mut Ui,
+    glyph: char,
+    glyph_px: f32,
+    box_px: f32,
+    idle_col: Color32,
+    hover_col: Color32,
+    tip: &str,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(box_px, box_px), Sense::click());
+    let hv = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.1);
+    if ui.is_rect_visible(rect) {
+        if hv > 0.01 {
+            ui.painter().circle_filled(
+                rect.center(),
+                box_px * 0.48,
+                theme::glass(0.11 * hv * theme::hover_k()),
+            );
+        }
+        let col = theme::lerp_color(idle_col, hover_col, hv);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph.to_string(),
+            fonts::icon_font(glyph_px),
+            col,
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if !tip.is_empty() {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    }
+}
+
+pub fn link_label(ui: &mut Ui, text: &str, color: Color32, size: f32) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), fonts::regular(size), color);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(0.0, 2.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let draw_col = if resp.hovered() { theme::text() } else { color };
+        ui.painter().galley(rect.min, galley, draw_col);
+        if resp.hovered() {
+            ui.painter().hline(
+                rect.left()..=rect.right(),
+                rect.bottom() - 1.0,
+                Stroke::new(1.0, draw_col),
+            );
+        }
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
+}
+
+pub fn ellipsis(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Interactive pill slider/scrubber with optional thumb and time tooltip support.
+#[allow(clippy::too_many_arguments)]
+pub fn scrubber(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    value_ms: u32,
+    max_ms: u32,
+    width: f32,
+    height: f32,
+    track_col: Color32,
+    fill_col: Color32,
+    thumb_col: Color32,
+    thumb_px: f32,
+    enabled: bool,
+) -> ScrubberResult {
+    let id = Id::unique(&id_salt);
+    let hit_h = height.max(16.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(40.0), hit_h), Sense::click_and_drag());
+    let max_f = max_ms.max(1) as f32;
+    let mut frac = (value_ms as f32 / max_f).clamp(0.0, 1.0);
+    let mut committed = None;
+
+    if enabled && (resp.dragged() || resp.clicked())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        frac = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        if resp.clicked() || resp.drag_stopped() {
+            committed = Some((frac * max_f).round() as u32);
+        }
+    }
+
+    let hover_frac = resp
+        .hover_pos()
+        .map(|p| ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0));
+    let hv = theme::anim_bool(ui.ctx(), id.with("h"), resp.hovered() || resp.dragged(), 0.12);
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let line_h = height + 2.0 * hv;
+        let bar = Rect::from_center_size(rect.center(), vec2(rect.width(), line_h));
+        let bar_r = CornerRadius::same((line_h * 0.5).ceil() as u8);
+        p.rect_filled(bar, bar_r, track_col);
+        let fill_w = (bar.width() * frac).max(if frac > 0.0 { 2.0 } else { 0.0 });
+        p.rect_filled(
+            Rect::from_min_size(bar.min, vec2(fill_w, bar.height())),
+            bar_r,
+            fill_col,
+        );
+        if enabled && thumb_px > 0.0 && (hv > 0.05 || thumb_px >= 6.0) {
+            let r = thumb_px * (0.42 + 0.18 * hv);
+            p.circle_filled(pos2(bar.left() + fill_w, bar.center().y), r, thumb_col);
+        }
+    }
+
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    ScrubberResult {
+        value_ms: (frac * max_f).round() as u32,
+        committed,
+        hover_ms: hover_frac.map(|f| (f * max_f).round() as u32),
+        hover_x: resp.hover_pos().map(|p| p.x),
+        rect,
+    }
+}
+
+#[allow(dead_code)]
+pub struct ScrubberResult {
+    pub value_ms: u32,
+    pub committed: Option<u32>,
+    pub hover_ms: Option<u32>,
+    pub hover_x: Option<f32>,
+    pub rect: Rect,
+}
+
+/// Morphing circular spinner / loader ring.
+pub fn paint_loader(ui: &Ui, center: Pos2, radius: f32, color: Color32) {
+    let t = ui.input(|i| i.time) as f32;
+    let p = ui.painter();
+    let start = t * 3.8;
+    let sweep = 2.0 + (t * 2.5).sin() * 1.1;
+    let mut pts = Vec::with_capacity(20);
+    for i in 0..=18 {
+        let a = start + sweep * (i as f32 / 18.0);
+        pts.push(pos2(center.x + radius * a.cos(), center.y + radius * a.sin()));
+    }
+    p.add(egui::Shape::line(pts, Stroke::new(2.0, color)));
+    ui.ctx().request_repaint();
+}
+
+/// Toggle switch styled by `preset::active().app.toggle_look`.
+pub fn toggle_switch(ui: &mut Ui, on: &mut bool, accent: Color32) -> Response {
+    let look = &preset::active().app.toggle_look;
+    let size = look.size.map_or(vec2(40.0, 22.0), |s| vec2(s[0], s[1]));
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = theme::anim_bool(ui.ctx(), resp.id.with("on"), *on, 0.16);
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let r = CornerRadius::same((size.y * 0.5).ceil() as u8);
+        let fill = theme::lerp_color(theme::glass(0.18), accent, t);
+        p.rect_filled(rect, r, fill);
+        if look.outline || (*on && look.on_outline) {
+            p.rect_stroke(
+                rect,
+                r,
+                Stroke::new(1.0, theme::glass(0.24)),
+                StrokeKind::Inside,
+            );
+        }
+        let knob_d = look.knob.unwrap_or(size.y - 6.0);
+        let pad = (size.y - knob_d) * 0.5;
+        let x = egui::lerp(rect.left() + pad + knob_d * 0.5..=rect.right() - pad - knob_d * 0.5, t);
+        let knob_col = theme::lerp_color(Color32::from_gray(230), theme::on_fill(accent), t);
+        p.circle_filled(pos2(x, rect.center().y), knob_d * 0.5, knob_col);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Frosted or solid container helper for popovers and panels.
+pub fn popover_frame(ui_style: &egui::Style) -> Frame {
+    Frame::NONE
+        .fill(theme::menu_fill_solid())
+        .stroke(Stroke::new(
+            1.0,
+            theme::glass(preset::active().app.menu_border.max(0.10)),
+        ))
+        .corner_radius(CornerRadius::same(theme::menu_radius()))
+        .inner_margin(Margin::same(8))
+        .shadow(ui_style.visuals.popup_shadow)
+}

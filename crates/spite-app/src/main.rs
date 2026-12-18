@@ -1,54 +1,160 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod art;
-mod backdrop;
 mod bridge;
-mod controls;
 mod covers;
 mod fonts;
-mod icons;
+mod preset;
+mod renderer;
+mod shader;
 mod state;
 mod theme;
 mod views;
+mod win_backdrop;
+
+use std::cell::Cell;
+
+fn load_early_settings() -> (spite_store::AppSettings, std::path::PathBuf) {
+    match spite_store::AppPaths::discover() {
+        Ok(paths) => {
+            let settings = spite_store::AppSettings::load_or_default(&paths.settings_path);
+            (settings, paths.settings_path)
+        }
+        Err(_) => (
+            spite_store::AppSettings::default(),
+            std::path::PathBuf::from("settings_v2.json"),
+        ),
+    }
+}
 
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
-    #[cfg(windows)]
-    {
-        wgpu_setup.instance_descriptor.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
-    }
-    let default_device_desc = wgpu_setup.device_descriptor.clone();
-    wgpu_setup.device_descriptor = std::sync::Arc::new(move |adapter| wgpu::DeviceDescriptor {
-        memory_hints: wgpu::MemoryHints::MemoryUsage,
-        ..default_device_desc(adapter)
-    });
+    let (early_settings, settings_path) = load_early_settings();
+    let active_renderer = renderer::init(&early_settings.renderer);
+    let backdrop_active = win_backdrop::init(&early_settings.window_backdrop, active_renderer);
+    log::info!(
+        "starting spite-fy: renderer={active_renderer:?}, backdrop_active={backdrop_active}"
+    );
 
-    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
-        surface: eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY,
-        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
-        ..Default::default()
-    };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("spite-fy")
+        .with_app_id("spite-fy")
+        .with_decorations(false)
+        .with_inner_size([1240.0, 800.0])
+        .with_min_inner_size([840.0, 560.0]);
+    if backdrop_active {
+        viewport = viewport.with_transparent(true);
+    }
 
     let native_options = eframe::NativeOptions {
-        renderer: eframe::Renderer::Wgpu,
-        wgpu_options,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("spite-fy")
-            .with_decorations(false)
-            .with_inner_size([1260.0, 820.0])
-            .with_min_inner_size([900.0, 600.0]),
+        renderer: match active_renderer {
+            renderer::Renderer::OpenGl => eframe::Renderer::Glow,
+            renderer::Renderer::Wgpu => eframe::Renderer::Wgpu,
+        },
+        viewport,
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        glow_options: eframe::egui_glow::GlowConfiguration::default(),
+        wgpu_options: renderer::wgpu_options(),
         ..Default::default()
     };
 
-    eframe::run_native(
+    let started = Cell::new(false);
+    let run = eframe::run_native(
         "spite-fy",
         native_options,
         Box::new(|cc| {
-            let app = views::SpiteApp::new(cc)
+            started.set(true);
+
+            // If a `--renderer-retry` launch succeeded on the opposite renderer, persist it.
+            if let Some(retry_r) = renderer::retry()
+                && ((retry_r == renderer::Renderer::Wgpu && cc.wgpu_render_state.is_some())
+                    || (retry_r == renderer::Renderer::OpenGl && cc.gl.is_some()))
+            {
+                let mut updated = spite_store::AppSettings::load_or_default(&settings_path);
+                updated.renderer = match retry_r {
+                    renderer::Renderer::Wgpu => "wgpu".to_owned(),
+                    renderer::Renderer::OpenGl => "opengl".to_owned(),
+                };
+                let _ = updated.save_atomic(&settings_path);
+            }
+
+            let gl_vendor = cc.gl.as_ref().map(|gl| {
+                use eframe::glow::HasContext;
+                unsafe {
+                    let vendor = gl.get_parameter_string(eframe::glow::VENDOR);
+                    let r = gl.get_parameter_string(eframe::glow::RENDERER);
+                    let version = gl.get_parameter_string(eframe::glow::VERSION);
+                    log::info!("gl: {r} ({version}, {vendor})");
+                    vendor
+                }
+            });
+
+            if let Some(rs) = &cc.wgpu_render_state {
+                let info = rs.adapter.get_info();
+                log::info!(
+                    "wgpu: {} ({:?}, driver {} {})",
+                    info.name,
+                    info.backend,
+                    info.driver,
+                    info.driver_info
+                );
+            }
+
+            if let Some(h) = hwnd(cc) {
+                win_backdrop::prepare(h);
+                views::titlebar::set_hwnd(h, gl_vendor.as_deref());
+            }
+
+            let bg = shader::Background::register(cc);
+            let app = views::SpiteApp::new(cc, bg)
                 .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.into() })?;
             Ok(Box::new(app))
         }),
-    )
+    );
+
+    let relaunch_on = |on: renderer::Renderer| -> bool {
+        let args = renderer::retry_args(std::env::args_os().skip(1), on);
+        std::env::current_exe()
+            .and_then(|exe| std::process::Command::new(exe).args(&args).spawn())
+            .is_ok()
+    };
+
+    if let Err(error) = &run
+        && !started.get()
+        && renderer::retry().is_none()
+    {
+        match active_renderer {
+            renderer::Renderer::OpenGl => {
+                log::warn!("OpenGL failed to start ({error}); retrying once with wgpu");
+                if relaunch_on(renderer::Renderer::Wgpu) {
+                    return Ok(());
+                }
+            }
+            renderer::Renderer::Wgpu => {
+                log::warn!("wgpu failed to start ({error}); retrying once with OpenGL");
+                if relaunch_on(renderer::Renderer::OpenGl) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    run
+}
+
+#[cfg(windows)]
+fn hwnd(cc: &eframe::CreationContext<'_>) -> Option<*mut std::ffi::c_void> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as *mut std::ffi::c_void),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn hwnd(_cc: &eframe::CreationContext<'_>) -> Option<*mut std::ffi::c_void> {
+    None
 }

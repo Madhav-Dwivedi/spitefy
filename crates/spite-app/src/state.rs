@@ -43,6 +43,38 @@ pub enum NowPlayingTab {
     Queue,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsCategory {
+    Appearance,
+    Playback,
+    Window,
+    Spotify,
+    Discovery,
+    Data,
+}
+
+impl SettingsCategory {
+    pub const ALL: [Self; 6] = [
+        Self::Appearance,
+        Self::Playback,
+        Self::Window,
+        Self::Spotify,
+        Self::Discovery,
+        Self::Data,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Playback => "Playback & Audio",
+            Self::Window => "Window & Chrome",
+            Self::Spotify => "Spotify & Soloist",
+            Self::Discovery => "Discovery & Feeds",
+            Self::Data => "Storage & Diagnostics",
+        }
+    }
+}
+
 pub struct UiState {
     pub route: Route,
     pub back_stack: Vec<Route>,
@@ -79,14 +111,26 @@ pub struct UiState {
     pub drawer_tab: DrawerTab,
     pub now_playing_open: bool,
     pub now_playing_tab: NowPlayingTab,
-    pub theme_picker_open: bool,
+    pub np_opened_at: f64,
     pub sidebar_collapsed: bool,
+    pub sidebar_width: f32,
+    pub settings_tab: SettingsCategory,
 
     pub lyrics_cache: HashMap<String, Result<Option<Lyrics>, String>>,
     pub loading_lyrics: HashSet<String>,
     pub last_backdrop_cover: String,
-    pub dynamic_accent: Option<Color32>,
+    pub cover_accent: Option<Color32>,
+    pub art_brightness: f32,
+    pub art_changed_secs: f64,
     pub volume_muted_restore: Option<u8>,
+
+    pub bg_time: f64,
+    pub layer_time: f64,
+    pub last_frame: f64,
+    pub page_changed_secs: f64,
+    pub page_scrolled: f32,
+    #[allow(dead_code)]
+    pub page_insets: [f32; 2],
 
     pub setup_client_id_input: String,
     pub soloist_key_input: String,
@@ -114,7 +158,7 @@ pub struct UiState {
     pub loading_detail: bool,
     pub loading_queue: bool,
 
-    pub banner: Option<(bool, String)>,
+    pub toast: Option<(bool, String, f64)>,
 }
 
 impl UiState {
@@ -132,6 +176,7 @@ impl UiState {
         let lb_user_input = initial_app.settings.listenbrainz_username.clone();
         let cache_limit_input = initial_app.settings.soloist_cache_limit_mb.to_string();
         let sidebar_collapsed = initial_app.settings.sidebar_collapsed;
+        let sidebar_width = initial_app.settings.sidebar_width.clamp(180.0, 360.0);
 
         Self {
             route: initial_route,
@@ -167,13 +212,23 @@ impl UiState {
             drawer_tab: DrawerTab::Queue,
             now_playing_open: false,
             now_playing_tab: NowPlayingTab::Lyrics,
-            theme_picker_open: false,
+            np_opened_at: 0.0,
             sidebar_collapsed,
+            sidebar_width,
+            settings_tab: SettingsCategory::Appearance,
             lyrics_cache: HashMap::new(),
             loading_lyrics: HashSet::new(),
             last_backdrop_cover: String::new(),
-            dynamic_accent: None,
+            cover_accent: None,
+            art_brightness: 0.3,
+            art_changed_secs: -10.0,
             volume_muted_restore: None,
+            bg_time: 0.0,
+            layer_time: 0.0,
+            last_frame: 0.0,
+            page_changed_secs: 0.0,
+            page_scrolled: 0.0,
+            page_insets: [72.0, 96.0],
             setup_client_id_input: client_id_prefill,
             soloist_key_input: String::new(),
             lb_user_input,
@@ -195,7 +250,7 @@ impl UiState {
             loading_library: false,
             loading_detail: false,
             loading_queue: false,
-            banner: None,
+            toast: None,
         }
     }
 
@@ -209,12 +264,16 @@ impl UiState {
             self.back_stack.remove(0);
         }
         self.forward_stack.clear();
+        self.page_changed_secs = self.last_frame;
+        self.page_scrolled = 0.0;
     }
 
     pub fn go_back(&mut self) -> bool {
         if let Some(prev) = self.back_stack.pop() {
             let cur = std::mem::replace(&mut self.route, prev);
             self.forward_stack.push(cur);
+            self.page_changed_secs = self.last_frame;
+            self.page_scrolled = 0.0;
             true
         } else {
             false
@@ -225,6 +284,8 @@ impl UiState {
         if let Some(next) = self.forward_stack.pop() {
             let cur = std::mem::replace(&mut self.route, next);
             self.back_stack.push(cur);
+            self.page_changed_secs = self.last_frame;
+            self.page_scrolled = 0.0;
             true
         } else {
             false
@@ -232,11 +293,19 @@ impl UiState {
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
-        self.banner = Some((false, msg.into()));
+        self.toast = Some((false, msg.into(), self.last_frame));
     }
 
     pub fn set_error(&mut self, msg: impl Into<String>) {
-        self.banner = Some((true, msg.into()));
+        self.toast = Some((true, msg.into(), self.last_frame));
+    }
+
+    pub fn is_pinned(&self, playlist_id: &str) -> bool {
+        self.app
+            .settings
+            .pinned_playlists
+            .iter()
+            .any(|id| id == playlist_id)
     }
 
     /// Returns `(projected_position_ms, duration_ms, is_playing)`.
@@ -280,7 +349,6 @@ mod tests {
         assert!(st.go_forward());
         assert_eq!(st.route, Route::Discover);
 
-        // Navigating to a new route clears forward history.
         st.navigate(Route::Settings);
         assert!(!st.go_forward());
         assert_eq!(st.route, Route::Settings);

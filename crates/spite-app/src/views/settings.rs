@@ -1,381 +1,663 @@
-use egui::{CornerRadius, Sense, Stroke, pos2, vec2};
+//! Categorized Settings view featuring the 31-theme cover gallery, React to Cover,
+//! Light/Dark/System mode, theme.conf editor, renderer/backdrop switches, and Spotify/Soloist setup.
+
+use std::path::Path;
+
+use egui::{
+    Align, Color32, CornerRadius, CursorIcon, Frame, Image, Layout, Margin, Rect, Sense, Slider,
+    Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
+};
 use spite_soloist::SoloistState;
 
 use crate::bridge::UiRequest;
-use crate::controls;
-use crate::fonts;
-use crate::icons::{self, Icon};
-use crate::state::{Route, UiState};
-use crate::theme::{ThemePreset, ThemeTokens, draw_spotify_mark, resolve_preset, status_pill};
+use crate::covers::CoverCache;
+use crate::fonts::{self, icon};
+use crate::preset;
+use crate::state::{Route, SettingsCategory, UiState};
+use crate::theme::{self, AccentSource, Appearance};
+use crate::views::widgets;
 
 pub fn draw(
-    ui: &mut egui::Ui,
+    ui: &mut Ui,
     state: &mut UiState,
-    presets: &[ThemePreset],
-    tokens: &ThemeTokens,
+    covers: &mut CoverCache,
+    themes_dir: &Path,
+    accent: Color32,
     reqs: &mut Vec<UiRequest>,
 ) {
-    ui.label(fonts::rich_bold("Settings", 24.0, tokens.text));
+    ui.label(fonts::rich_bold("Settings", 26.0, theme::text()));
     ui.add_space(12.0);
 
-    egui::ScrollArea::vertical()
-        .id_salt("settings_scroll")
-        .show(ui, |ui| {
-            ui.set_max_width(820.0);
+    // Category tabs
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        for cat in SettingsCategory::ALL {
+            if widgets::chip(ui, cat.label(), state.settings_tab == cat, accent).clicked() {
+                state.settings_tab = cat;
+            }
+        }
+    });
+    ui.add_space(18.0);
 
-            // Appearance & Themes
-            controls::card_frame(ui, tokens, |ui| {
-                ui.label(fonts::rich_semibold("Appearance & Themes", 16.0, tokens.text));
+    ui.set_max_width(940.0);
+
+    match state.settings_tab {
+        SettingsCategory::Appearance => draw_appearance(ui, state, covers, themes_dir, accent, reqs),
+        SettingsCategory::Playback => draw_playback(ui, state, accent, reqs),
+        SettingsCategory::Window => draw_window(ui, state, accent, reqs),
+        SettingsCategory::Spotify => draw_spotify_and_soloist(ui, state, accent, reqs),
+        SettingsCategory::Discovery => draw_discovery(ui, state, reqs),
+        SettingsCategory::Data => draw_data(ui, state, themes_dir),
+    }
+}
+
+fn draw_appearance(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    themes_dir: &Path,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    // 1. Visual 31-theme cover gallery
+    section_card(ui, |ui| {
+        let active_p = preset::active();
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(fonts::rich_semibold("Theme Presets", 17.0, theme::text()));
                 ui.label(fonts::rich_regular(
-                    "Choose the visual shader preset used across the browse canvas and fullscreen Now Playing stage.",
+                    format!("Active: {} — {}", active_p.name, active_p.blurb),
                     12.5,
-                    tokens.text_muted,
+                    theme::text_dim(),
                 ));
-                ui.add_space(12.0);
+            });
+        });
+        ui.add_space(14.0);
 
-                let active_id = resolve_preset(presets, &state.app.settings.theme_id)
-                    .id
-                    .clone();
-                let mut picked: Option<String> = None;
+        let presets = preset::all();
+        let active_id = active_p.id.as_str();
+        let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 168.0, 12.0);
+        let card_h = 114.0;
+        let mut picked: Option<String> = None;
 
-                controls::card_grid(ui, presets, 210.0, 92.0, 10.0, |ui, _, preset, card_w| {
-                    let selected = preset.id == active_id;
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(card_w, 88.0), Sense::click());
+        for chunk in presets.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for p in chunk {
+                    let selected = p.id == active_id;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+                    let hv = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+
                     if ui.is_rect_visible(rect) {
-                        let fill = if selected {
-                            tokens.surface
-                        } else if resp.hovered() {
-                            tokens.surface_hover
+                        let painter = ui.painter();
+                        let cr = CornerRadius::same(10);
+
+                        if let Some(bytes) = preset::cover(&p.id)
+                            && let Some(tex) =
+                                covers.get_bytes(ui.ctx(), &format!("theme_cover:{}", p.id), bytes)
+                        {
+                            Image::new(tex)
+                                .fit_to_exact_size(rect.size())
+                                .corner_radius(cr)
+                                .paint_at(ui, rect);
                         } else {
-                            tokens.window_bg
-                        };
-                        let border = if selected {
-                            tokens.accent
-                        } else if resp.hovered() {
-                            tokens.border_strong
-                        } else {
-                            tokens.border
-                        };
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(10), fill);
-                        ui.painter().rect_stroke(
-                            rect,
-                            CornerRadius::same(10),
-                            Stroke::new(if selected { 1.5 } else { 1.0 }, border),
-                            egui::StrokeKind::Inside,
+                            let solid = preset::hex(&p.background.solid)
+                                .unwrap_or(Color32::from_rgb(20, 20, 26));
+                            painter.rect_filled(rect, cr, solid);
+                        }
+
+                        // Subtle dark legibility scrim at bottom
+                        let scrim = Rect::from_min_max(
+                            pos2(rect.left(), rect.center().y - 8.0),
+                            rect.max,
+                        );
+                        painter.rect_filled(
+                            scrim,
+                            CornerRadius {
+                                nw: 0,
+                                ne: 0,
+                                sw: 10,
+                                se: 10,
+                            },
+                            theme::shade(0.72),
                         );
 
-                        let swatch = preset.palette.default_accent_color();
-                        ui.painter().circle_filled(
-                            pos2(rect.left() + 18.0, rect.top() + 20.0),
-                            6.0,
-                            swatch,
+                        let border = if selected {
+                            Stroke::new(2.0, accent)
+                        } else if hv > 0.05 {
+                            Stroke::new(1.5, theme::glass(0.35 * hv))
+                        } else {
+                            Stroke::new(1.0, theme::glass(0.10))
+                        };
+                        painter.rect_stroke(rect, cr, border, StrokeKind::Inside);
+
+                        let dot_col = p.accent(accent);
+                        painter.circle_filled(
+                            pos2(rect.left() + 14.0, rect.bottom() - 16.0),
+                            5.0,
+                            dot_col,
                         );
-                        ui.painter().text(
-                            pos2(rect.left() + 32.0, rect.top() + 20.0),
+                        painter.text(
+                            pos2(rect.left() + 26.0, rect.bottom() - 16.0),
                             egui::Align2::LEFT_CENTER,
-                            &preset.name,
-                            fonts::semibold(13.5),
-                            tokens.text,
+                            widgets::ellipsis(&p.name, 20),
+                            fonts::semibold(13.0),
+                            Color32::WHITE,
                         );
+
                         if selected {
-                            icons::paint_icon(
-                                ui.painter(),
-                                pos2(rect.right() - 18.0, rect.top() + 20.0),
-                                15.0,
-                                Icon::Check,
-                                tokens.accent,
+                            let badge = Rect::from_center_size(
+                                pos2(rect.right() - 16.0, rect.top() + 16.0),
+                                vec2(22.0, 22.0),
+                            );
+                            painter.circle_filled(badge.center(), 11.0, accent);
+                            painter.text(
+                                badge.center(),
+                                egui::Align2::CENTER_CENTER,
+                                icon::CHECK.to_string(),
+                                fonts::icon_font(12.5),
+                                theme::on_fill(accent),
                             );
                         }
-
-                        let mut inner = ui.new_child(
-                            egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(
-                                pos2(rect.left() + 12.0, rect.top() + 34.0),
-                                pos2(rect.right() - 12.0, rect.bottom() - 8.0),
-                            )),
-                        );
-                        inner.add(
-                            egui::Label::new(fonts::rich_regular(
-                                &preset.description,
-                                11.5,
-                                tokens.text_muted,
-                            ))
-                            .selectable(false)
-                            .wrap(),
-                        );
                     }
+
                     if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
                     if resp.clicked() {
-                        picked = Some(preset.id.clone());
+                        picked = Some(p.id.clone());
                     }
-                });
-
-                if let Some(id) = picked
-                    && id != state.app.settings.theme_id
-                {
-                    state.app.settings.theme_id = id.clone();
-                    reqs.push(UiRequest::SetTheme(id));
-                }
-
-                ui.add_space(10.0);
-                let mut floating = state.app.settings.floating_player_bar;
-                if ui
-                    .checkbox(&mut floating, "Floating player bar capsule")
-                    .changed()
-                {
-                    state.app.settings.floating_player_bar = floating;
-                    reqs.push(UiRequest::SetFloatingPlayerBar(floating));
-                }
-
-                let mut dynamic_acc = state.app.settings.dynamic_accent;
-                if ui
-                    .checkbox(&mut dynamic_acc, "Dynamic album-art accent color")
-                    .changed()
-                {
-                    state.app.settings.dynamic_accent = dynamic_acc;
-                    reqs.push(UiRequest::SetDynamicAccent(dynamic_acc));
                 }
             });
+            ui.add_space(12.0);
+        }
 
-            ui.add_space(14.0);
+        if let Some(id) = picked
+            && id != state.app.settings.theme_id
+        {
+            state.app.settings.theme_id = id.clone();
+            reqs.push(UiRequest::SetTheme(id));
+        }
+    });
 
-            // Spotify Web API Account
-            controls::card_frame(ui, tokens, |ui| {
-                ui.horizontal(|ui| {
-                    draw_spotify_mark(ui, 18.0);
-                    ui.label(fonts::rich_semibold(
-                        "Spotify Web API (Personal Tier)",
-                        16.0,
-                        tokens.text,
-                    ));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if state.app.auth.connected {
-                            status_pill(ui, "Connected", tokens.accent);
-                        } else {
-                            status_pill(ui, "Signed Out", tokens.warning);
-                        }
-                    });
-                });
-                ui.add_space(8.0);
+    ui.add_space(16.0);
 
-                if state.app.auth.connected {
-                    let who = state
-                        .app
-                        .auth
-                        .display_name
-                        .as_deref()
-                        .or(state.app.auth.user_id.as_deref())
-                        .unwrap_or("Unknown");
-                    ui.label(fonts::rich_regular(
-                        format!("Signed in as {who}"),
-                        13.0,
-                        tokens.text,
-                    ));
+    // 2. Color Mode, React to Cover, Accent Source & theme.conf
+    section_card(ui, |ui| {
+        ui.label(fonts::rich_semibold(
+            "Colors, Mode & Dynamic Accent",
+            16.5,
+            theme::text(),
+        ));
+        ui.add_space(12.0);
+
+        ui.horizontal(|ui| {
+            ui.label(fonts::rich_regular("Appearance Mode:", 13.5, theme::text_dim()));
+            ui.add_space(8.0);
+            let cur_mode = Appearance::from_key(&state.app.settings.appearance_mode);
+            for m in Appearance::ALL {
+                if widgets::chip(ui, m.label(), cur_mode == m, accent).clicked() {
+                    state.app.settings.appearance_mode = m.key().to_owned();
+                    reqs.push(UiRequest::SetAppearanceMode(m.key().to_owned()));
                 }
-                ui.horizontal(|ui| {
-                    ui.label(fonts::rich_regular(
-                        "Redirect URI:",
-                        12.5,
-                        tokens.text_muted,
-                    ));
-                    ui.label(fonts::rich_mono(
-                        spite_api::REDIRECT_URI,
-                        12.0,
-                        tokens.text,
-                    ));
-                    if controls::secondary_btn(ui, "Copy", tokens).clicked() {
-                        ui.ctx().copy_text(spite_api::REDIRECT_URI.to_owned());
-                        state.set_toast("Copied Redirect URI.");
-                    }
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(fonts::rich_regular("Client ID:", 12.5, tokens.text_muted));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.setup_client_id_input)
-                            .desired_width(290.0),
-                    );
-                    if controls::secondary_btn(ui, "Update Client ID", tokens).clicked() {
-                        reqs.push(UiRequest::ConfigureClientId(
-                            state.setup_client_id_input.clone(),
-                        ));
-                    }
-                });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if state.app.auth.connected {
-                        if controls::secondary_btn(ui, "Disconnect Account", tokens).clicked() {
-                            reqs.push(UiRequest::DisconnectAuth);
-                        }
-                    } else if state.app.auth.authorization_pending {
-                        if controls::secondary_btn(ui, "Cancel Sign-In", tokens).clicked() {
-                            reqs.push(UiRequest::CancelAuth);
-                        }
-                    } else if controls::primary_btn(ui, "Sign in with Spotify", tokens).clicked() {
-                        reqs.push(UiRequest::ConfigureClientId(
-                            state.setup_client_id_input.clone(),
-                        ));
-                        reqs.push(UiRequest::StartAuth);
-                    }
-                    if controls::secondary_btn(ui, "Open Setup Wizard", tokens).clicked() {
-                        state.navigate(Route::Setup);
-                    }
-                });
-            });
-
-            ui.add_space(14.0);
-
-            // Spotify Soloist
-            controls::card_frame(ui, tokens, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(fonts::rich_semibold(
-                        "Spotify Soloist (Local Audio)",
-                        16.0,
-                        tokens.text,
-                    ));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let color = match state.app.soloist.state {
-                            SoloistState::Ready => tokens.accent,
-                            SoloistState::NeedsPairing => tokens.warning,
-                            SoloistState::Error => tokens.danger,
-                            _ => tokens.text_muted,
-                        };
-                        status_pill(ui, &format!("{:?}", state.app.soloist.state), color);
-                    });
-                });
-                ui.add_space(6.0);
-
-                let mut enabled = state.app.settings.soloist_enabled;
-                if ui
-                    .checkbox(&mut enabled, "Enable Spotify Soloist daemon")
-                    .changed()
-                {
-                    reqs.push(UiRequest::SetSoloistEnabled(enabled));
-                }
-                ui.label(fonts::rich_regular(
-                    format!(
-                        "Binary: {} | Device name: {}",
-                        if state.app.soloist.installed {
-                            &state.app.soloist.version
-                        } else {
-                            "Not installed"
-                        },
-                        state.app.soloist.device_name
-                    ),
-                    12.0,
-                    tokens.text_muted,
-                ));
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if controls::secondary_btn(ui, "Install / Check Updates", tokens).clicked() {
-                        reqs.push(UiRequest::InstallOrUpdateSoloist);
-                    }
-                    if controls::secondary_btn(ui, "Restart Soloist", tokens).clicked() {
-                        reqs.push(UiRequest::RestartSoloist);
-                    }
-                    if state.app.soloist.state == SoloistState::Ready
-                        && !state.app.soloist.is_active
-                        && controls::primary_btn(ui, "Activate Device", tokens).clicked()
-                    {
-                        reqs.push(UiRequest::ActivateSoloist);
-                    }
-                });
-
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(fonts::rich_regular(
-                        "Audio Cache Limit (MB, 0 = unlimited):",
-                        12.5,
-                        tokens.text_muted,
-                    ));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.cache_limit_input)
-                            .desired_width(90.0),
-                    );
-                    if controls::secondary_btn(ui, "Save Limit", tokens).clicked()
-                        && let Ok(mb) = state.cache_limit_input.trim().parse::<u64>()
-                    {
-                        reqs.push(UiRequest::SaveCacheLimit(mb));
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(fonts::rich_regular(
-                        "Soloist API Key:",
-                        12.5,
-                        tokens.text_muted,
-                    ));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.soloist_key_input)
-                            .password(true)
-                            .desired_width(240.0)
-                            .hint_text(if state.app.soloist.has_api_key {
-                                "Key stored securely in OS keyring"
-                            } else {
-                                "Paste key"
-                            }),
-                    );
-                    if controls::secondary_btn(ui, "Save Key", tokens).clicked()
-                        && !state.soloist_key_input.trim().is_empty()
-                    {
-                        reqs.push(UiRequest::SaveSoloistKey(state.soloist_key_input.clone()));
-                        state.soloist_key_input.clear();
-                    }
-                    if state.app.soloist.has_api_key
-                        && controls::secondary_btn(ui, "Clear Key", tokens).clicked()
-                    {
-                        reqs.push(UiRequest::ClearSoloistKey);
-                    }
-                });
-            });
-
-            ui.add_space(14.0);
-
-            // Discovery & Local SQLite Store
-            controls::card_frame(ui, tokens, |ui| {
-                ui.label(fonts::rich_semibold(
-                    "Discovery & Local Storage",
-                    16.0,
-                    tokens.text,
-                ));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(fonts::rich_regular(
-                        "ListenBrainz Username (optional):",
-                        12.5,
-                        tokens.text_muted,
-                    ));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.lb_user_input)
-                            .desired_width(220.0)
-                            .hint_text("e.g. your_lb_handle"),
-                    );
-                    if controls::secondary_btn(ui, "Save", tokens).clicked() {
-                        reqs.push(UiRequest::SaveListenBrainzUser(state.lb_user_input.clone()));
-                    }
-                });
-                ui.add_space(8.0);
-                let s = &state.app.store_stats;
-                ui.label(fonts::rich_regular(
-                    format!(
-                        "SQLite Cache Stats — API Cache: {} · Playlist Snapshots: {} · Play History: {} · Artist Releases: {} · URI Map: {}",
-                        s.api_cache_rows,
-                        s.playlist_snapshots,
-                        s.play_history_rows,
-                        s.artist_releases_rows,
-                        s.discovery_mappings
-                    ),
-                    12.0,
-                    tokens.text_faint,
-                ));
-            });
-            ui.add_space(16.0);
+            }
         });
+        ui.add_space(12.0);
+
+        ui.horizontal(|ui| {
+            let mut react = state.app.settings.react_to_cover;
+            if widgets::toggle_switch(ui, &mut react, accent).changed() {
+                state.app.settings.react_to_cover = react;
+                state.app.settings.dynamic_accent = react;
+                reqs.push(UiRequest::SetReactToCover(react));
+            }
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.label(fonts::rich_semibold("React to Cover", 14.0, theme::text()));
+                ui.label(fonts::rich_regular(
+                    "Extract vibrant accent colors from the current track's album art (falls back to Spotify Green / preset accent when idle or off).",
+                    12.0,
+                    theme::text_faint(),
+                ));
+            });
+        });
+        ui.add_space(12.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(fonts::rich_regular("Accent Source:", 13.5, theme::text_dim()));
+            ui.add_space(8.0);
+            let cur_src = AccentSource::from_key(&state.app.settings.accent_source);
+            for src in AccentSource::ALL {
+                if widgets::chip(ui, src.label(), cur_src == src, accent).clicked() {
+                    state.app.settings.accent_source = src.key().to_owned();
+                    reqs.push(UiRequest::SetAccentSource(src.key().to_owned()));
+                }
+            }
+            ui.add_space(10.0);
+            if widgets::secondary_btn(ui, "Edit theme.conf").clicked() {
+                let conf = themes_dir.join("theme.conf");
+                match theme::ensure_theme_file(&conf, accent) {
+                    Ok(()) => {
+                        theme::open_in_editor(&conf);
+                        state.app.settings.accent_source = AccentSource::File.key().to_owned();
+                        reqs.push(UiRequest::SetAccentSource(AccentSource::File.key().to_owned()));
+                        state.set_toast("Opened theme.conf in editor.");
+                    }
+                    Err(e) => state.set_error(format!("Could not create theme.conf: {e}")),
+                }
+            }
+        });
+        ui.add_space(14.0);
+
+        ui.horizontal(|ui| {
+            ui.label(fonts::rich_regular("Shader Motion Speed:", 13.0, theme::text_dim()));
+            let mut spd = state.app.settings.bg_speed;
+            if ui
+                .add(Slider::new(&mut spd, 0.0..=2.5).step_by(0.05).suffix("x"))
+                .changed()
+            {
+                state.app.settings.bg_speed = spd;
+                reqs.push(UiRequest::SetBgSpeed(spd));
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(fonts::rich_regular(
+                "Background Brightness:",
+                13.0,
+                theme::text_dim(),
+            ));
+            let mut br = state.app.settings.bg_brightness;
+            if ui
+                .add(Slider::new(&mut br, 0.2..=1.6).step_by(0.05).suffix("x"))
+                .changed()
+            {
+                state.app.settings.bg_brightness = br;
+                reqs.push(UiRequest::SetBgBrightness(br));
+            }
+        });
+    });
+}
+
+fn draw_playback(
+    ui: &mut Ui,
+    state: &mut UiState,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    section_card(ui, |ui| {
+        ui.label(fonts::rich_semibold("Player Bar & Audio", 16.5, theme::text()));
+        ui.add_space(12.0);
+
+        ui.horizontal(|ui| {
+            ui.label(fonts::rich_regular("Player Bar Style:", 13.5, theme::text_dim()));
+            ui.add_space(8.0);
+            for (key, label) in [
+                ("theme", "Theme default"),
+                ("docked", "Docked"),
+                ("floating", "Floating capsule"),
+            ] {
+                let selected = state.app.settings.player_bar_mode == key;
+                if widgets::chip(ui, label, selected, accent).clicked() {
+                    state.app.settings.player_bar_mode = key.to_owned();
+                    state.app.settings.floating_player_bar = key != "docked";
+                    reqs.push(UiRequest::SetPlayerBarMode(key.to_owned()));
+                }
+            }
+        });
+        ui.add_space(14.0);
+
+        ui.horizontal(|ui| {
+            ui.label(fonts::rich_regular(
+                "Soloist Audio Cache Limit (MB, 0 = unlimited):",
+                13.0,
+                theme::text_dim(),
+            ));
+            ui.add(TextEdit::singleline(&mut state.cache_limit_input).desired_width(96.0));
+            if widgets::secondary_btn(ui, "Save Limit").clicked()
+                && let Ok(mb) = state.cache_limit_input.trim().parse::<u64>()
+            {
+                reqs.push(UiRequest::SaveCacheLimit(mb));
+            }
+        });
+    });
+}
+
+fn draw_window(
+    ui: &mut Ui,
+    state: &mut UiState,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    section_card(ui, |ui| {
+        ui.label(fonts::rich_semibold(
+            "Titlebar, Backdrop & Renderer",
+            16.5,
+            theme::text(),
+        ));
+        ui.add_space(12.0);
+
+        ui.horizontal(|ui| {
+            let mut centered = state.app.settings.centered_search;
+            if widgets::toggle_switch(ui, &mut centered, accent).changed() {
+                state.app.settings.centered_search = centered;
+                reqs.push(UiRequest::SetCenteredSearch(centered));
+            }
+            ui.add_space(6.0);
+            ui.label(fonts::rich_regular(
+                "Center top-bar search pill",
+                13.5,
+                theme::text(),
+            ));
+        });
+        ui.add_space(10.0);
+
+        ui.horizontal(|ui| {
+            let mut classic = state.app.settings.classic_titlebar;
+            if widgets::toggle_switch(ui, &mut classic, accent).changed() {
+                state.app.settings.classic_titlebar = classic;
+                reqs.push(UiRequest::SetClassicTitlebar(classic));
+            }
+            ui.add_space(6.0);
+            ui.label(fonts::rich_regular(
+                "Use classic flat titlebar (disable curved corner notch)",
+                13.5,
+                theme::text(),
+            ));
+        });
+        ui.add_space(14.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(fonts::rich_regular(
+                "Windows 11 Window Backdrop:",
+                13.5,
+                theme::text_dim(),
+            ));
+            ui.add_space(8.0);
+            for bd in crate::win_backdrop::WindowBackdrop::ALL {
+                let key = bd.key();
+                if widgets::chip(
+                    ui,
+                    bd.label(),
+                    state.app.settings.window_backdrop == key,
+                    accent,
+                )
+                .clicked()
+                {
+                    state.app.settings.window_backdrop = key.to_owned();
+                    reqs.push(UiRequest::SetWindowBackdrop(key.to_owned()));
+                    state.set_toast("Backdrop updated (restart app if switching transparency).");
+                }
+            }
+        });
+        ui.label(fonts::rich_regular(
+            "Note: Translucent DWM Mica / Acrylic works with the default OpenGL renderer on Windows 11 (restart required for initial DWM frame).",
+            12.0,
+            theme::text_faint(),
+        ));
+        ui.add_space(14.0);
+
+        ui.horizontal(|ui| {
+            ui.label(fonts::rich_regular("Graphics Backend:", 13.5, theme::text_dim()));
+            ui.add_space(8.0);
+            for (key, label) in [("opengl", "OpenGL (Default)"), ("wgpu", "wgpu (Opt-in)")] {
+                if widgets::chip(ui, label, state.app.settings.renderer == key, accent).clicked() {
+                    state.app.settings.renderer = key.to_owned();
+                    reqs.push(UiRequest::SetRenderer(key.to_owned()));
+                    state.set_toast("Graphics backend saved — restart spite-fy to apply.");
+                }
+            }
+        });
+    });
+}
+
+fn draw_spotify_and_soloist(
+    ui: &mut Ui,
+    state: &mut UiState,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    // Spotify Web API Account
+    section_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            theme::draw_spotify_mark(ui, 18.0);
+            ui.label(fonts::rich_semibold(
+                "Spotify Web API (Personal Tier)",
+                16.5,
+                theme::text(),
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if state.app.auth.connected {
+                    theme::status_pill(ui, "Connected", accent);
+                } else {
+                    theme::status_pill(ui, "Signed Out", Color32::from_rgb(240, 185, 65));
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        if state.app.auth.connected {
+            let who = state
+                .app
+                .auth
+                .display_name
+                .as_deref()
+                .or(state.app.auth.user_id.as_deref())
+                .unwrap_or("Unknown");
+            ui.label(fonts::rich_regular(
+                format!("Signed in as {who}"),
+                13.5,
+                theme::text(),
+            ));
+            ui.add_space(6.0);
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(fonts::rich_regular("Redirect URI:", 13.0, theme::text_dim()));
+            ui.label(fonts::rich_mono(spite_api::REDIRECT_URI, 12.5, theme::text()));
+            if widgets::secondary_btn(ui, "Copy").clicked() {
+                ui.ctx().copy_text(spite_api::REDIRECT_URI.to_owned());
+                state.set_toast("Copied Redirect URI.");
+            }
+        });
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            ui.label(fonts::rich_regular("Client ID:", 13.0, theme::text_dim()));
+            ui.add(TextEdit::singleline(&mut state.setup_client_id_input).desired_width(300.0));
+            if widgets::secondary_btn(ui, "Update Client ID").clicked() {
+                reqs.push(UiRequest::ConfigureClientId(
+                    state.setup_client_id_input.clone(),
+                ));
+            }
+        });
+        ui.add_space(12.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if state.app.auth.connected {
+                if widgets::secondary_btn(ui, "Disconnect Account").clicked() {
+                    reqs.push(UiRequest::DisconnectAuth);
+                }
+            } else if state.app.auth.authorization_pending {
+                if widgets::secondary_btn(ui, "Cancel Sign-In").clicked() {
+                    reqs.push(UiRequest::CancelAuth);
+                }
+            } else if widgets::primary_btn(ui, "Sign in with Spotify", accent).clicked() {
+                reqs.push(UiRequest::ConfigureClientId(
+                    state.setup_client_id_input.clone(),
+                ));
+                reqs.push(UiRequest::StartAuth);
+            }
+            if widgets::secondary_btn(ui, "Open Setup Wizard").clicked() {
+                state.navigate(Route::Setup);
+            }
+        });
+    });
+
+    ui.add_space(16.0);
+
+    // Spotify Soloist
+    section_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(fonts::rich_semibold(
+                "Spotify Soloist (Local Audio)",
+                16.5,
+                theme::text(),
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let color = match state.app.soloist.state {
+                    SoloistState::Ready => accent,
+                    SoloistState::NeedsPairing => Color32::from_rgb(240, 185, 65),
+                    SoloistState::Error => Color32::from_rgb(235, 95, 95),
+                    _ => theme::text_faint(),
+                };
+                theme::status_pill(ui, &format!("{:?}", state.app.soloist.state), color);
+            });
+        });
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            let mut enabled = state.app.settings.soloist_enabled;
+            if widgets::toggle_switch(ui, &mut enabled, accent).changed() {
+                reqs.push(UiRequest::SetSoloistEnabled(enabled));
+            }
+            ui.add_space(6.0);
+            ui.label(fonts::rich_regular(
+                "Enable Spotify Soloist daemon",
+                13.5,
+                theme::text(),
+            ));
+        });
+        ui.add_space(6.0);
+        ui.label(fonts::rich_regular(
+            format!(
+                "Binary: {} · Device name: {}",
+                if state.app.soloist.installed {
+                    &state.app.soloist.version
+                } else {
+                    "Not installed"
+                },
+                state.app.soloist.device_name
+            ),
+            12.5,
+            theme::text_dim(),
+        ));
+        ui.add_space(10.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if widgets::secondary_btn(ui, "Install / Check Updates").clicked() {
+                reqs.push(UiRequest::InstallOrUpdateSoloist);
+            }
+            if widgets::secondary_btn(ui, "Restart Soloist").clicked() {
+                reqs.push(UiRequest::RestartSoloist);
+            }
+            if state.app.soloist.state == SoloistState::Ready
+                && !state.app.soloist.is_active
+                && widgets::primary_btn(ui, "Activate Device", accent).clicked()
+            {
+                reqs.push(UiRequest::ActivateSoloist);
+            }
+        });
+        ui.add_space(10.0);
+
+        ui.horizontal(|ui| {
+            ui.label(fonts::rich_regular("Soloist API Key:", 13.0, theme::text_dim()));
+            ui.add(
+                TextEdit::singleline(&mut state.soloist_key_input)
+                    .password(true)
+                    .desired_width(240.0)
+                    .hint_text(if state.app.soloist.has_api_key {
+                        "Key stored securely in OS keyring"
+                    } else {
+                        "Paste key"
+                    }),
+            );
+            if widgets::secondary_btn(ui, "Save Key").clicked()
+                && !state.soloist_key_input.trim().is_empty()
+            {
+                reqs.push(UiRequest::SaveSoloistKey(state.soloist_key_input.clone()));
+                state.soloist_key_input.clear();
+            }
+            if state.app.soloist.has_api_key && widgets::secondary_btn(ui, "Clear Key").clicked() {
+                reqs.push(UiRequest::ClearSoloistKey);
+            }
+        });
+    });
+}
+
+fn draw_discovery(ui: &mut Ui, state: &mut UiState, reqs: &mut Vec<UiRequest>) {
+    section_card(ui, |ui| {
+        ui.label(fonts::rich_semibold(
+            "ListenBrainz Discovery Feeds",
+            16.5,
+            theme::text(),
+        ));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(fonts::rich_regular(
+                "ListenBrainz Username (optional):",
+                13.0,
+                theme::text_dim(),
+            ));
+            ui.add(
+                TextEdit::singleline(&mut state.lb_user_input)
+                    .desired_width(240.0)
+                    .hint_text("e.g. your_lb_handle"),
+            );
+            if widgets::secondary_btn(ui, "Save").clicked() {
+                reqs.push(UiRequest::SaveListenBrainzUser(state.lb_user_input.clone()));
+            }
+        });
+    });
+}
+
+fn draw_data(ui: &mut Ui, state: &UiState, themes_dir: &Path) {
+    section_card(ui, |ui| {
+        ui.label(fonts::rich_semibold(
+            "Local Storage & Diagnostics",
+            16.5,
+            theme::text(),
+        ));
+        ui.add_space(10.0);
+        let s = &state.app.store_stats;
+        ui.label(fonts::rich_regular(
+            format!(
+                "SQLite Cache Stats — API Cache: {} · Playlist Snapshots: {} · Play History: {} · Artist Releases: {} · URI Map: {}",
+                s.api_cache_rows,
+                s.playlist_snapshots,
+                s.play_history_rows,
+                s.artist_releases_rows,
+                s.discovery_mappings
+            ),
+            13.0,
+            theme::text_dim(),
+        ));
+        ui.add_space(8.0);
+        ui.label(fonts::rich_mono(
+            format!("Themes directory: {}", themes_dir.display()),
+            12.0,
+            theme::text_faint(),
+        ));
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            theme::draw_spotify_mark(ui, 18.0);
+            ui.add_space(4.0);
+            ui.label(fonts::rich_regular(
+                "Powered by Spotify — spite-fy v2 (GPL-3.0-only)",
+                12.5,
+                theme::text_dim(),
+            ));
+        });
+    });
+}
+
+fn section_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    Frame::NONE
+        .fill(theme::glass(0.05))
+        .stroke(Stroke::new(1.0, theme::glass(0.09)))
+        .corner_radius(CornerRadius::same(theme::panel_radius()))
+        .inner_margin(Margin::same(18))
+        .show(ui, add_contents);
 }

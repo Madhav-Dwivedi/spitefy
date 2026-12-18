@@ -1,13 +1,17 @@
+//! Synced word/syllable & line karaoke lyrics view driven by `preset::LyricStyle`,
+//! preserving Better Lyrics word-level sweep, duet `v2` alignment, and timing offset nudge.
+
 use std::f32::consts::PI;
 use std::time::{Duration, Instant};
 
-use egui::{Align, Color32, CornerRadius, ScrollArea, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align, Color32, CornerRadius, ScrollArea, Sense, Ui, pos2, vec2};
 use spite_lyrics::{LyricLine, Lyrics, SyncKind};
 
 use crate::bridge::UiRequest;
 use crate::fonts;
+use crate::preset::{self, AgentAlign, LyricStyle};
 use crate::state::UiState;
-use crate::theme::{LyricsThemeConfig, ThemeTokens};
+use crate::theme;
 
 #[derive(Default)]
 pub struct KaraokeState {
@@ -31,8 +35,8 @@ pub fn draw(
     ui: &mut Ui,
     state: &UiState,
     karaoke: &mut KaraokeState,
-    lyrics_cfg: &LyricsThemeConfig,
-    tokens: &ThemeTokens,
+    style: &LyricStyle,
+    accent: Color32,
     compact: bool,
     on_dark_stage: bool,
     reqs: &mut Vec<UiRequest>,
@@ -45,7 +49,7 @@ pub fn draw(
                 if on_dark_stage {
                     Color32::from_gray(180)
                 } else {
-                    tokens.text_muted
+                    theme::text_dim()
                 },
             ));
         });
@@ -70,7 +74,7 @@ pub fn draw(
                         if on_dark_stage {
                             Color32::from_gray(195)
                         } else {
-                            tokens.text_muted
+                            theme::text_dim()
                         },
                     ));
                 });
@@ -84,14 +88,18 @@ pub fn draw(
                     if on_dark_stage {
                         Color32::from_gray(170)
                     } else {
-                        tokens.text_muted
+                        theme::text_dim()
                     },
                 ));
             });
         }
         Some(Err(err)) => {
             ui.centered_and_justified(|ui| {
-                ui.label(fonts::rich_regular(err, 13.5, tokens.danger));
+                ui.label(fonts::rich_regular(
+                    err,
+                    13.5,
+                    Color32::from_rgb(240, 100, 100),
+                ));
             });
         }
         Some(Ok(Some(lyrics))) => {
@@ -102,8 +110,8 @@ pub fn draw(
                 lyrics,
                 playhead_ms,
                 karaoke,
-                lyrics_cfg,
-                tokens,
+                style,
+                accent,
                 compact,
                 on_dark_stage,
                 reqs,
@@ -119,36 +127,35 @@ fn draw_loaded_lyrics(
     lyrics: &Lyrics,
     playhead_ms: u32,
     karaoke: &mut KaraokeState,
-    cfg: &LyricsThemeConfig,
-    tokens: &ThemeTokens,
+    style: &LyricStyle,
+    accent: Color32,
     compact: bool,
     on_dark_stage: bool,
     reqs: &mut Vec<UiRequest>,
 ) {
-    let fg_bright = if on_dark_stage {
-        Color32::from_rgb(248, 248, 250)
+    let sung = if on_dark_stage {
+        preset::paint(&style.sung_color, accent)
     } else {
-        tokens.text
+        theme::text()
     };
+    let dim_a = style.dim_alpha.clamp(0.18, 0.72);
+    let past_a = style.past_dim_alpha.unwrap_or(dim_a * 0.65).clamp(0.12, 0.65);
+
+    let fg_bright = sung;
     let fg_dim = if on_dark_stage {
-        Color32::from_rgba_unmultiplied(240, 240, 245, 115)
+        Color32::from_rgba_unmultiplied(242, 242, 246, (dim_a * 255.0) as u8)
     } else {
-        Color32::from_rgba_unmultiplied(
-            tokens.text_muted.r(),
-            tokens.text_muted.g(),
-            tokens.text_muted.b(),
-            135,
-        )
+        theme::with_alpha(theme::text_dim(), (dim_a + 0.25).min(0.85))
     };
     let fg_past = if on_dark_stage {
-        Color32::from_rgba_unmultiplied(220, 222, 230, 68)
+        let pcol = if !style.past_color.is_empty() {
+            preset::paint(&style.past_color, accent)
+        } else {
+            Color32::from_rgb(225, 227, 235)
+        };
+        theme::with_alpha(pcol, past_a)
     } else {
-        Color32::from_rgba_unmultiplied(
-            tokens.text_faint.r(),
-            tokens.text_faint.g(),
-            tokens.text_faint.b(),
-            115,
-        )
+        theme::with_alpha(theme::text_faint(), (past_a + 0.25).min(0.75))
     };
 
     let adjusted_ms = (playhead_ms as i64 + i64::from(lyrics.offset_ms)).max(0) as u32;
@@ -158,22 +165,23 @@ fn draw_loaded_lyrics(
         karaoke.last_active_line = active_idx;
     }
 
+    let avail_w = ui.available_width().max(180.0);
     let base_font_size = if compact {
         15.5
     } else {
-        cfg.font_size.clamp(20.0, 36.0)
+        style.font_px(avail_w).clamp(20.0, 38.0)
     };
     let active_scale = if compact {
         1.05
     } else {
-        cfg.active_scale.clamp(1.0, 1.18)
+        (style.active_scale / style.rest_scale.max(0.75)).clamp(1.0, 1.16)
     };
+    let centered = !compact && matches!(style.agent_align, AgentAlign::Same);
 
     let footer_h = 34.0;
     let scroll_h = (ui.available_height() - footer_h - 8.0).max(80.0);
-    let scroll_rect =
-        egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), scroll_h));
-    ui.allocate_space(vec2(ui.available_width(), scroll_h));
+    let scroll_rect = egui::Rect::from_min_size(ui.cursor().min, vec2(avail_w, scroll_h));
+    ui.allocate_space(vec2(avail_w, scroll_h));
 
     let mut scroll_ui = ui.new_child(egui::UiBuilder::new().max_rect(scroll_rect));
     let scroll_resp = ScrollArea::vertical()
@@ -205,9 +213,10 @@ fn draw_loaded_lyrics(
                     is_active,
                     is_past,
                     timed,
-                    !compact && cfg.centered,
+                    centered,
                     font_size,
                     max_w,
+                    style,
                     fg_bright,
                     fg_dim,
                     fg_past,
@@ -222,13 +231,17 @@ fn draw_loaded_lyrics(
                     resp.scroll_to_me(Some(Align::Center));
                 }
 
-                ui.add_space(if compact { 10.0 } else { 16.0 });
+                let gap = if compact {
+                    10.0
+                } else {
+                    (style.line_padding_rem * style.rem * 0.75).clamp(12.0, 26.0)
+                };
+                ui.add_space(gap);
             }
 
             ui.add_space(if compact { 24.0 } else { 120.0 });
         });
 
-    // Pause auto-scroll briefly when the user scrolls manually.
     let area_rect = scroll_resp.inner_rect;
     let pointer_in = ui.rect_contains_pointer(area_rect);
     let scrolled = pointer_in && ui.input(|i| i.smooth_scroll_delta.y.abs() > 1.0);
@@ -236,21 +249,21 @@ fn draw_loaded_lyrics(
         karaoke.manual_scroll_until = Some(Instant::now() + Duration::from_secs(5));
     }
 
-    // Quiet bottom footer bar with provider badge, timing offset nudge, and sync resume.
+    // Quiet footer with provider, sync kind, offset nudge, and sync resume
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let meta_col = if on_dark_stage {
             Color32::from_rgba_unmultiplied(230, 232, 240, 145)
         } else {
-            tokens.text_faint
+            theme::text_faint()
         };
         let badge = format!("{} · {}", lyrics.provider.label(), lyrics.sync_kind.label());
         ui.label(fonts::rich_regular(badge, 11.5, meta_col));
 
         if lyrics.sync_kind != SyncKind::Unsynced {
             ui.add_space(6.0);
-            if small_chip(ui, "-100ms", on_dark_stage, tokens).clicked() {
+            if small_chip(ui, "-100ms", on_dark_stage).clicked() {
                 reqs.push(UiRequest::SaveLyricsOffset {
                     track_key: track_key.to_owned(),
                     offset_ms: lyrics.offset_ms.saturating_sub(100),
@@ -264,13 +277,13 @@ fn draw_loaded_lyrics(
                 format!("{}ms", lyrics.offset_ms)
             };
             ui.label(fonts::rich_mono(off_label, 11.5, meta_col));
-            if small_chip(ui, "+100ms", on_dark_stage, tokens).clicked() {
+            if small_chip(ui, "+100ms", on_dark_stage).clicked() {
                 reqs.push(UiRequest::SaveLyricsOffset {
                     track_key: track_key.to_owned(),
                     offset_ms: lyrics.offset_ms.saturating_add(100),
                 });
             }
-            if lyrics.offset_ms != 0 && small_chip(ui, "Reset", on_dark_stage, tokens).clicked() {
+            if lyrics.offset_ms != 0 && small_chip(ui, "Reset", on_dark_stage).clicked() {
                 reqs.push(UiRequest::SaveLyricsOffset {
                     track_key: track_key.to_owned(),
                     offset_ms: 0,
@@ -281,7 +294,7 @@ fn draw_loaded_lyrics(
         if karaoke
             .manual_scroll_until
             .is_some_and(|until| until > Instant::now())
-            && small_chip(ui, "Sync", on_dark_stage, tokens).clicked()
+            && small_chip(ui, "Sync", on_dark_stage).clicked()
         {
             karaoke.manual_scroll_until = None;
             karaoke.last_active_line = None;
@@ -300,6 +313,7 @@ fn draw_lyric_line(
     centered: bool,
     font_size: f32,
     max_w: f32,
+    style: &LyricStyle,
     fg_bright: Color32,
     fg_dim: Color32,
     fg_past: Color32,
@@ -307,11 +321,15 @@ fn draw_lyric_line(
     let duet_right = !centered && line.agent.as_deref() == Some("v2");
     let wrap_w = (max_w - 20.0).max(80.0);
 
-    // Word/syllable progressive sweep with subtle active lift.
+    // Word/syllable progressive sweep with active lift
     if is_active && !line.words.is_empty() {
-        let font = fonts::bold(font_size);
-        let bg_font = fonts::semibold((font_size * 0.82).max(13.0));
-        let line_h = font_size * 1.28;
+        let font = fonts::lyric_font(&style.font, style.weight, font_size);
+        let bg_font = fonts::lyric_font(
+            &style.font,
+            style.background_weight,
+            (font_size * 0.82).max(13.0),
+        );
+        let line_h = font_size * style.line_height.clamp(1.12, 1.42);
 
         struct LaidWord {
             galley: std::sync::Arc<egui::Galley>,
@@ -372,8 +390,9 @@ fn draw_lyric_line(
                 } else {
                     4.0
                 };
+                let lift_px = style.word_bounce.map_or(1.5, |b| b.lift.clamp(1.0, 4.0));
                 let dy = if lw.progress > 0.0 && lw.progress < 1.0 {
-                    -(lw.progress * PI).sin() * 1.5
+                    -(lw.progress * PI).sin() * lift_px
                 } else {
                     0.0
                 };
@@ -384,7 +403,7 @@ fn draw_lyric_line(
                 let size = lw.galley.size();
 
                 let dim_color = if lw.is_bg {
-                    Color32::from_rgba_unmultiplied(fg_dim.r(), fg_dim.g(), fg_dim.b(), 90)
+                    theme::with_alpha(fg_dim, style.background_alpha * 0.45)
                 } else {
                     fg_dim
                 };
@@ -402,12 +421,7 @@ fn draw_lyric_line(
                         vec2(lit_w + 2.0, size.y + 6.0),
                     );
                     let lit_color = if lw.is_bg {
-                        Color32::from_rgba_unmultiplied(
-                            fg_bright.r(),
-                            fg_bright.g(),
-                            fg_bright.b(),
-                            210,
-                        )
+                        theme::with_alpha(fg_bright, style.background_alpha)
                     } else {
                         fg_bright
                     };
@@ -431,11 +445,7 @@ fn draw_lyric_line(
         fg_dim
     };
 
-    let font = if is_active {
-        fonts::bold(font_size)
-    } else {
-        fonts::semibold(font_size)
-    };
+    let font = fonts::lyric_font(&style.font, style.weight, font_size);
     let galley = ui.painter().layout(line.text.clone(), font, color, wrap_w);
     let size = galley.size();
     let pad_y = 6.0;
@@ -449,48 +459,61 @@ fn draw_lyric_line(
             ui.painter().rect_filled(
                 rect,
                 CornerRadius::same(8),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
             );
         }
-
         let x = if centered {
-            rect.center().x - size.x * 0.5
+            rect.left() + (rect.width() - size.x) * 0.5
         } else if duet_right {
             (rect.right() - size.x - 8.0).max(rect.left() + 4.0)
         } else {
-            rect.left() + 6.0
+            rect.left() + 4.0
         };
         ui.painter()
             .galley(pos2(x, rect.top() + pad_y), galley, color);
     }
+
     if timed && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
 }
 
-fn small_chip(
-    ui: &mut Ui,
-    label: &str,
-    on_dark_stage: bool,
-    tokens: &ThemeTokens,
-) -> egui::Response {
-    let text_col = if on_dark_stage {
-        Color32::from_rgba_unmultiplied(245, 245, 248, 210)
+fn small_chip(ui: &mut Ui, label: &str, on_dark_stage: bool) -> egui::Response {
+    let fg = if on_dark_stage {
+        Color32::from_gray(225)
     } else {
-        tokens.text_muted
+        theme::text_dim()
     };
-    let bg = if on_dark_stage {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+    let fill = if on_dark_stage {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
     } else {
-        tokens.surface
+        theme::glass(0.09)
     };
-    let resp = ui.add(
-        egui::Button::new(egui::RichText::new(label).font(fonts::mono(11.0)).color(text_col))
-            .fill(bg)
-            .stroke(Stroke::new(1.0, tokens.border))
-            .corner_radius(CornerRadius::same(6)),
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), fonts::semibold(11.0), fg);
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(galley.size().x + 14.0, 22.0),
+        Sense::click(),
     );
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(6),
+            if resp.hovered() {
+                if on_dark_stage {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 38)
+                } else {
+                    theme::glass(0.16)
+                }
+            } else {
+                fill
+            },
+        );
+        ui.painter()
+            .galley(rect.center() - galley.size() * 0.5, galley, fg);
+    }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

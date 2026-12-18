@@ -16,6 +16,7 @@ use spite_store::AppPaths;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::mpsc::{self as tokio_mpsc, UnboundedSender};
 
+#[allow(dead_code)]
 pub enum UiRequest {
     ConfigureClientId(String),
     StartAuth,
@@ -34,6 +35,18 @@ pub enum UiRequest {
     SetFloatingPlayerBar(bool),
     SetDynamicAccent(bool),
     SetSidebarCollapsed(bool),
+    SetAppearanceMode(String),
+    SetReactToCover(bool),
+    SetAccentSource(String),
+    SetWindowBackdrop(String),
+    SetRenderer(String),
+    SetPlayerBarMode(String),
+    SetSidebarWidth(f32),
+    SetPinnedPlaylists(Vec<String>),
+    SetCenteredSearch(bool),
+    SetClassicTitlebar(bool),
+    SetBgSpeed(f32),
+    SetBgBrightness(f32),
 
     Play,
     PlayUri(String),
@@ -122,6 +135,8 @@ pub enum UiResponse {
 pub struct Bridge {
     rt: Runtime,
     engine: Arc<AppEngine>,
+    #[allow(dead_code)]
+    data_dir: PathBuf,
     themes_dir: PathBuf,
     req_tx: UnboundedSender<UiRequest>,
     res_rx: Receiver<UiResponse>,
@@ -136,6 +151,7 @@ impl Bridge {
             .map_err(|e| format!("failed to build async runtime: {e}"))?;
 
         let paths = AppPaths::discover().map_err(|e| format!("failed to resolve paths: {e}"))?;
+        let data_dir = paths.data_dir.clone();
         let cache_dir = paths.cache_dir.clone();
         let themes_dir = paths.themes_dir.clone();
         let lyrics_http = reqwest::Client::builder()
@@ -217,10 +233,16 @@ impl Bridge {
         Ok(Self {
             rt,
             engine,
+            data_dir,
             themes_dir,
             req_tx,
             res_rx,
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     pub fn themes_dir(&self) -> &Path {
@@ -350,6 +372,76 @@ async fn handle_request(
         }
         UiRequest::SetSidebarCollapsed(collapsed) => {
             if let Err(err) = engine.save_settings(|s| s.sidebar_collapsed = collapsed) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetAppearanceMode(mode) => {
+            if let Err(err) = engine.save_settings(|s| s.appearance_mode = mode) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetReactToCover(enabled) => {
+            if let Err(err) = engine.save_settings(|s| {
+                s.react_to_cover = enabled;
+                s.dynamic_accent = enabled;
+            }) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetAccentSource(src) => {
+            if let Err(err) = engine.save_settings(|s| s.accent_source = src) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetWindowBackdrop(backdrop) => {
+            if let Err(err) = engine.save_settings(|s| s.window_backdrop = backdrop) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetRenderer(renderer) => {
+            if let Err(err) = engine.save_settings(|s| s.renderer = renderer) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetPlayerBarMode(mode) => {
+            if let Err(err) = engine.save_settings(|s| {
+                s.player_bar_mode = mode.clone();
+                if mode == "floating" {
+                    s.floating_player_bar = true;
+                } else if mode == "docked" {
+                    s.floating_player_bar = false;
+                }
+            }) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetSidebarWidth(width) => {
+            if let Err(err) = engine.save_settings(|s| s.sidebar_width = width) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetPinnedPlaylists(pinned) => {
+            if let Err(err) = engine.save_settings(|s| s.pinned_playlists = pinned) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetCenteredSearch(centered) => {
+            if let Err(err) = engine.save_settings(|s| s.centered_search = centered) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetClassicTitlebar(classic) => {
+            if let Err(err) = engine.save_settings(|s| s.classic_titlebar = classic) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetBgSpeed(speed) => {
+            if let Err(err) = engine.save_settings(|s| s.bg_speed = speed) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetBgBrightness(brightness) => {
+            if let Err(err) = engine.save_settings(|s| s.bg_brightness = brightness) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }

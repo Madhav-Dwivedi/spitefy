@@ -1,3 +1,4 @@
+pub mod arrive;
 pub mod detail;
 pub mod discover;
 pub mod drawer;
@@ -11,49 +12,51 @@ pub mod settings;
 pub mod setup;
 pub mod sidebar;
 pub mod titlebar;
+pub mod widgets;
 
-use std::time::{Duration, Instant};
-
-use egui::{CentralPanel, Color32, Frame, Margin, Panel, Stroke};
+use egui::{
+    Align, CentralPanel, Color32, CornerRadius, Frame, Layout, Margin, Panel, Rect, ScrollArea,
+    Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
+};
 use spite_core::{AppEvent, PlaybackStatus};
 use spite_lyrics::providers::TrackQuery;
 
-use crate::backdrop::{BackdropParams, BackdropRenderer, BackdropStyle};
 use crate::bridge::{Bridge, UiRequest, UiResponse, read_dotenv_client_id};
-use crate::controls;
 use crate::covers::CoverCache;
-use crate::fonts;
-use crate::state::{NowPlayingTab, Route, UiState};
-use crate::theme::{self, ThemePreset, ThemeTokens, apply_theme, resolve_preset};
+use crate::fonts::{self, icon};
+use crate::preset;
+use crate::shader::{self, Background};
+use crate::state::{Route, UiState};
+use crate::theme::{self, AccentSource, Appearance};
 use karaoke::KaraokeState;
 
 pub struct SpiteApp {
     bridge: Bridge,
     state: UiState,
     covers: CoverCache,
-    backdrop: BackdropRenderer,
-    presets: Vec<ThemePreset>,
+    bg: Background,
     karaoke_state: KaraokeState,
-    started_at: Instant,
+    last_preset_id: String,
+    last_theme_light: Option<bool>,
 }
 
 impl SpiteApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
-        fonts::install(&cc.egui_ctx);
-
+    pub fn new(cc: &eframe::CreationContext<'_>, bg: Background) -> Result<Self, String> {
         let bridge = Bridge::new(cc.egui_ctx.clone())?;
         let covers = CoverCache::new(bridge.runtime_handle());
         let initial_app = bridge.initial_state();
         let dotenv_id = read_dotenv_client_id();
         let mut state = UiState::new(initial_app, dotenv_id);
 
-        let mut backdrop = BackdropRenderer::default();
-        backdrop.register_wgpu(cc.wgpu_render_state.as_ref());
+        preset::set_active(&state.app.settings.theme_id);
+        let p = preset::active();
+        let file_theme = theme::file_theme(&bridge.themes_dir().join("theme.conf"));
+        theme::set_file_theme(&cc.egui_ctx, file_theme);
 
-        let presets = theme::load_presets(bridge.themes_dir());
-        let initial_preset = resolve_preset(&presets, &state.app.settings.theme_id);
-        let initial_tokens = ThemeTokens::from_preset(initial_preset, None);
-        apply_theme(&cc.egui_ctx, &initial_tokens);
+        let appearance = Appearance::from_key(&state.app.settings.appearance_mode);
+        let is_light = theme::file_light().unwrap_or_else(|| appearance.is_light(&cc.egui_ctx));
+        theme::set_mode(&cc.egui_ctx, is_light);
+        theme::apply_chrome(&cc.egui_ctx, p);
 
         if state.app.auth.connected {
             state.loading_home = true;
@@ -68,10 +71,10 @@ impl SpiteApp {
             bridge,
             state,
             covers,
-            backdrop,
-            presets,
+            bg,
             karaoke_state: KaraokeState::default(),
-            started_at: Instant::now(),
+            last_preset_id: p.id.clone(),
+            last_theme_light: Some(is_light),
         })
     }
 
@@ -96,8 +99,10 @@ impl SpiteApp {
                     }
                 }
                 UiResponse::Event(ev) => match *ev {
-                    AppEvent::TrackChanged(_) | AppEvent::PlaybackUpdated(_) => {}
-                    AppEvent::AuthUpdated(_) | AppEvent::SoloistUpdated(_) => {}
+                    AppEvent::TrackChanged(_)
+                    | AppEvent::PlaybackUpdated(_)
+                    | AppEvent::AuthUpdated(_)
+                    | AppEvent::SoloistUpdated(_) => {}
                     AppEvent::Toast(msg) => self.state.set_toast(msg),
                     AppEvent::Error(err) => self.state.set_error(err),
                 },
@@ -228,15 +233,22 @@ impl SpiteApp {
 
     fn sync_current_track(&mut self, ctx: &egui::Context, reqs: &mut Vec<UiRequest>) {
         let Some(track) = self.state.app.playback.current_track.clone() else {
+            if !self.state.last_backdrop_cover.is_empty() {
+                self.bg.reset_idle();
+                self.state.cover_accent = None;
+                self.state.last_backdrop_cover.clear();
+            }
             return;
         };
 
-        if !track.cover_url.is_empty() && track.cover_url != self.state.last_backdrop_cover {
-            if let Some(art) = self.covers.ensure_processed(ctx, &track.cover_url) {
-                self.backdrop.set_art(art);
-                self.state.dynamic_accent = Some(art.accent);
-                self.state.last_backdrop_cover = track.cover_url.clone();
-            }
+        if !track.cover_url.is_empty() && track.cover_url != self.state.last_backdrop_cover
+            && let Some(art) = self.covers.ensure_processed(ctx, &track.cover_url)
+        {
+            self.bg.set_art(art);
+            self.state.cover_accent = Some(art.accent);
+            self.state.art_brightness = art.brightness;
+            self.state.art_changed_secs = self.state.last_frame;
+            self.state.last_backdrop_cover = track.cover_url.clone();
         }
 
         if !track.uri.is_empty()
@@ -254,35 +266,33 @@ impl SpiteApp {
         }
     }
 
-    fn draw_modals(
-        &mut self,
-        ctx: &egui::Context,
-        tokens: &ThemeTokens,
-        reqs: &mut Vec<UiRequest>,
-    ) {
+    fn draw_modals(&mut self, ctx: &egui::Context, accent: Color32, reqs: &mut Vec<UiRequest>) {
         if self.state.create_playlist_open {
             let mut open = self.state.create_playlist_open;
             egui::Window::new("Create Playlist")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .frame(widgets::popover_frame(&ctx.global_style()))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(fonts::rich_regular("Name:", 12.5, tokens.text_muted));
+                        ui.label(fonts::rich_regular("Name:", 13.0, theme::text_dim()));
                         ui.text_edit_singleline(&mut self.state.new_playlist_name);
                     });
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(fonts::rich_regular(
                             "Description:",
-                            12.5,
-                            tokens.text_muted,
+                            13.0,
+                            theme::text_dim(),
                         ));
                         ui.text_edit_singleline(&mut self.state.new_playlist_desc);
                     });
+                    ui.add_space(6.0);
                     ui.checkbox(&mut self.state.new_playlist_public, "Public playlist");
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if controls::primary_btn(ui, "Create", tokens).clicked()
+                        if widgets::primary_btn(ui, "Create", accent).clicked()
                             && !self.state.new_playlist_name.trim().is_empty()
                         {
                             let desc = (!self.state.new_playlist_desc.trim().is_empty())
@@ -294,7 +304,7 @@ impl SpiteApp {
                             });
                             self.state.create_playlist_open = false;
                         }
-                        if controls::secondary_btn(ui, "Cancel", tokens).clicked() {
+                        if widgets::secondary_btn(ui, "Cancel").clicked() {
                             self.state.create_playlist_open = false;
                         }
                     });
@@ -308,23 +318,23 @@ impl SpiteApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .frame(widgets::popover_frame(&ctx.global_style()))
                 .show(ctx, |ui| {
-                    ui.set_min_width(280.0);
+                    ui.set_min_width(300.0);
                     if self.state.library.playlists.is_empty() {
                         ui.label(fonts::rich_regular(
                             "Loading your playlists…",
-                            12.5,
-                            tokens.text_muted,
+                            13.0,
+                            theme::text_dim(),
                         ));
                     } else {
-                        egui::ScrollArea::vertical()
-                            .max_height(260.0)
+                        ScrollArea::vertical()
+                            .max_height(280.0)
                             .show(ui, |ui| {
                                 for pl in &self.state.library.playlists {
-                                    if controls::secondary_btn(
+                                    if widgets::secondary_btn(
                                         ui,
                                         &format!("{} ({} tracks)", pl.name, pl.track_count),
-                                        tokens,
                                     )
                                     .clicked()
                                     {
@@ -348,44 +358,83 @@ impl SpiteApp {
 
 impl eframe::App for SpiteApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        let preset = resolve_preset(&self.presets, &self.state.app.settings.theme_id);
-        let dyn_accent = self
-            .state
-            .app
-            .settings
-            .dynamic_accent
-            .then_some(self.state.dynamic_accent)
-            .flatten();
-        ThemeTokens::from_preset(preset, dyn_accent)
-            .window_bg
-            .to_normalized_gamma_f32()
+        if crate::win_backdrop::shows() {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            theme::bg().to_normalized_gamma_f32()
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.bg.destroy(gl);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.covers.drain(&ctx);
 
+        let now = ctx.input(|i| i.time);
+        let dt = if self.state.last_frame > 0.0 {
+            (now - self.state.last_frame).clamp(0.0, 0.1)
+        } else {
+            0.016
+        };
+        self.state.last_frame = now;
+        self.state.bg_time += dt;
+        self.state.layer_time += dt;
+
         let mut reqs = Vec::new();
         self.drain_responses(&mut reqs);
         self.sync_current_track(&ctx, &mut reqs);
 
-        let preset = resolve_preset(&self.presets, &self.state.app.settings.theme_id).clone();
-        let dyn_accent = self
-            .state
-            .app
-            .settings
-            .dynamic_accent
-            .then_some(self.state.dynamic_accent)
-            .flatten();
-        let tokens = ThemeTokens::from_preset(&preset, dyn_accent);
-        apply_theme(&ctx, &tokens);
+        // Apply preset + Light/Dark mode + FileTheme + Accent resolution
+        preset::set_active(&self.state.app.settings.theme_id);
+        let p = preset::active();
 
-        // Global shortcuts when not typing in a text field
+        let file_theme = theme::file_theme(&self.bridge.themes_dir().join("theme.conf"));
+        theme::set_file_theme(&ctx, file_theme);
+
+        let user_light = theme::file_light().unwrap_or_else(|| {
+            Appearance::from_key(&self.state.app.settings.appearance_mode).is_light(&ctx)
+        });
+        let stage_light = if self.state.now_playing_open {
+            false
+        } else {
+            user_light
+        };
+
+        let preset_changed = self.last_preset_id != p.id;
+        let mode_changed = self.last_theme_light != Some(stage_light);
+        if mode_changed {
+            theme::set_mode(&ctx, stage_light);
+            self.last_theme_light = Some(stage_light);
+        }
+        if preset_changed || mode_changed {
+            theme::apply_chrome(&ctx, p);
+            self.last_preset_id = p.id.clone();
+        }
+
+        let accent = theme::resolve_accent(
+            self.state.app.settings.react_to_cover,
+            AccentSource::from_key(&self.state.app.settings.accent_source),
+            p,
+            self.state.cover_accent,
+            file_theme.accent,
+        );
+
+        let is_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        titlebar::set_fullscreen(&ctx, is_fullscreen);
+        titlebar::set_classic(&ctx, self.state.app.settings.classic_titlebar);
+        titlebar::sync(&ctx, !self.state.now_playing_open);
+        crate::win_backdrop::follow(
+            crate::win_backdrop::shows() && !self.state.now_playing_open,
+            stage_light,
+        );
+
+        // Global shortcuts when not typing
         if !ctx.egui_wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.state.theme_picker_open {
-                    self.state.theme_picker_open = false;
-                } else if self.state.now_playing_open {
+                if self.state.now_playing_open {
                     self.state.now_playing_open = false;
                 } else {
                     self.state.create_playlist_open = false;
@@ -393,11 +442,9 @@ impl eframe::App for SpiteApp {
                 }
             }
             if ctx.input(|i| i.key_pressed(egui::Key::L)) {
+                self.state.now_playing_open = !self.state.now_playing_open;
                 if self.state.now_playing_open {
-                    self.state.now_playing_open = false;
-                } else {
-                    self.state.now_playing_tab = NowPlayingTab::Lyrics;
-                    self.state.now_playing_open = true;
+                    self.state.np_opened_at = now;
                 }
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K)) {
@@ -413,269 +460,482 @@ impl eframe::App for SpiteApp {
             }
         }
 
-        let time_secs = self.started_at.elapsed().as_secs_f32();
-        let is_playing = self.state.app.playback.status == PlaybackStatus::Playing;
-
-        // Custom frameless top titlebar
-        Panel::top("titlebar")
-            .resizable(false)
-            .show_separator_line(false)
-            .exact_size(titlebar::TITLEBAR_HEIGHT)
-            .frame(Frame::NONE.fill(tokens.titlebar_bg))
-            .show(ui, |ui| {
-                titlebar::draw(ui, &mut self.state, &tokens, &mut reqs);
-            });
+        let show_shell = self.state.route != Route::Setup || self.state.app.auth.connected;
+        let floating_bar = player_bar::effective_floating(&self.state);
+        let bar_h = player_bar::bar_height(floating_bar || self.state.now_playing_open);
 
         if self.state.now_playing_open {
+            // Leave room at bottom for unified player bar
+            let full_rect = ctx.content_rect();
+            let stage_rect = full_rect.with_max_y((full_rect.bottom() - bar_h).max(240.0));
             CentralPanel::default()
-                .frame(Frame::NONE.fill(Color32::from_rgb(11, 11, 13)))
+                .frame(Frame::NONE)
                 .show(ui, |ui| {
-                    let rect = ui.max_rect();
                     now_playing::draw(
                         ui,
-                        rect,
+                        stage_rect,
                         &mut self.state,
                         &mut self.covers,
-                        &self.backdrop,
-                        &self.presets,
-                        &preset,
-                        &tokens,
+                        &self.bg,
                         &mut self.karaoke_state,
-                        time_secs,
+                        accent,
                         &mut reqs,
                     );
                 });
+
+            let bar_rect =
+                Rect::from_min_max(pos2(full_rect.left(), stage_rect.bottom()), full_rect.max);
+            let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
+            player_bar::draw(
+                &mut bar_ui,
+                &mut self.state,
+                &mut self.covers,
+                accent,
+                true,
+                &mut reqs,
+            );
         } else {
-            // Bottom player bar (centered floating capsule or docked bar)
-            if self.state.route != Route::Setup || self.state.app.auth.connected {
-                let floating = self.state.app.settings.floating_player_bar;
-                let bar_h = if floating {
-                    player_bar::PLAYER_BAR_FLOATING_HEIGHT
-                } else {
-                    player_bar::PLAYER_BAR_HEIGHT
-                };
+            // Paint seamless full-window backdrop first behind transparent panels
+            let screen = ctx.content_rect();
+            now_playing::paint_page_backdrop(ui, screen, &self.state, &mut self.covers, &self.bg, accent);
+
+            // Top bar (custom titlebar drag strip + nav + search + status pills)
+            Panel::top("top_bar")
+                .resizable(false)
+                .show_separator_line(false)
+                .exact_size(titlebar::HEIGHT)
+                .frame(Frame::NONE)
+                .show(ui, |ui| {
+                    draw_top_bar(ui, &mut self.state, accent, &mut reqs);
+                });
+
+            // Bottom player bar
+            if show_shell {
                 Panel::bottom("player_bar")
                     .resizable(false)
                     .show_separator_line(false)
                     .exact_size(bar_h)
-                    .frame(Frame::NONE.fill(if floating {
-                        Color32::TRANSPARENT
-                    } else {
-                        tokens.player_bar_bg
-                    }))
+                    .frame(Frame::NONE)
                     .show(ui, |ui| {
                         player_bar::draw(
                             ui,
                             &mut self.state,
                             &mut self.covers,
-                            &tokens,
-                            floating,
+                            accent,
+                            false,
                             &mut reqs,
                         );
                     });
             }
 
-            // Optional toast/error banner above player bar
-            if let Some((is_err, msg)) = self.state.banner.clone() {
-                let fill = if is_err {
-                    tokens.danger.gamma_multiply(0.22)
-                } else {
-                    tokens.accent.gamma_multiply(0.18)
-                };
-                let text_col = if is_err { tokens.danger } else { tokens.text };
-                Panel::bottom("banner")
-                    .resizable(false)
-                    .show_separator_line(false)
-                    .frame(
-                        Frame::NONE
-                            .fill(fill)
-                            .stroke(Stroke::new(1.0, tokens.border))
-                            .inner_margin(Margin::symmetric(14, 6)),
-                    )
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(fonts::rich_regular(msg, 12.5, text_col));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if controls::secondary_btn(ui, "Dismiss", &tokens).clicked() {
-                                        self.state.banner = None;
-                                    }
-                                },
-                            );
-                        });
-                    });
-            }
-
-            // Left navigation sidebar (collapsible 232px / 64px)
-            if self.state.route != Route::Setup || self.state.app.auth.connected {
-                let sb_w = if self.state.sidebar_collapsed {
-                    sidebar::SIDEBAR_COLLAPSED_W
-                } else {
-                    sidebar::SIDEBAR_EXPANDED_W
-                };
+            // Left collapsible/resizable navigation sidebar
+            if show_shell {
+                let collapse_k = theme::anim_bool(
+                    &ctx,
+                    "sidebar_collapse_anim",
+                    self.state.sidebar_collapsed,
+                    0.16,
+                );
+                let target_w = sidebar::target_width(&self.state);
+                let animated_w = ctx.animate_value_with_time(
+                    egui::Id::unique("sidebar_width_anim"),
+                    target_w,
+                    0.14,
+                );
                 Panel::left("sidebar")
                     .resizable(false)
                     .show_separator_line(false)
-                    .exact_size(sb_w)
-                    .frame(
-                        Frame::NONE
-                            .fill(tokens.sidebar_bg)
-                            .inner_margin(Margin::symmetric(10, 10)),
-                    )
+                    .exact_size(animated_w.clamp(60.0, 360.0))
+                    .frame(Frame::NONE)
                     .show(ui, |ui| {
-                        sidebar::draw(ui, &mut self.state, &mut self.covers, &tokens, &mut reqs);
+                        sidebar::draw(
+                            ui,
+                            &mut self.state,
+                            &mut self.covers,
+                            accent,
+                            collapse_k,
+                            &mut reqs,
+                        );
                     });
             }
 
-            // Optional right Queue | Lyrics | Devices drawer
-            if self.state.drawer_open {
+            // Right drawer (Queue / Lyrics / Devices)
+            if show_shell && self.state.drawer_open {
+                let glass_fill = if p.app.glass.menu.is_some() && shader::glass_ready() {
+                    theme::panel(0.76)
+                } else {
+                    theme::surface_fill()
+                };
                 Panel::right("right_drawer")
-                    .resizable(true)
+                    .resizable(false)
                     .show_separator_line(false)
-                    .default_size(320.0)
-                    .min_size(260.0)
-                    .max_size(440.0)
+                    .exact_size(drawer::DRAWER_W)
                     .frame(
                         Frame::NONE
-                            .fill(tokens.sidebar_bg)
-                            .inner_margin(Margin::symmetric(12, 10)),
+                            .fill(glass_fill)
+                            .stroke(Stroke::new(1.0, theme::glass(0.08))),
                     )
                     .show(ui, |ui| {
                         drawer::draw(
                             ui,
                             &mut self.state,
                             &mut self.covers,
-                            &preset,
-                            &tokens,
                             &mut self.karaoke_state,
+                            accent,
                             &mut reqs,
                         );
                     });
             }
 
-            // Main central workspace with subtle wgpu shader / accent gradient wash behind content
+            // Main scrollable viewport
             CentralPanel::default()
-                .frame(Frame::NONE.fill(Color32::from_rgb(13, 13, 15)))
+                .frame(Frame::NONE)
                 .show(ui, |ui| {
-                    let panel_rect = ui.max_rect();
-                    let bb = &preset.browse_backdrop;
-                    self.backdrop.paint(
-                        ui,
-                        panel_rect,
-                        BackdropParams {
-                            style: bb.style,
-                            time: time_secs * bb.speed,
-                            warp_intensity: bb.warp_intensity,
-                            scale: 1.28,
-                            rotate: 0.0,
-                            saturation: bb.saturation,
-                            contrast: bb.contrast,
-                            dim: bb.dim,
-                            alpha: bb.alpha,
-                            bass_pulse: 0.0,
-                        },
-                        tokens.accent,
-                    );
-
-                    if (bb.style == BackdropStyle::Kawarp && is_playing)
-                        || self.backdrop.is_crossfading()
-                    {
-                        ctx.request_repaint_after(Duration::from_millis(33));
-                    }
-
-                    let content_rect = panel_rect.shrink2(egui::vec2(24.0, 20.0));
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
-                        match self.state.route.clone() {
-                            Route::Setup => {
-                                setup::draw(ui, &mut self.state, &tokens, &mut reqs);
-                            }
-                            Route::Home => {
-                                home::draw(
-                                    ui,
-                                    &mut self.state,
-                                    &mut self.covers,
-                                    &tokens,
-                                    &mut reqs,
-                                );
-                            }
-                            Route::Discover => {
-                                discover::draw(
-                                    ui,
-                                    &mut self.state,
-                                    &mut self.covers,
-                                    &tokens,
-                                    &mut reqs,
-                                );
-                            }
-                            Route::Search => {
-                                search::draw(
-                                    ui,
-                                    &mut self.state,
-                                    &mut self.covers,
-                                    &tokens,
-                                    &mut reqs,
-                                );
-                            }
-                            Route::Library => {
-                                library::draw(
-                                    ui,
-                                    &mut self.state,
-                                    &mut self.covers,
-                                    &tokens,
-                                    &mut reqs,
-                                );
-                            }
-                            Route::Playlist(id) => detail::draw_playlist(
-                                ui,
-                                &id,
-                                &mut self.state,
-                                &mut self.covers,
-                                &tokens,
-                                &mut reqs,
-                            ),
-                            Route::Album(id) => detail::draw_album(
-                                ui,
-                                &id,
-                                &mut self.state,
-                                &mut self.covers,
-                                &tokens,
-                                &mut reqs,
-                            ),
-                            Route::Artist(id) => detail::draw_artist(
-                                ui,
-                                &id,
-                                &mut self.state,
-                                &mut self.covers,
-                                &tokens,
-                                &mut reqs,
-                            ),
-                            Route::Settings => {
-                                settings::draw(
-                                    ui,
-                                    &mut self.state,
-                                    &self.presets,
-                                    &tokens,
-                                    &mut reqs,
-                                );
-                            }
-                        }
-                    });
+                    let scroll_out = ScrollArea::vertical()
+                        .id_salt("main_content_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            Frame::NONE
+                                .inner_margin(Margin {
+                                    left: 26,
+                                    right: 26,
+                                    top: 10,
+                                    bottom: 24,
+                                })
+                                .show(ui, |ui| match &self.state.route.clone() {
+                                    Route::Setup => setup::draw(
+                                        ui,
+                                        &mut self.state,
+                                        self.bridge.themes_dir(),
+                                        accent,
+                                        &mut reqs,
+                                    ),
+                                    Route::Home => home::draw(
+                                        ui,
+                                        &mut self.state,
+                                        &mut self.covers,
+                                        accent,
+                                        &mut reqs,
+                                    ),
+                                    Route::Discover => discover::draw(
+                                        ui,
+                                        &mut self.state,
+                                        &mut self.covers,
+                                        accent,
+                                        &mut reqs,
+                                    ),
+                                    Route::Search => search::draw(
+                                        ui,
+                                        &mut self.state,
+                                        &mut self.covers,
+                                        accent,
+                                        &mut reqs,
+                                    ),
+                                    Route::Library => library::draw(
+                                        ui,
+                                        &mut self.state,
+                                        &mut self.covers,
+                                        accent,
+                                        &mut reqs,
+                                    ),
+                                    Route::Playlist(id) => detail::draw_playlist(
+                                        ui,
+                                        id,
+                                        &mut self.state,
+                                        &mut self.covers,
+                                        accent,
+                                        &mut reqs,
+                                    ),
+                                    Route::Album(id) => detail::draw_album(
+                                        ui,
+                                        id,
+                                        &mut self.state,
+                                        &mut self.covers,
+                                        accent,
+                                        &mut reqs,
+                                    ),
+                                    Route::Artist(id) => detail::draw_artist(
+                                        ui,
+                                        id,
+                                        &mut self.state,
+                                        &mut self.covers,
+                                        accent,
+                                        &mut reqs,
+                                    ),
+                                    Route::Settings => settings::draw(
+                                        ui,
+                                        &mut self.state,
+                                        &mut self.covers,
+                                        self.bridge.themes_dir(),
+                                        accent,
+                                        &mut reqs,
+                                    ),
+                                });
+                        });
+                    self.state.page_scrolled = scroll_out.state.clamped_offset().y;
                 });
+
+            self.draw_modals(&ctx, accent, &mut reqs);
         }
 
-        self.draw_modals(&ctx, &tokens, &mut reqs);
+        // Floating glass toast banner
+        draw_toast(&ctx, &mut self.state, accent, bar_h);
+
+        // Window chrome (top-right curved notch & window buttons + resize edges) painted last
+        titlebar::window_buttons(&ctx);
+        titlebar::resize_edges(&ctx);
 
         for req in reqs {
-            if let UiRequest::SaveLyricsOffset {
-                ref track_key,
-                offset_ms,
-            } = req
-                && let Some(Ok(Some(lyr))) = self.state.lyrics_cache.get_mut(track_key)
-            {
-                lyr.offset_ms = offset_ms;
-            }
             self.bridge.send(req);
         }
     }
+}
+
+fn draw_top_bar(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Vec<UiRequest>) {
+    let rect = ui.available_rect_before_wrap();
+    let app = &preset::active().app;
+
+    if state.page_scrolled > 2.0 {
+        if let Some(glass) = app.glass.top_bar
+            && shader::glass_ready()
+        {
+            shader::frost(
+                ui.painter(),
+                rect,
+                shader::Frost {
+                    look: glass,
+                    radius: 0.0,
+                    opacity: 1.0,
+                    fade: 0.0,
+                },
+            );
+        } else {
+            ui.painter().rect_filled(rect, 0.0, theme::panel(0.72));
+        }
+    }
+
+    titlebar::drag_area_over_search(ui, rect, "top_bar_drag");
+
+    let right_pad = titlebar::right_gap(ui.ctx(), rect, 12.0) as i8;
+    Frame::NONE
+        .inner_margin(Margin {
+            left: 12,
+            right: right_pad,
+            top: 8,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                // Sidebar toggle + Back / Forward + Refresh
+                let toggle_glyph = if state.sidebar_collapsed {
+                    icon::CHEVRON_RIGHT
+                } else {
+                    icon::CHEVRON_LEFT
+                };
+                if widgets::ghost_icon_btn(
+                    ui,
+                    toggle_glyph,
+                    16.0,
+                    32.0,
+                    if state.sidebar_collapsed {
+                        "Expand sidebar"
+                    } else {
+                        "Collapse sidebar"
+                    },
+                )
+                .clicked()
+                {
+                    state.sidebar_collapsed = !state.sidebar_collapsed;
+                    state.app.settings.sidebar_collapsed = state.sidebar_collapsed;
+                    reqs.push(UiRequest::SetSidebarCollapsed(state.sidebar_collapsed));
+                }
+
+                let back_en = !state.back_stack.is_empty();
+                let fwd_en = !state.forward_stack.is_empty();
+                ui.add_enabled_ui(back_en, |ui| {
+                    if widgets::ghost_icon_btn(ui, icon::CHEVRON_LEFT, 16.0, 30.0, "Back").clicked() {
+                        state.go_back();
+                    }
+                });
+                ui.add_enabled_ui(fwd_en, |ui| {
+                    if widgets::ghost_icon_btn(ui, icon::CHEVRON_RIGHT, 16.0, 30.0, "Forward")
+                        .clicked()
+                    {
+                        state.go_forward();
+                    }
+                });
+
+                // Search pill
+                let sl = &app.search_look;
+                let max_search_w = sl.max_px.clamp(240.0, 480.0);
+                let search_w = if state.app.settings.centered_search {
+                    (rect.width() * 0.34).clamp(220.0, max_search_w)
+                } else {
+                    (rect.width() * 0.28).clamp(200.0, 360.0)
+                };
+                if state.app.settings.centered_search {
+                    let center_left = (rect.center().x - search_w * 0.5 - ui.cursor().left()).max(8.0);
+                    ui.add_space(center_left.min(220.0));
+                } else {
+                    ui.add_space(8.0);
+                }
+
+                let search_rect = draw_search_pill(ui, state, search_w, sl, accent, reqs);
+                titlebar::set_search_box(ui.ctx(), search_rect);
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if state.app.auth.connected {
+                        let user = state
+                            .app
+                            .auth
+                            .display_name
+                            .as_deref()
+                            .or(state.app.auth.user_id.as_deref())
+                            .unwrap_or("Connected");
+                        theme::status_pill(ui, user, accent);
+                    } else {
+                        theme::status_pill(ui, "Signed Out", Color32::from_rgb(235, 100, 100));
+                    }
+                    if state.app.soloist.state == spite_soloist::SoloistState::Ready {
+                        theme::status_pill(ui, "Soloist", accent);
+                    }
+                    if state.loading_home
+                        || state.loading_discover
+                        || state.loading_library
+                        || state.loading_search
+                        || state.loading_detail
+                    {
+                        let r = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover()).0;
+                        widgets::paint_loader(ui, r.center(), 7.0, accent);
+                    }
+                });
+            });
+        });
+}
+
+fn draw_search_pill(
+    ui: &mut Ui,
+    state: &mut UiState,
+    width: f32,
+    sl: &preset::SearchLook,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) -> Rect {
+    let h = sl.height.clamp(34.0, 42.0);
+    let r = CornerRadius::same(preset::active().app.search_radius.clamp(6.0, 24.0) as u8);
+    let fill = if !sl.color.is_empty() && !theme::light() {
+        preset::paint(&sl.color, accent)
+    } else {
+        theme::glass(preset::active().app.search_alpha.max(0.08))
+    };
+
+    let (box_rect, _) = ui.allocate_exact_size(vec2(width, h), egui::Sense::hover());
+    ui.painter().rect_filled(box_rect, r, fill);
+    if preset::active().app.search_border > 0.0 {
+        ui.painter().rect_stroke(
+            box_rect,
+            r,
+            Stroke::new(1.0, theme::glass(preset::active().app.search_border)),
+            StrokeKind::Inside,
+        );
+    }
+
+    let mut inner_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(box_rect.shrink2(vec2(10.0, 4.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    inner_ui.label(
+        egui::RichText::new(icon::SEARCH.to_string())
+            .font(fonts::icon_font(14.5))
+            .color(if sl.accent_icon { accent } else { theme::text_dim() }),
+    );
+    inner_ui.add_space(4.0);
+
+    let resp = inner_ui.add_sized(
+        vec2((width - 54.0).max(80.0), 24.0),
+        TextEdit::singleline(&mut state.title_search_input)
+            .frame(Frame::NONE)
+            .hint_text("Search tracks, artists, albums (Ctrl+K)")
+            .font(fonts::regular(13.5)),
+    );
+
+    if state.focus_search_box {
+        resp.request_focus();
+        state.focus_search_box = false;
+    }
+
+    let enter_pressed = resp.lost_focus() && inner_ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if enter_pressed && !state.title_search_input.trim().is_empty() {
+        state.search_input = state.title_search_input.trim().to_owned();
+        state.loading_search = true;
+        state.navigate(Route::Search);
+        reqs.push(UiRequest::Search(state.search_input.clone()));
+    }
+
+    if !state.title_search_input.is_empty()
+        && widgets::ghost_icon_btn(&mut inner_ui, icon::X, 13.0, 22.0, "Clear").clicked()
+    {
+        state.title_search_input.clear();
+    }
+
+    box_rect
+}
+
+fn draw_toast(ctx: &egui::Context, state: &mut UiState, accent: Color32, bar_h: f32) {
+    let Some((is_err, msg, created_at)) = state.toast.clone() else {
+        return;
+    };
+    let tl = &preset::active().app.toast_look;
+    let ttl = f64::from(tl.secs.clamp(2.0, 8.0));
+    let elapsed = state.last_frame - created_at;
+    if elapsed >= ttl {
+        state.toast = None;
+        return;
+    }
+    ctx.request_repaint();
+
+    let alpha = if elapsed < 0.2 {
+        (elapsed / 0.2) as f32
+    } else if elapsed > ttl - 0.35 {
+        ((ttl - elapsed) / 0.35) as f32
+    } else {
+        1.0
+    }
+    .clamp(0.0, 1.0);
+
+    let screen = ctx.content_rect();
+    let y = screen.bottom() - bar_h - 46.0;
+    let fill = if is_err {
+        Color32::from_rgb(185, 52, 58)
+    } else if !tl.color.is_empty() {
+        preset::paint(&tl.color, accent)
+    } else {
+        theme::menu_fill_solid()
+    };
+
+    egui::Area::new(egui::Id::unique("spite_toast"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -(bar_h + 18.0)))
+        .show(ctx, |ui| {
+            let _ = y;
+            Frame::NONE
+                .fill(theme::with_alpha(fill, tl.alpha * alpha))
+                .stroke(Stroke::new(1.0, theme::glass(0.14 * alpha)))
+                .corner_radius(CornerRadius::same(tl.radius.clamp(6.0, 24.0) as u8))
+                .inner_margin(Margin::symmetric(16, 9))
+                .show(ui, |ui| {
+                    let fg = if is_err {
+                        Color32::WHITE
+                    } else if !tl.text_color.is_empty() {
+                        preset::paint(&tl.text_color, accent)
+                    } else {
+                        theme::text()
+                    };
+                    ui.label(fonts::rich_semibold(msg, 13.0, fg.gamma_multiply(alpha)));
+                });
+        });
 }

@@ -91,6 +91,39 @@ impl CoverCache {
         None
     }
 
+    pub fn get_bytes(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        bytes: &[u8],
+    ) -> Option<&egui::TextureHandle> {
+        if self.textures.contains_key(key) {
+            return self.textures.get(key);
+        }
+        if self.failed.contains(key) {
+            return None;
+        }
+        if let Ok(img) = image::load_from_memory(bytes) {
+            let thumb = if img.width() > 384 || img.height() > 384 {
+                img.thumbnail(384, 384)
+            } else {
+                img
+            };
+            let rgba = thumb.to_rgba8();
+            let (w, h) = (rgba.width(), rgba.height());
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [w as usize, h as usize],
+                rgba.as_raw(),
+            );
+            let handle = ctx.load_texture(key, image, egui::TextureOptions::LINEAR);
+            self.textures.insert(key.to_owned(), handle);
+            self.textures.get(key)
+        } else {
+            self.failed.insert(key.to_owned());
+            None
+        }
+    }
+
     pub fn ensure_processed(&mut self, ctx: &egui::Context, url: &str) -> Option<&ProcessedArt> {
         let trimmed = url.trim();
         if trimmed.is_empty() || self.failed.contains(trimmed) {

@@ -1,21 +1,24 @@
+//! Detail views for Playlists, Albums, and Artists matching `ytm-rs` hero headers.
+
 use std::path::PathBuf;
 
-use egui::vec2;
+use egui::{Color32, CornerRadius, Frame, Margin, Rect, Stroke, TextEdit, Ui, pos2, vec2};
 use spite_core::{TrackRef, TrackSource};
 
 use crate::bridge::UiRequest;
-use crate::controls;
 use crate::covers::CoverCache;
 use crate::fonts;
+use crate::preset;
 use crate::state::{Route, UiState};
-use crate::theme::ThemeTokens;
+use crate::theme;
+use crate::views::{home, widgets};
 
 pub fn draw_playlist(
-    ui: &mut egui::Ui,
+    ui: &mut Ui,
     playlist_id: &str,
     state: &mut UiState,
     covers: &mut CoverCache,
-    tokens: &ThemeTokens,
+    accent: Color32,
     reqs: &mut Vec<UiRequest>,
 ) {
     let Some(pl) = state
@@ -24,18 +27,11 @@ pub fn draw_playlist(
         .filter(|p| p.id == playlist_id)
     else {
         if state.loading_detail {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(fonts::rich_regular(
-                    "Loading playlist…",
-                    13.0,
-                    tokens.text_muted,
-                ));
-            });
+            loading_row(ui, "Loading playlist…", accent);
         } else {
-            controls::empty_box(ui, "Playlist could not be loaded.", tokens);
-            ui.add_space(8.0);
-            if controls::secondary_btn(ui, "Retry", tokens).clicked() {
+            home::empty_panel(ui, "Playlist could not be loaded.");
+            ui.add_space(10.0);
+            if widgets::secondary_btn(ui, "Retry").clicked() {
                 state.loading_detail = true;
                 reqs.push(UiRequest::LoadPlaylist(playlist_id.to_owned()));
             }
@@ -49,140 +45,183 @@ pub fn draw_playlist(
         .and_then(|imgs| imgs.first())
         .map(|i| i.url.clone())
         .unwrap_or_default();
+    let owner = pl.owner.display_name.as_deref().unwrap_or(&pl.owner.id);
+    let pinned = state.is_pinned(&pl.id);
 
-    ui.horizontal(|ui| {
-        controls::cover_box(ui, covers, &cover_url, vec2(176.0, 176.0), 10, tokens);
-        ui.add_space(18.0);
-        ui.vertical(|ui| {
-            ui.label(fonts::rich_semibold("Playlist", 12.0, tokens.text_muted));
-            ui.label(fonts::rich_bold(&pl.name, 28.0, tokens.text));
+    hero_header(
+        ui,
+        covers,
+        &cover_url,
+        false,
+        accent,
+        |ui| {
+            ui.label(fonts::rich_semibold("PLAYLIST", 11.5, theme::text_dim()));
+            ui.label(fonts::rich_bold(&pl.name, 30.0, theme::text()));
             if let Some(ref desc) = pl.description
                 && !desc.is_empty()
             {
-                ui.label(fonts::rich_regular(desc, 13.0, tokens.text_muted));
+                ui.label(fonts::rich_regular(desc, 13.5, theme::text_dim()));
             }
-            let owner = pl.owner.display_name.as_deref().unwrap_or(&pl.owner.id);
             ui.label(fonts::rich_regular(
-                format!("{} · {} tracks", owner, pl.total_items()),
+                format!("{owner} · {} tracks", pl.total_items()),
                 12.5,
-                tokens.text_faint,
+                theme::text_faint(),
             ));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if controls::primary_btn(ui, "Play", tokens).clicked() {
+                if widgets::primary_btn(ui, "Play", accent).clicked() {
                     reqs.push(UiRequest::PlayUri(pl.uri.clone()));
                 }
-                if controls::secondary_btn(ui, "Edit Details", tokens).clicked() {
+                if widgets::secondary_btn(ui, "Edit Details").clicked() {
                     state.edit_playlist_name = pl.name.clone();
                     state.edit_playlist_desc = pl.description.clone().unwrap_or_default();
                     state.edit_playlist_public = pl.public.unwrap_or(false);
                     state.edit_playlist_open = !state.edit_playlist_open;
                 }
-                if controls::secondary_btn(ui, "Refresh", tokens).clicked() {
+                if widgets::secondary_btn(ui, if pinned { "Unpin" } else { "Pin" }).clicked() {
+                    let mut next = state.app.settings.pinned_playlists.clone();
+                    if let Some(pos) = next.iter().position(|id| id == &pl.id) {
+                        next.remove(pos);
+                    } else {
+                        next.push(pl.id.clone());
+                    }
+                    state.app.settings.pinned_playlists = next.clone();
+                    reqs.push(UiRequest::SetPinnedPlaylists(next));
+                }
+                if widgets::secondary_btn(ui, "Refresh").clicked() {
                     state.loading_detail = true;
                     reqs.push(UiRequest::LoadPlaylist(pl.id.clone()));
                 }
             });
-        });
-    });
+        },
+    );
 
     if state.edit_playlist_open {
-        ui.add_space(12.0);
-        controls::card_frame(ui, tokens, |ui| {
-            ui.label(fonts::rich_semibold(
-                "Edit Playlist Details",
-                14.5,
-                tokens.text,
-            ));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(fonts::rich_regular("Name:", 12.5, tokens.text_muted));
-                ui.text_edit_singleline(&mut state.edit_playlist_name);
+        ui.add_space(14.0);
+        Frame::NONE
+            .fill(theme::glass(0.06))
+            .stroke(Stroke::new(1.0, theme::glass(0.10)))
+            .corner_radius(CornerRadius::same(theme::panel_radius()))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.label(fonts::rich_semibold(
+                    "Edit Playlist Details",
+                    15.0,
+                    theme::text(),
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(fonts::rich_regular("Name:", 13.0, theme::text_dim()));
+                    ui.add(TextEdit::singleline(&mut state.edit_playlist_name).desired_width(300.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(fonts::rich_regular("Description:", 13.0, theme::text_dim()));
+                    ui.add(TextEdit::singleline(&mut state.edit_playlist_desc).desired_width(360.0));
+                });
+                ui.horizontal(|ui| {
+                    widgets::toggle_switch(ui, &mut state.edit_playlist_public, accent);
+                    ui.label(fonts::rich_regular("Public playlist", 13.0, theme::text()));
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if widgets::primary_btn(ui, "Save", accent).clicked()
+                        && !state.edit_playlist_name.trim().is_empty()
+                    {
+                        reqs.push(UiRequest::UpdatePlaylistDetails {
+                            id: pl.id.clone(),
+                            name: Some(state.edit_playlist_name.trim().to_owned()),
+                            description: Some(state.edit_playlist_desc.clone()),
+                            public: Some(state.edit_playlist_public),
+                        });
+                        state.edit_playlist_open = false;
+                    }
+                    if widgets::secondary_btn(ui, "Cancel").clicked() {
+                        state.edit_playlist_open = false;
+                    }
+                });
             });
-            ui.horizontal(|ui| {
-                ui.label(fonts::rich_regular("Description:", 12.5, tokens.text_muted));
-                ui.text_edit_singleline(&mut state.edit_playlist_desc);
-            });
-            ui.checkbox(&mut state.edit_playlist_public, "Public playlist");
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if controls::primary_btn(ui, "Save", tokens).clicked()
-                    && !state.edit_playlist_name.trim().is_empty()
-                {
-                    reqs.push(UiRequest::UpdatePlaylistDetails {
-                        id: pl.id.clone(),
-                        name: Some(state.edit_playlist_name.trim().to_owned()),
-                        description: Some(state.edit_playlist_desc.clone()),
-                        public: Some(state.edit_playlist_public),
-                    });
-                    state.edit_playlist_open = false;
-                }
-                if controls::secondary_btn(ui, "Cancel", tokens).clicked() {
-                    state.edit_playlist_open = false;
-                }
-            });
-        });
     }
 
-    ui.add_space(14.0);
-    ui.separator();
-    ui.add_space(8.0);
+    ui.add_space(18.0);
+    let items = pl.item_list();
+    if items.is_empty() {
+        home::empty_panel(
+            ui,
+            "No playlist items available (or this editorial playlist omits track listings).",
+        );
+        return;
+    }
 
-    egui::ScrollArea::vertical()
-        .id_salt(("playlist_detail_scroll", playlist_id))
-        .show(ui, |ui| {
-            let items = pl.item_list();
-            if items.is_empty() {
-                controls::empty_box(
-                    ui,
-                    "No playlist items available (or this editorial playlist omits track listings).",
-                    tokens,
-                );
-                return;
+    let current_uri = state
+        .app
+        .playback
+        .current_track
+        .as_ref()
+        .map(|t| t.uri.clone())
+        .unwrap_or_default();
+    let width = ui.available_width();
+    let snap = (!pl.snapshot_id.is_empty()).then_some(pl.snapshot_id.as_str());
+
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(t) = item.track() {
+            let tr = TrackRef::from_api_track(t);
+            let is_saved = !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id);
+            let row = widgets::track_row(
+                ui,
+                covers,
+                ("pl_tr", &pl.id, idx, &tr.uri),
+                width,
+                Some(idx),
+                &tr.cover_url,
+                &tr.name,
+                &tr.artist_line(),
+                (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
+                tr.duration_ms,
+                tr.uri == current_uri,
+                is_saved,
+                accent,
+                true,
+            );
+            if row.play {
+                reqs.push(UiRequest::PlayUri(tr.uri.clone()));
+            } else if row.toggle_save && !tr.id.is_empty() {
+                reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
+            } else if row.artist_clicked
+                && let Some(aid) = tr.artist_ids.first().filter(|s| !s.is_empty())
+            {
+                state.loading_detail = true;
+                state.navigate(Route::Artist(aid.clone()));
+                reqs.push(UiRequest::LoadArtist(aid.clone()));
+            } else if row.album_clicked && !tr.album_id.is_empty() {
+                state.loading_detail = true;
+                state.navigate(Route::Album(tr.album_id.clone()));
+                reqs.push(UiRequest::LoadAlbum(tr.album_id.clone()));
+            } else if row.menu {
+                reqs.push(UiRequest::RemoveFromPlaylist {
+                    playlist_id: pl.id.clone(),
+                    track_uri: tr.uri.clone(),
+                    snapshot_id: snap.map(str::to_owned),
+                });
             }
-            for (idx, item) in items.iter().enumerate() {
-                if let Some(t) = item.track() {
-                    let tr = TrackRef::from_api_track(t);
-                    controls::track_row(
-                        ui,
-                        idx,
-                        &tr,
-                        state,
-                        covers,
-                        tokens,
-                        reqs,
-                        Some((
-                            pl.id.as_str(),
-                            (!pl.snapshot_id.is_empty()).then_some(pl.snapshot_id.as_str()),
-                        )),
-                    );
-                    ui.add_space(4.0);
-                }
-            }
-        });
+        }
+    }
 }
 
 pub fn draw_album(
-    ui: &mut egui::Ui,
+    ui: &mut Ui,
     album_id: &str,
     state: &mut UiState,
     covers: &mut CoverCache,
-    tokens: &ThemeTokens,
+    accent: Color32,
     reqs: &mut Vec<UiRequest>,
 ) {
     let Some(album) = state.album_detail.clone().filter(|a| a.id == album_id) else {
         if state.loading_detail {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(fonts::rich_regular(
-                    "Loading album…",
-                    13.0,
-                    tokens.text_muted,
-                ));
-            });
+            loading_row(ui, "Loading album…", accent);
         } else {
-            controls::empty_box(ui, "Album could not be loaded.", tokens);
+            home::empty_panel(ui, "Album could not be loaded.");
         }
         return;
     };
@@ -193,102 +232,132 @@ pub fn draw_album(
         .map(|i| i.url.clone())
         .unwrap_or_default();
 
-    ui.horizontal(|ui| {
-        controls::cover_box(ui, covers, &cover_url, vec2(176.0, 176.0), 10, tokens);
-        ui.add_space(18.0);
-        ui.vertical(|ui| {
-            let kind = title_case(&album.album_type);
-            ui.label(fonts::rich_semibold(kind, 12.0, tokens.text_muted));
-            ui.label(fonts::rich_bold(&album.name, 28.0, tokens.text));
-            ui.horizontal_wrapped(|ui| {
-                for (i, artist) in album.artists.iter().enumerate() {
-                    if i > 0 {
-                        ui.label(fonts::rich_regular(",", 13.0, tokens.text_muted));
-                    }
-                    if !artist.id.is_empty() {
-                        if controls::link_label(ui, &artist.name, tokens.text, 13.5).clicked() {
-                            state.loading_detail = true;
-                            state.navigate(Route::Artist(artist.id.clone()));
-                            reqs.push(UiRequest::LoadArtist(artist.id.clone()));
-                        }
-                    } else {
-                        ui.label(fonts::rich_regular(&artist.name, 13.5, tokens.text));
-                    }
+    hero_header(ui, covers, &cover_url, false, accent, |ui| {
+        ui.label(fonts::rich_semibold(
+            album.album_type.to_uppercase(),
+            11.5,
+            theme::text_dim(),
+        ));
+        ui.label(fonts::rich_bold(&album.name, 30.0, theme::text()));
+        ui.horizontal_wrapped(|ui| {
+            for (i, artist) in album.artists.iter().enumerate() {
+                if i > 0 {
+                    ui.label(fonts::rich_regular(",", 13.5, theme::text_dim()));
                 }
-            });
-            ui.label(fonts::rich_regular(
-                format!(
-                    "{} · {} tracks{}",
-                    album.release_date,
-                    album.total_tracks,
-                    album
-                        .label
-                        .as_deref()
-                        .map(|l| format!(" · {l}"))
-                        .unwrap_or_default()
-                ),
-                12.5,
-                tokens.text_faint,
-            ));
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if controls::primary_btn(ui, "Play Album", tokens).clicked() {
-                    reqs.push(UiRequest::PlayUri(album.uri.clone()));
-                }
-                let save_lbl = if state.album_saved {
-                    "Saved to Library"
+                if !artist.id.is_empty() {
+                    if widgets::link_label(ui, &artist.name, theme::text(), 14.0).clicked() {
+                        state.loading_detail = true;
+                        state.navigate(Route::Artist(artist.id.clone()));
+                        reqs.push(UiRequest::LoadArtist(artist.id.clone()));
+                    }
                 } else {
-                    "Save Album"
-                };
-                if controls::secondary_btn(ui, save_lbl, tokens).clicked() {
-                    reqs.push(UiRequest::ToggleSaveAlbum(album.id.clone()));
+                    ui.label(fonts::rich_regular(&artist.name, 14.0, theme::text()));
                 }
-            });
+            }
+        });
+        ui.label(fonts::rich_regular(
+            format!(
+                "{} · {} tracks{}",
+                album.release_date,
+                album.total_tracks,
+                album
+                    .label
+                    .as_deref()
+                    .map(|l| format!(" · {l}"))
+                    .unwrap_or_default()
+            ),
+            12.5,
+            theme::text_faint(),
+        ));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if widgets::primary_btn(ui, "Play Album", accent).clicked() {
+                reqs.push(UiRequest::PlayUri(album.uri.clone()));
+            }
+            let save_lbl = if state.album_saved {
+                "Saved to Library"
+            } else {
+                "Save Album"
+            };
+            if widgets::secondary_btn(ui, save_lbl).clicked() {
+                reqs.push(UiRequest::ToggleSaveAlbum(album.id.clone()));
+            }
         });
     });
 
-    ui.add_space(14.0);
-    ui.separator();
-    ui.add_space(8.0);
+    ui.add_space(18.0);
+    let Some(ref paging) = album.tracks else {
+        home::empty_panel(ui, "No track listing available.");
+        return;
+    };
 
-    egui::ScrollArea::vertical()
-        .id_salt(("album_detail_scroll", album_id))
-        .show(ui, |ui| {
-            let Some(ref paging) = album.tracks else {
-                controls::empty_box(ui, "No track listing available.", tokens);
-                return;
-            };
-            for (idx, st) in paging.items.iter().enumerate() {
-                let tr = TrackRef {
-                    id: st.id.clone(),
-                    uri: st.uri.clone(),
-                    name: st.name.clone(),
-                    artists: st.artists.iter().map(|a| a.name.clone()).collect(),
-                    artist_ids: st.artists.iter().map(|a| a.id.clone()).collect(),
-                    album_id: album.id.clone(),
-                    album_name: album.name.clone(),
-                    cover_url: cover_url.clone(),
-                    duration_ms: st.duration_ms,
-                    explicit: st.explicit,
-                    source: if st.is_local {
-                        TrackSource::Local(PathBuf::new())
-                    } else {
-                        TrackSource::Spotify
-                    },
-                };
-                controls::track_row(ui, idx, &tr, state, covers, tokens, reqs, None);
-                ui.add_space(4.0);
-            }
-        });
+    let current_uri = state
+        .app
+        .playback
+        .current_track
+        .as_ref()
+        .map(|t| t.uri.clone())
+        .unwrap_or_default();
+    let width = ui.available_width();
+
+    for (idx, st) in paging.items.iter().enumerate() {
+        let tr = TrackRef {
+            id: st.id.clone(),
+            uri: st.uri.clone(),
+            name: st.name.clone(),
+            artists: st.artists.iter().map(|a| a.name.clone()).collect(),
+            artist_ids: st.artists.iter().map(|a| a.id.clone()).collect(),
+            album_id: album.id.clone(),
+            album_name: album.name.clone(),
+            cover_url: cover_url.clone(),
+            duration_ms: st.duration_ms,
+            explicit: st.explicit,
+            source: if st.is_local {
+                TrackSource::Local(PathBuf::new())
+            } else {
+                TrackSource::Spotify
+            },
+        };
+        let is_saved = !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id);
+        let row = widgets::track_row(
+            ui,
+            covers,
+            ("alb_tr", &album.id, idx, &tr.uri),
+            width,
+            Some(idx),
+            &tr.cover_url,
+            &tr.name,
+            &tr.artist_line(),
+            None,
+            tr.duration_ms,
+            tr.uri == current_uri,
+            is_saved,
+            accent,
+            true,
+        );
+        if row.play {
+            reqs.push(UiRequest::PlayUri(tr.uri.clone()));
+        } else if row.toggle_save && !tr.id.is_empty() {
+            reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
+        } else if row.artist_clicked
+            && let Some(aid) = tr.artist_ids.first().filter(|s| !s.is_empty())
+        {
+            state.loading_detail = true;
+            state.navigate(Route::Artist(aid.clone()));
+            reqs.push(UiRequest::LoadArtist(aid.clone()));
+        } else if row.menu {
+            state.add_to_playlist_uri = Some(tr.uri.clone());
+        }
+    }
 }
 
 pub fn draw_artist(
-    ui: &mut egui::Ui,
+    ui: &mut Ui,
     artist_id: &str,
     state: &mut UiState,
     covers: &mut CoverCache,
-    tokens: &ThemeTokens,
+    accent: Color32,
     reqs: &mut Vec<UiRequest>,
 ) {
     let Some(detail) = state
@@ -297,44 +366,33 @@ pub fn draw_artist(
         .filter(|d| d.artist.id == artist_id)
     else {
         if state.loading_detail {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(fonts::rich_regular(
-                    "Loading artist…",
-                    13.0,
-                    tokens.text_muted,
-                ));
-            });
+            loading_row(ui, "Loading artist…", accent);
         } else {
-            controls::empty_box(ui, "Artist could not be loaded.", tokens);
+            home::empty_panel(ui, "Artist could not be loaded.");
         }
         return;
     };
 
-    ui.horizontal(|ui| {
-        controls::cover_box(
-            ui,
-            covers,
-            &detail.artist.image_url,
-            vec2(168.0, 168.0),
-            84,
-            tokens,
-        );
-        ui.add_space(18.0);
-        ui.vertical(|ui| {
-            ui.label(fonts::rich_semibold("Artist", 12.0, tokens.text_muted));
-            ui.label(fonts::rich_bold(&detail.artist.name, 30.0, tokens.text));
+    hero_header(
+        ui,
+        covers,
+        &detail.artist.image_url,
+        true,
+        accent,
+        |ui| {
+            ui.label(fonts::rich_semibold("ARTIST", 11.5, theme::text_dim()));
+            ui.label(fonts::rich_bold(&detail.artist.name, 32.0, theme::text()));
             if !detail.artist.genres.is_empty() {
                 ui.label(fonts::rich_regular(
                     detail.artist.genres.join(" · "),
-                    12.5,
-                    tokens.text_muted,
+                    13.0,
+                    theme::text_dim(),
                 ));
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if controls::primary_btn(ui, "Play Artist", tokens).clicked() {
+                if widgets::primary_btn(ui, "Play Artist", accent).clicked() {
                     reqs.push(UiRequest::PlayUri(detail.artist.uri.clone()));
                 }
                 let follow_lbl = if detail.following {
@@ -342,50 +400,166 @@ pub fn draw_artist(
                 } else {
                     "Follow"
                 };
-                if controls::secondary_btn(ui, follow_lbl, tokens).clicked() {
+                if widgets::secondary_btn(ui, follow_lbl).clicked() {
                     reqs.push(UiRequest::ToggleFollowArtist(detail.artist.id.clone()));
                 }
-                if controls::secondary_btn(ui, "Artist Radio", tokens).clicked() {
+                if widgets::secondary_btn(ui, "Artist Radio").clicked() {
                     state.radio_seed_input = detail.artist.name.clone();
                     state.loading_radio = true;
                     state.navigate(Route::Discover);
                     reqs.push(UiRequest::LoadArtistRadio(detail.artist.name.clone()));
                 }
             });
-        });
-    });
+        },
+    );
 
-    ui.add_space(16.0);
-    egui::ScrollArea::vertical()
-        .id_salt(("artist_detail_scroll", artist_id))
-        .show(ui, |ui| {
-            controls::section_heading(ui, "Popular Tracks", tokens);
-            if detail.top_tracks.is_empty() {
-                controls::empty_box(ui, "No top tracks found for this artist.", tokens);
-            } else {
-                for (idx, tr) in detail.top_tracks.iter().enumerate() {
-                    controls::track_row(ui, idx, tr, state, covers, tokens, reqs, None);
-                    ui.add_space(4.0);
+    ui.add_space(22.0);
+    widgets::section_heading(ui, "Popular Tracks", None);
+    ui.add_space(8.0);
+
+    let current_uri = state
+        .app
+        .playback
+        .current_track
+        .as_ref()
+        .map(|t| t.uri.clone())
+        .unwrap_or_default();
+    let width = ui.available_width();
+
+    if detail.top_tracks.is_empty() {
+        home::empty_panel(ui, "No top tracks found for this artist.");
+    } else {
+        for (idx, tr) in detail.top_tracks.iter().enumerate() {
+            let is_saved = !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id);
+            let row = widgets::track_row(
+                ui,
+                covers,
+                ("art_tr", &detail.artist.id, idx, &tr.uri),
+                width,
+                Some(idx),
+                &tr.cover_url,
+                &tr.name,
+                &tr.artist_line(),
+                (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
+                tr.duration_ms,
+                tr.uri == current_uri,
+                is_saved,
+                accent,
+                true,
+            );
+            if row.play {
+                reqs.push(UiRequest::PlayUri(tr.uri.clone()));
+            } else if row.toggle_save && !tr.id.is_empty() {
+                reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
+            } else if row.album_clicked && !tr.album_id.is_empty() {
+                state.loading_detail = true;
+                state.navigate(Route::Album(tr.album_id.clone()));
+                reqs.push(UiRequest::LoadAlbum(tr.album_id.clone()));
+            } else if row.menu {
+                state.add_to_playlist_uri = Some(tr.uri.clone());
+            }
+        }
+    }
+
+    ui.add_space(24.0);
+    widgets::section_heading(ui, "Releases", None);
+    ui.add_space(10.0);
+
+    if detail.albums.is_empty() {
+        home::empty_panel(ui, "No releases returned.");
+    } else {
+        let playing_ctx = state.app.playback.context_uri.clone().unwrap_or_default();
+        let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 168.0, 14.0);
+        for chunk in detail.albums.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                for alb in chunk {
+                    let card = widgets::media_card(
+                        ui,
+                        covers,
+                        ("art_alb", &alb.id),
+                        card_w,
+                        &alb.name,
+                        &alb.release_date,
+                        &alb.cover_url,
+                        false,
+                        playing_ctx == alb.uri,
+                        accent,
+                    );
+                    if card.play {
+                        reqs.push(UiRequest::PlayUri(alb.uri.clone()));
+                    } else if card.open {
+                        state.loading_detail = true;
+                        state.navigate(Route::Album(alb.id.clone()));
+                        reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
+                    } else if card.menu {
+                        reqs.push(UiRequest::ToggleSaveAlbum(alb.id.clone()));
+                    }
                 }
-            }
-            ui.add_space(20.0);
-
-            controls::section_heading(ui, "Releases", tokens);
-            if detail.albums.is_empty() {
-                controls::empty_box(ui, "No releases returned.", tokens);
-            } else {
-                controls::card_grid(ui, &detail.albums, 168.0, 240.0, 14.0, |ui, _, album, w| {
-                    controls::album_card(ui, album, w, state, covers, tokens, reqs);
-                });
-            }
-            ui.add_space(16.0);
-        });
+            });
+            ui.add_space(14.0);
+        }
+    }
 }
 
-fn title_case(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
+fn hero_header(
+    ui: &mut Ui,
+    covers: &mut CoverCache,
+    art_url: &str,
+    circle: bool,
+    accent: Color32,
+    body: impl FnOnce(&mut Ui),
+) {
+    let gradient_amt = preset::active()
+        .app
+        .header_gradient
+        .map_or(0.08, |[a, b]| a.max(b));
+    let frame = Frame::NONE
+        .fill(theme::with_alpha(accent, gradient_amt.clamp(0.0, 0.25) * 0.45))
+        .corner_radius(CornerRadius::same(theme::panel_radius()))
+        .inner_margin(Margin::same(18));
+
+    frame.show(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            let art_dim = 176.0;
+            let (rect, resp) = ui.allocate_exact_size(vec2(art_dim, art_dim), egui::Sense::hover());
+            let hv = theme::anim_bool(ui.ctx(), resp.id.with("art_h"), resp.hovered(), 0.14);
+            if let Some([y_off, _, a]) = preset::active().app.header_art_shadow {
+                let r = if circle {
+                    CornerRadius::same(255)
+                } else {
+                    CornerRadius::same(theme::card_radius().clamp(0.0, 255.0) as u8)
+                };
+                ui.painter().rect_filled(
+                    rect.translate(vec2(0.0, y_off * 0.4)).expand(2.0),
+                    r,
+                    theme::shade(a * 0.45),
+                );
+            }
+            let art_rect = Rect::from_min_size(pos2(rect.left(), rect.top()), vec2(art_dim, art_dim));
+            widgets::paint_cover(
+                ui,
+                covers,
+                art_url,
+                art_rect,
+                theme::card_radius(),
+                circle,
+                hv,
+                (preset::active().app.header_art_hover - 1.0).max(0.0),
+                0.0,
+                Color32::WHITE,
+            );
+            ui.add_space(20.0);
+            ui.vertical(body);
+        });
+    });
+}
+
+fn loading_row(ui: &mut Ui, msg: &str, accent: Color32) {
+    ui.horizontal(|ui| {
+        let r = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover()).0;
+        widgets::paint_loader(ui, r.center(), 8.0, accent);
+        ui.add_space(6.0);
+        ui.label(fonts::rich_regular(msg, 13.5, theme::text_dim()));
+    });
 }

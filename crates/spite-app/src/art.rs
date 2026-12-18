@@ -10,6 +10,39 @@ pub struct ProcessedArt {
     pub rgba_64x64: Vec<u8>,
     /// Perceptually lifted accent color suitable for dark UI controls and text.
     pub accent: Color32,
+    /// Mean luminance of the cover in 0..=1.
+    pub brightness: f32,
+}
+
+const READABLE_KNEE: f32 = 0.2;
+const READABLE_CAP: f32 = 0.3;
+
+pub fn idle() -> ProcessedArt {
+    let n = BACKDROP_SIZE as usize;
+    let mut rgba = Vec::with_capacity(n * n * 4);
+    for y in 0..n {
+        for x in 0..n {
+            let (fx, fy) = (x as f32 / n as f32, y as f32 / n as f32);
+            let r = 24.0 + 48.0 * (1.0 - fy) * fx;
+            let g = 28.0 + 44.0 * fy;
+            let b = 34.0 + 52.0 * fy * (1.0 - fx);
+            rgba.extend_from_slice(&[r as u8, g as u8, b as u8, 255]);
+        }
+    }
+    ProcessedArt {
+        rgba_64x64: rgba,
+        accent: Color32::from_rgb(30, 215, 96),
+        brightness: 0.14,
+    }
+}
+
+pub fn readable_dim(shown: f32) -> f32 {
+    if !shown.is_finite() || shown <= READABLE_KNEE {
+        return 1.0;
+    }
+    let room = READABLE_CAP - READABLE_KNEE;
+    let eased = READABLE_KNEE + room * (1.0 - (-(shown - READABLE_KNEE) / room).exp());
+    eased / shown
 }
 
 /// Extracts a legible accent color and generates a 64x64 smoothed backdrop texture from RGBA8 cover bytes.
@@ -20,6 +53,7 @@ pub fn process_cover_rgba(width: u32, height: u32, rgba: &[u8]) -> ProcessedArt 
         return ProcessedArt {
             rgba_64x64: vec![0; total * 4],
             accent: Color32::from_rgb(148, 152, 164),
+            brightness: 0.0,
         };
     }
 
@@ -64,11 +98,13 @@ pub fn process_cover_rgba(width: u32, height: u32, rgba: &[u8]) -> ProcessedArt 
     let mut bin_rgb = [[0.0_f32; 3]; BINS];
     let mut total_vivid_weight = 0.0_f32;
 
+    let mut total_luma = 0.0_f32;
     for px in small.chunks_exact(4) {
         let r = px[0] / 255.0;
         let g = px[1] / 255.0;
         let b = px[2] / 255.0;
         let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        total_luma += luma;
 
         let max_c = r.max(g).max(b);
         let min_c = r.min(g).min(b);
@@ -163,9 +199,11 @@ pub fn process_cover_rgba(width: u32, height: u32, rgba: &[u8]) -> ProcessedArt 
         out.push(ch.clamp(0.0, 255.0).round() as u8);
     }
 
+    let brightness = (total_luma / total.max(1) as f32).clamp(0.0, 1.0);
     ProcessedArt {
         rgba_64x64: out,
         accent,
+        brightness,
     }
 }
 

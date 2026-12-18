@@ -7,7 +7,7 @@ use spite_core::{AlbumSummary, PlaylistSummary, TrackRef};
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
 use crate::fonts;
-use crate::state::{Route, UiState};
+use crate::state::{ContextMenuTarget, Route, UiState};
 use crate::theme;
 use crate::views::{arrive, widgets};
 
@@ -83,6 +83,11 @@ pub fn draw(
         .as_ref()
         .map(|t| t.uri.clone())
         .unwrap_or_default();
+    let filter = if state.page_filter_open {
+        state.page_filter_query.trim().to_owned()
+    } else {
+        String::new()
+    };
 
     // Section 0: Quick Playlists shelf
     let a0 = arrive::step(ui, entered, now, 0);
@@ -121,7 +126,15 @@ pub fn draw(
                             state.navigate(Route::Playlist(pl.id.clone()));
                             reqs.push(UiRequest::LoadPlaylist(pl.id.clone()));
                         } else if card.menu {
-                            toggle_pin(state, &pl.id, reqs);
+                            let pos = card
+                                .menu_pos
+                                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                                .unwrap_or(ui.cursor().min);
+                            state.open_context_menu(
+                                ui.ctx(),
+                                pos,
+                                ContextMenuTarget::Playlist(pl.clone()),
+                            );
                         }
                     }
                 },
@@ -143,7 +156,27 @@ pub fn draw(
         if recent.is_empty() {
             empty_panel(ui, "No recently played tracks yet.");
         } else {
-            draw_track_columns(ui, &recent, 8, "home_recent", &current_uri, state, covers, accent, reqs);
+            let filtered: Vec<TrackRef> = recent
+                .into_iter()
+                .filter(|t| {
+                    widgets::matches_filter(&filter, &[&t.name, &t.artist_line(), &t.album_name])
+                })
+                .collect();
+            if filtered.is_empty() {
+                empty_panel(ui, &format!("No Quick Picks match \"{filter}\"."));
+            } else {
+                draw_track_columns(
+                    ui,
+                    &filtered,
+                    8,
+                    "home_recent",
+                    &current_uri,
+                    state,
+                    covers,
+                    accent,
+                    reqs,
+                );
+            }
         }
     }
     ui.add_space(24.0);
@@ -170,7 +203,27 @@ pub fn draw(
         if top_tracks.is_empty() {
             empty_panel(ui, "No top tracks returned for this range.");
         } else {
-            draw_track_columns(ui, &top_tracks, 10, "home_top", &current_uri, state, covers, accent, reqs);
+            let filtered: Vec<TrackRef> = top_tracks
+                .into_iter()
+                .filter(|t| {
+                    widgets::matches_filter(&filter, &[&t.name, &t.artist_line(), &t.album_name])
+                })
+                .collect();
+            if filtered.is_empty() {
+                empty_panel(ui, &format!("No Top Tracks match \"{filter}\"."));
+            } else {
+                draw_track_columns(
+                    ui,
+                    &filtered,
+                    10,
+                    "home_top",
+                    &current_uri,
+                    state,
+                    covers,
+                    accent,
+                    reqs,
+                );
+            }
         }
     }
     ui.add_space(24.0);
@@ -208,7 +261,15 @@ pub fn draw(
                             state.navigate(Route::Album(alb.id.clone()));
                             reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
                         } else if card.menu {
-                            reqs.push(UiRequest::ToggleSaveAlbum(alb.id.clone()));
+                            let pos = card
+                                .menu_pos
+                                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                                .unwrap_or(ui.cursor().min);
+                            state.open_context_menu(
+                                ui.ctx(),
+                                pos,
+                                ContextMenuTarget::Album(alb.clone()),
+                            );
                         }
                     }
                 },
@@ -248,6 +309,16 @@ pub fn draw(
                         state.loading_detail = true;
                         state.navigate(Route::Artist(artist.id.clone()));
                         reqs.push(UiRequest::LoadArtist(artist.id.clone()));
+                    } else if card.menu {
+                        let pos = card
+                            .menu_pos
+                            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                            .unwrap_or(ui.cursor().min);
+                        state.open_context_menu(
+                            ui.ctx(),
+                            pos,
+                            ContextMenuTarget::Artist(artist.clone()),
+                        );
                     }
                 }
             },
@@ -354,21 +425,19 @@ fn handle_track_row(
         state.navigate(Route::Album(tr.album_id.clone()));
         reqs.push(UiRequest::LoadAlbum(tr.album_id.clone()));
     } else if row.menu {
-        state.add_to_playlist_uri = Some(tr.uri.clone());
+        let pos = row
+            .menu_pos
+            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+            .unwrap_or(row.rect.center());
+        state.open_context_menu(
+            ui.ctx(),
+            pos,
+            ContextMenuTarget::Track {
+                track: tr.clone(),
+                playlist_ctx: None,
+            },
+        );
     }
-}
-
-fn toggle_pin(state: &mut UiState, playlist_id: &str, reqs: &mut Vec<UiRequest>) {
-    let mut pinned = state.app.settings.pinned_playlists.clone();
-    if let Some(pos) = pinned.iter().position(|id| id == playlist_id) {
-        pinned.remove(pos);
-        state.set_toast("Unpinned playlist from sidebar.");
-    } else {
-        pinned.push(playlist_id.to_owned());
-        state.set_toast("Pinned playlist to sidebar.");
-    }
-    state.app.settings.pinned_playlists = pinned.clone();
-    reqs.push(UiRequest::SetPinnedPlaylists(pinned));
 }
 
 pub fn empty_panel(ui: &mut Ui, message: &str) {

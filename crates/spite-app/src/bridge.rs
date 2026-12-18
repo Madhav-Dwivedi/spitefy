@@ -93,6 +93,13 @@ pub enum UiRequest {
         track_uri: String,
         snapshot_id: Option<String>,
     },
+    ReorderPlaylistItems {
+        playlist_id: String,
+        range_start: u32,
+        insert_before: u32,
+        range_length: u32,
+        snapshot_id: Option<String>,
+    },
     ToggleSaveTrack(String),
     ToggleSaveAlbum(String),
     ToggleFollowArtist(String),
@@ -654,6 +661,35 @@ async fn handle_request(
             }
             Err(err) => {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::ReorderPlaylistItems {
+            playlist_id,
+            range_start,
+            insert_before,
+            range_length,
+            snapshot_id,
+        } => match engine
+            .reorder_playlist_items(
+                &playlist_id,
+                range_start,
+                insert_before,
+                range_length,
+                snapshot_id.as_deref(),
+            )
+            .await
+        {
+            Ok(_) => {
+                let _ = tx.send(UiResponse::PlaylistMutated {
+                    playlist_id,
+                    msg: "Reordered playlist tracks.".to_owned(),
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+                if let Ok(pl) = engine.load_playlist(&playlist_id).await {
+                    let _ = tx.send(UiResponse::PlaylistLoaded(Box::new(pl)));
+                }
             }
         },
         UiRequest::ToggleSaveTrack(id) => match engine.toggle_save_track(&id).await {

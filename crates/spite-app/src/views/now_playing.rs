@@ -14,7 +14,7 @@ use crate::covers::CoverCache;
 use crate::fonts::{self, icon};
 use crate::preset::{self, BgMode, Layout as CoverLayout, PageBg, Shape};
 use crate::shader::{Background, Params};
-use crate::state::{NowPlayingTab, Route, UiState};
+use crate::state::{ContextMenuTarget, NowPlayingTab, Route, SettingsCategory, UiState};
 use crate::theme;
 
 use super::{karaoke::{self, KaraokeState}, titlebar, widgets};
@@ -246,9 +246,8 @@ pub fn draw(
             ui.add_space(r_gap);
             // Compact preset pill button opens Settings › Appearance directly
             if stage_btn(ui, Some(icon::SPARKLES), &p.name, false).clicked() {
-                state.now_playing_open = false;
-                state.settings_tab = crate::state::SettingsCategory::Appearance;
-                state.navigate(Route::Settings);
+                state.settings_tab = SettingsCategory::Appearance;
+                state.settings_overlay_open = true;
             }
         });
     });
@@ -549,7 +548,18 @@ fn draw_stage_queue(
                 } else if row.toggle_save && !track.id.is_empty() {
                     reqs.push(UiRequest::ToggleSaveTrack(track.id.clone()));
                 } else if row.menu {
-                    state.add_to_playlist_uri = Some(track.uri.clone());
+                    let pos = row
+                        .menu_pos
+                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        .unwrap_or(row.rect.center());
+                    state.open_context_menu(
+                        ui.ctx(),
+                        pos,
+                        ContextMenuTarget::Track {
+                            track: spite_core::TrackRef::from_api_track(track),
+                            playlist_ctx: None,
+                        },
+                    );
                 }
             }
         });

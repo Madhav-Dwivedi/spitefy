@@ -584,6 +584,21 @@ fn draw_right_actions(
 ) {
     ui.spacing_mut().item_spacing.x = 4.0;
 
+    // Mini Player toggle
+    if widgets::ghost_icon_btn_colored(
+        ui,
+        icon::MAXIMIZE_2,
+        15.0,
+        30.0,
+        if state.mini_player { accent } else { theme::text_dim() },
+        theme::text(),
+        "Mini Player (Ctrl+M)",
+    )
+    .clicked()
+    {
+        super::mini_player::toggle(ui.ctx(), state);
+    }
+
     // Expand / Collapse Now Playing stage
     let np_glyph = if state.now_playing_open {
         icon::SHRINK
@@ -610,15 +625,26 @@ fn draw_right_actions(
     // Volume slider + mute toggle
     if !preset::active().chrome.hide_volume {
         let vol = state.app.playback.volume;
-        let mut vol_f = vol as f32;
         let (sl_rect, sl_resp) = ui.allocate_exact_size(vec2(76.0, 20.0), Sense::click_and_drag());
-        if sl_resp.dragged() || sl_resp.clicked() {
-            if let Some(pos) = sl_resp.interact_pointer_pos() {
+        let drag_id = sl_resp.id.with("drag_v");
+        let mut vol_f = if sl_resp.dragged() || sl_resp.drag_stopped() {
+            ui.data(|d| d.get_temp::<f32>(drag_id)).unwrap_or(vol as f32)
+        } else {
+            vol as f32
+        };
+        if sl_resp.dragged() || sl_resp.clicked() || sl_resp.drag_stopped() {
+            if let Some(pos) = sl_resp
+                .interact_pointer_pos()
+                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+            {
                 let f = ((pos.x - sl_rect.left()) / sl_rect.width().max(1.0)).clamp(0.0, 1.0);
                 vol_f = f * 100.0;
-                if sl_resp.clicked() || sl_resp.drag_stopped() {
-                    reqs.push(UiRequest::SetVolume(vol_f.round() as u8));
-                }
+            }
+            if sl_resp.clicked() || sl_resp.drag_stopped() {
+                reqs.push(UiRequest::SetVolume(vol_f.round() as u8));
+                ui.data_mut(|d| d.remove_temp::<f32>(drag_id));
+            } else if sl_resp.dragged() {
+                ui.data_mut(|d| d.insert_temp(drag_id, vol_f));
             }
         }
         if ui.is_rect_visible(sl_rect) {

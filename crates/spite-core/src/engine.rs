@@ -679,6 +679,27 @@ impl AppEngine {
         Ok(resp.snapshot_id)
     }
 
+    pub async fn reorder_playlist_items(
+        &self,
+        playlist_id: &str,
+        range_start: u32,
+        insert_before: u32,
+        range_length: u32,
+        snapshot_id: Option<&str>,
+    ) -> Result<String, AppError> {
+        let resp = self
+            .api
+            .reorder_playlist_items(
+                playlist_id,
+                range_start,
+                insert_before,
+                range_length,
+                snapshot_id,
+            )
+            .await?;
+        Ok(resp.snapshot_id)
+    }
+
     pub async fn toggle_save_track(&self, track_id: &str) -> Result<bool, AppError> {
         let saved = self
             .api

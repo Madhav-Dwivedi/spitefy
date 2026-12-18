@@ -1,12 +1,40 @@
 use std::collections::{HashMap, HashSet};
 
-use egui::Color32;
+use egui::{Color32, Pos2, Vec2};
 use spite_api::{Album, ConnectQueue, Playlist, TimeRange};
 use spite_core::{
-    AppState, ArtistDetail, DiscoverFeed, HomeDashboard, LibraryOverview, SearchBundle,
+    AlbumSummary, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HomeDashboard,
+    LibraryOverview, PlaylistSummary, SearchBundle, TrackRef,
 };
 use spite_discovery::ArtistRadioResult;
 use spite_lyrics::Lyrics;
+
+#[derive(Clone, Debug)]
+pub enum ContextMenuTarget {
+    Track {
+        track: TrackRef,
+        /// `(playlist_id, snapshot_id)` when opened from inside a playlist detail view.
+        playlist_ctx: Option<(String, Option<String>)>,
+    },
+    Playlist(PlaylistSummary),
+    Album(AlbumSummary),
+    Artist(ArtistSummary),
+}
+
+#[derive(Clone, Debug)]
+pub struct ContextMenuState {
+    pub pos: Pos2,
+    pub target: ContextMenuTarget,
+    pub opened_pass: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaylistDrag {
+    pub playlist_id: String,
+    pub from_idx: usize,
+    pub track_name: String,
+    pub snapshot_id: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -150,6 +178,23 @@ pub struct UiState {
     pub add_to_playlist_uri: Option<String>,
     pub focus_search_box: bool,
 
+    pub mini_player: bool,
+    pub mini_always_on_top: bool,
+    pub saved_window_size: Option<Vec2>,
+
+    pub command_palette_open: bool,
+    pub command_palette_query: String,
+    pub command_palette_selected: usize,
+    pub command_palette_focus: bool,
+
+    pub page_filter_open: bool,
+    pub page_filter_query: String,
+    pub page_filter_focus: bool,
+
+    pub settings_overlay_open: bool,
+    pub context_menu: Option<ContextMenuState>,
+    pub playlist_drag: Option<PlaylistDrag>,
+
     pub loading_home: bool,
     pub loading_discover: bool,
     pub loading_radio: bool,
@@ -243,6 +288,19 @@ impl UiState {
             edit_playlist_public: false,
             add_to_playlist_uri: None,
             focus_search_box: false,
+            mini_player: false,
+            mini_always_on_top: true,
+            saved_window_size: None,
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            command_palette_selected: 0,
+            command_palette_focus: false,
+            page_filter_open: false,
+            page_filter_query: String::new(),
+            page_filter_focus: false,
+            settings_overlay_open: false,
+            context_menu: None,
+            playlist_drag: None,
             loading_home: false,
             loading_discover: false,
             loading_radio: false,
@@ -266,6 +324,7 @@ impl UiState {
         self.forward_stack.clear();
         self.page_changed_secs = self.last_frame;
         self.page_scrolled = 0.0;
+        self.reset_page_transient();
     }
 
     pub fn go_back(&mut self) -> bool {
@@ -274,6 +333,7 @@ impl UiState {
             self.forward_stack.push(cur);
             self.page_changed_secs = self.last_frame;
             self.page_scrolled = 0.0;
+            self.reset_page_transient();
             true
         } else {
             false
@@ -286,10 +346,32 @@ impl UiState {
             self.back_stack.push(cur);
             self.page_changed_secs = self.last_frame;
             self.page_scrolled = 0.0;
+            self.reset_page_transient();
             true
         } else {
             false
         }
+    }
+
+    fn reset_page_transient(&mut self) {
+        self.page_filter_open = false;
+        self.page_filter_query.clear();
+        self.page_filter_focus = false;
+        self.context_menu = None;
+        self.playlist_drag = None;
+    }
+
+    pub fn open_context_menu(
+        &mut self,
+        ctx: &egui::Context,
+        pos: Pos2,
+        target: ContextMenuTarget,
+    ) {
+        self.context_menu = Some(ContextMenuState {
+            pos,
+            target,
+            opened_pass: ctx.cumulative_pass_nr(),
+        });
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {

@@ -1,0 +1,368 @@
+//! Frosted right-click / 3-dot overflow context menu for tracks, playlists, albums, and artists.
+
+use egui::{
+    Color32, CornerRadius, CursorIcon, Id, Margin, Order, Rect, Sense, Stroke, Ui, pos2, vec2,
+};
+
+use crate::bridge::UiRequest;
+use crate::fonts::{self, icon};
+use crate::preset;
+use crate::shader;
+use crate::state::{ContextMenuTarget, Route, UiState};
+use crate::theme;
+use crate::views::widgets;
+
+const MENU_W: f32 = 228.0;
+
+pub fn draw(
+    ctx: &egui::Context,
+    state: &mut UiState,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let Some(menu) = state.context_menu.clone() else {
+        return;
+    };
+
+    let screen = ctx.content_rect();
+    let est_h = match &menu.target {
+        ContextMenuTarget::Track { playlist_ctx, .. } => {
+            if playlist_ctx.is_some() { 290.0 } else { 250.0 }
+        }
+        ContextMenuTarget::Playlist(_) => 156.0,
+        ContextMenuTarget::Album(_) => 156.0,
+        ContextMenuTarget::Artist(_) => 192.0,
+    };
+
+    let min_pos = screen.min + vec2(8.0, 8.0);
+    let max_pos = pos2(
+        (screen.right() - MENU_W - 8.0).max(min_pos.x),
+        (screen.bottom() - est_h - 8.0).max(min_pos.y),
+    );
+    let clamped_pos = pos2(
+        menu.pos.x.clamp(min_pos.x, max_pos.x),
+        menu.pos.y.clamp(min_pos.y, max_pos.y),
+    );
+
+    let mut close = false;
+    let app = &preset::active().app;
+
+    let area_resp = egui::Area::new(Id::unique("spite_context_menu"))
+        .order(Order::Foreground)
+        .fixed_pos(clamped_pos)
+        .show(ctx, |ui| {
+            let est_rect = Rect::from_min_size(clamped_pos, vec2(MENU_W, est_h));
+            if let Some(glass) = app.glass.menu
+                && shader::glass_ready()
+            {
+                shader::frost(
+                    ui.painter(),
+                    est_rect,
+                    shader::Frost {
+                        look: glass,
+                        radius: f32::from(theme::menu_radius()),
+                        opacity: 1.0,
+                        fade: 0.0,
+                    },
+                );
+            }
+
+            let frame = widgets::popover_frame(&ctx.global_style()).inner_margin(Margin::same(6));
+            frame.show(ui, |ui| {
+                let row_w = MENU_W - 14.0;
+                ui.set_width(row_w);
+                ui.spacing_mut().item_spacing.y = 2.0;
+
+                match &menu.target {
+                    ContextMenuTarget::Track {
+                        track,
+                        playlist_ctx,
+                    } => {
+                        if menu_item(ui, row_w, icon::PLAY, "Play Now", false, accent).clicked() {
+                            reqs.push(UiRequest::PlayUri(track.uri.clone()));
+                            close = true;
+                        }
+                        if menu_item(ui, row_w, icon::LIST_PLUS, "Add to Queue", false, accent)
+                            .clicked()
+                        {
+                            reqs.push(UiRequest::AddToQueue(track.uri.clone()));
+                            close = true;
+                        }
+                        if !track.id.is_empty() {
+                            let saved = state.saved_track_ids.contains(&track.id);
+                            let lbl = if saved {
+                                "Remove from Liked Songs"
+                            } else {
+                                "Save to Liked Songs"
+                            };
+                            if menu_item(ui, row_w, icon::HEART, lbl, false, accent).clicked() {
+                                reqs.push(UiRequest::ToggleSaveTrack(track.id.clone()));
+                                close = true;
+                            }
+                        }
+                        if menu_item(ui, row_w, icon::PLUS, "Add to Playlist…", false, accent)
+                            .clicked()
+                        {
+                            state.add_to_playlist_uri = Some(track.uri.clone());
+                            close = true;
+                        }
+
+                        if let Some((pl_id, snap)) = playlist_ctx {
+                            menu_divider(ui, row_w);
+                            if menu_item(
+                                ui,
+                                row_w,
+                                icon::TRASH_2,
+                                "Remove from Playlist",
+                                true,
+                                accent,
+                            )
+                            .clicked()
+                            {
+                                reqs.push(UiRequest::RemoveFromPlaylist {
+                                    playlist_id: pl_id.clone(),
+                                    track_uri: track.uri.clone(),
+                                    snapshot_id: snap.clone(),
+                                });
+                                close = true;
+                            }
+                        }
+
+                        menu_divider(ui, row_w);
+                        if let Some(aid) = track.artist_ids.first().filter(|s| !s.is_empty())
+                            && menu_item(ui, row_w, icon::USER, "Go to Artist", false, accent)
+                                .clicked()
+                        {
+                            state.now_playing_open = false;
+                            state.loading_detail = true;
+                            state.navigate(Route::Artist(aid.clone()));
+                            reqs.push(UiRequest::LoadArtist(aid.clone()));
+                            close = true;
+                        }
+                        if !track.album_id.is_empty()
+                            && menu_item(ui, row_w, icon::DISC_3, "Go to Album", false, accent)
+                                .clicked()
+                        {
+                            state.now_playing_open = false;
+                            state.loading_detail = true;
+                            state.navigate(Route::Album(track.album_id.clone()));
+                            reqs.push(UiRequest::LoadAlbum(track.album_id.clone()));
+                            close = true;
+                        }
+                        if menu_item(ui, row_w, icon::LINK, "Copy Spotify Link", false, accent)
+                            .clicked()
+                        {
+                            let link = if !track.id.is_empty() {
+                                format!("https://open.spotify.com/track/{}", track.id)
+                            } else {
+                                track.uri.clone()
+                            };
+                            ctx.copy_text(link);
+                            state.set_toast("Copied Spotify link.");
+                            close = true;
+                        }
+                    }
+                    ContextMenuTarget::Playlist(pl) => {
+                        if menu_item(ui, row_w, icon::PLAY, "Play Playlist", false, accent)
+                            .clicked()
+                        {
+                            reqs.push(UiRequest::PlayUri(pl.uri.clone()));
+                            close = true;
+                        }
+                        if menu_item(ui, row_w, icon::LIST_MUSIC, "Open Playlist", false, accent)
+                            .clicked()
+                        {
+                            state.now_playing_open = false;
+                            state.loading_detail = true;
+                            state.navigate(Route::Playlist(pl.id.clone()));
+                            reqs.push(UiRequest::LoadPlaylist(pl.id.clone()));
+                            close = true;
+                        }
+                        let pinned = state.is_pinned(&pl.id);
+                        let pin_glyph = if pinned { icon::PIN_OFF } else { icon::PIN };
+                        let pin_lbl = if pinned {
+                            "Unpin from Sidebar"
+                        } else {
+                            "Pin to Sidebar"
+                        };
+                        if menu_item(ui, row_w, pin_glyph, pin_lbl, false, accent).clicked() {
+                            let mut next = state.app.settings.pinned_playlists.clone();
+                            if let Some(pos) = next.iter().position(|id| id == &pl.id) {
+                                next.remove(pos);
+                                state.set_toast("Unpinned playlist from sidebar.");
+                            } else {
+                                next.push(pl.id.clone());
+                                state.set_toast("Pinned playlist to sidebar.");
+                            }
+                            state.app.settings.pinned_playlists = next.clone();
+                            reqs.push(UiRequest::SetPinnedPlaylists(next));
+                            close = true;
+                        }
+                        menu_divider(ui, row_w);
+                        if menu_item(ui, row_w, icon::LINK, "Copy Spotify Link", false, accent)
+                            .clicked()
+                        {
+                            ctx.copy_text(format!("https://open.spotify.com/playlist/{}", pl.id));
+                            state.set_toast("Copied playlist link.");
+                            close = true;
+                        }
+                    }
+                    ContextMenuTarget::Album(alb) => {
+                        if menu_item(ui, row_w, icon::PLAY, "Play Album", false, accent).clicked()
+                        {
+                            reqs.push(UiRequest::PlayUri(alb.uri.clone()));
+                            close = true;
+                        }
+                        if menu_item(ui, row_w, icon::DISC_3, "Open Album", false, accent)
+                            .clicked()
+                        {
+                            state.now_playing_open = false;
+                            state.loading_detail = true;
+                            state.navigate(Route::Album(alb.id.clone()));
+                            reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
+                            close = true;
+                        }
+                        if menu_item(ui, row_w, icon::HEART, "Toggle Save Album", false, accent)
+                            .clicked()
+                        {
+                            reqs.push(UiRequest::ToggleSaveAlbum(alb.id.clone()));
+                            close = true;
+                        }
+                        menu_divider(ui, row_w);
+                        if menu_item(ui, row_w, icon::LINK, "Copy Spotify Link", false, accent)
+                            .clicked()
+                        {
+                            ctx.copy_text(format!("https://open.spotify.com/album/{}", alb.id));
+                            state.set_toast("Copied album link.");
+                            close = true;
+                        }
+                    }
+                    ContextMenuTarget::Artist(art) => {
+                        if menu_item(ui, row_w, icon::PLAY, "Play Artist", false, accent)
+                            .clicked()
+                        {
+                            reqs.push(UiRequest::PlayUri(art.uri.clone()));
+                            close = true;
+                        }
+                        if menu_item(ui, row_w, icon::USER, "Open Artist", false, accent).clicked()
+                        {
+                            state.now_playing_open = false;
+                            state.loading_detail = true;
+                            state.navigate(Route::Artist(art.id.clone()));
+                            reqs.push(UiRequest::LoadArtist(art.id.clone()));
+                            close = true;
+                        }
+                        if menu_item(ui, row_w, icon::RADIO, "Start Artist Radio", false, accent)
+                            .clicked()
+                        {
+                            state.now_playing_open = false;
+                            state.radio_seed_input = art.name.clone();
+                            state.loading_radio = true;
+                            state.navigate(Route::Discover);
+                            reqs.push(UiRequest::LoadArtistRadio(art.name.clone()));
+                            close = true;
+                        }
+                        if menu_item(
+                            ui,
+                            row_w,
+                            icon::USERS,
+                            "Toggle Follow Artist",
+                            false,
+                            accent,
+                        )
+                        .clicked()
+                        {
+                            reqs.push(UiRequest::ToggleFollowArtist(art.id.clone()));
+                            close = true;
+                        }
+                        menu_divider(ui, row_w);
+                        if menu_item(ui, row_w, icon::LINK, "Copy Spotify Link", false, accent)
+                            .clicked()
+                        {
+                            ctx.copy_text(format!("https://open.spotify.com/artist/{}", art.id));
+                            state.set_toast("Copied artist link.");
+                            close = true;
+                        }
+                    }
+                }
+            });
+        });
+
+    let menu_rect = area_resp.response.rect;
+    if !close && ctx.cumulative_pass_nr() > menu.opened_pass {
+        let any_click =
+            ctx.input(|i| i.pointer.primary_clicked() || i.pointer.secondary_clicked());
+        let ptr_pos = ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()));
+        if any_click && ptr_pos.is_none_or(|p| !menu_rect.contains(p)) {
+            close = true;
+        }
+    }
+
+    if close {
+        state.context_menu = None;
+    }
+}
+
+fn menu_item(
+    ui: &mut Ui,
+    width: f32,
+    glyph: char,
+    label: &str,
+    danger: bool,
+    accent: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 31.0), Sense::click());
+    let hv = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.08);
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if hv > 0.01 {
+            let fill = if danger {
+                Color32::from_rgba_unmultiplied(220, 68, 68, (46.0 * hv) as u8)
+            } else {
+                theme::glass(0.11 * hv)
+            };
+            p.rect_filled(rect, CornerRadius::same(6), fill);
+        }
+        let icon_col = if danger && hv > 0.2 {
+            Color32::from_rgb(240, 100, 100)
+        } else if hv > 0.3 {
+            accent
+        } else {
+            theme::text_dim()
+        };
+        let text_col = if danger && hv > 0.2 {
+            Color32::from_rgb(245, 120, 120)
+        } else if hv > 0.2 {
+            theme::text()
+        } else {
+            theme::text_dim()
+        };
+        p.text(
+            pos2(rect.left() + 14.0, rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            glyph.to_string(),
+            fonts::icon_font(14.0),
+            icon_col,
+        );
+        p.text(
+            pos2(rect.left() + 30.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            fonts::regular(13.0),
+            text_col,
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn menu_divider(ui: &mut Ui, width: f32) {
+    let (r, _) = ui.allocate_exact_size(vec2(width, 7.0), Sense::hover());
+    ui.painter().hline(
+        r.left() + 6.0..=r.right() - 6.0,
+        r.center().y,
+        Stroke::new(1.0, theme::glass(0.08)),
+    );
+}

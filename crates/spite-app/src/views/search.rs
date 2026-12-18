@@ -5,7 +5,7 @@ use egui::{Color32, TextEdit, Ui, vec2};
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
 use crate::fonts;
-use crate::state::{Route, UiState};
+use crate::state::{ContextMenuTarget, Route, UiState};
 use crate::theme;
 use crate::views::{home, widgets};
 
@@ -64,11 +64,22 @@ pub fn draw(
         .map(|t| t.uri.clone())
         .unwrap_or_default();
     let playing_ctx = state.app.playback.context_uri.clone().unwrap_or_default();
+    let filter = if state.page_filter_open {
+        state.page_filter_query.trim().to_owned()
+    } else {
+        String::new()
+    };
 
-    if !state.search.tracks.is_empty() {
+    let tracks: Vec<_> = state
+        .search
+        .tracks
+        .iter()
+        .filter(|t| widgets::matches_filter(&filter, &[&t.name, &t.artist_line(), &t.album_name]))
+        .cloned()
+        .collect();
+    if !tracks.is_empty() {
         widgets::section_heading(ui, "Songs", None);
         ui.add_space(8.0);
-        let tracks = state.search.tracks.clone();
         let width = ui.available_width();
         for (idx, tr) in tracks.iter().enumerate() {
             let is_saved = !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id);
@@ -103,14 +114,31 @@ pub fn draw(
                 state.navigate(Route::Album(tr.album_id.clone()));
                 reqs.push(UiRequest::LoadAlbum(tr.album_id.clone()));
             } else if row.menu {
-                state.add_to_playlist_uri = Some(tr.uri.clone());
+                let pos = row
+                    .menu_pos
+                    .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                    .unwrap_or(row.rect.center());
+                state.open_context_menu(
+                    ui.ctx(),
+                    pos,
+                    ContextMenuTarget::Track {
+                        track: tr.clone(),
+                        playlist_ctx: None,
+                    },
+                );
             }
         }
         ui.add_space(24.0);
     }
 
-    if !state.search.artists.is_empty() {
-        let artists = state.search.artists.clone();
+    let artists: Vec<_> = state
+        .search
+        .artists
+        .iter()
+        .filter(|a| widgets::matches_filter(&filter, &[&a.name]))
+        .cloned()
+        .collect();
+    if !artists.is_empty() {
         widgets::horizontal_shelf(ui, "search_artists", "Artists", None, 224.0, |ui| {
             for artist in &artists {
                 let card = widgets::media_card(
@@ -131,14 +159,30 @@ pub fn draw(
                     state.loading_detail = true;
                     state.navigate(Route::Artist(artist.id.clone()));
                     reqs.push(UiRequest::LoadArtist(artist.id.clone()));
+                } else if card.menu {
+                    let pos = card
+                        .menu_pos
+                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        .unwrap_or(ui.cursor().min);
+                    state.open_context_menu(
+                        ui.ctx(),
+                        pos,
+                        ContextMenuTarget::Artist(artist.clone()),
+                    );
                 }
             }
         });
         ui.add_space(24.0);
     }
 
-    if !state.search.albums.is_empty() {
-        let albums = state.search.albums.clone();
+    let albums: Vec<_> = state
+        .search
+        .albums
+        .iter()
+        .filter(|a| widgets::matches_filter(&filter, &[&a.name, &a.artists.join(" ")]))
+        .cloned()
+        .collect();
+    if !albums.is_empty() {
         widgets::horizontal_shelf(ui, "search_albums", "Albums", None, 242.0, |ui| {
             for alb in &albums {
                 let card = widgets::media_card(
@@ -160,15 +204,29 @@ pub fn draw(
                     state.navigate(Route::Album(alb.id.clone()));
                     reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
                 } else if card.menu {
-                    reqs.push(UiRequest::ToggleSaveAlbum(alb.id.clone()));
+                    let pos = card
+                        .menu_pos
+                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        .unwrap_or(ui.cursor().min);
+                    state.open_context_menu(
+                        ui.ctx(),
+                        pos,
+                        ContextMenuTarget::Album(alb.clone()),
+                    );
                 }
             }
         });
         ui.add_space(24.0);
     }
 
-    if !state.search.playlists.is_empty() {
-        let pls = state.search.playlists.clone();
+    let pls: Vec<_> = state
+        .search
+        .playlists
+        .iter()
+        .filter(|p| widgets::matches_filter(&filter, &[&p.name, &p.owner_name]))
+        .cloned()
+        .collect();
+    if !pls.is_empty() {
         widgets::horizontal_shelf(ui, "search_playlists", "Playlists", None, 238.0, |ui| {
             for pl in &pls {
                 let card = widgets::media_card(
@@ -189,6 +247,16 @@ pub fn draw(
                     state.loading_detail = true;
                     state.navigate(Route::Playlist(pl.id.clone()));
                     reqs.push(UiRequest::LoadPlaylist(pl.id.clone()));
+                } else if card.menu {
+                    let pos = card
+                        .menu_pos
+                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        .unwrap_or(ui.cursor().min);
+                    state.open_context_menu(
+                        ui.ctx(),
+                        pos,
+                        ContextMenuTarget::Playlist(pl.clone()),
+                    );
                 }
             }
         });

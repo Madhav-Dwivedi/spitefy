@@ -5,7 +5,7 @@ use egui::{Color32, Ui, vec2};
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
 use crate::fonts;
-use crate::state::{LibraryTab, Route, UiState};
+use crate::state::{ContextMenuTarget, LibraryTab, Route, UiState};
 use crate::theme;
 use crate::views::{arrive, home, widgets};
 
@@ -80,6 +80,11 @@ pub fn draw(
         .as_ref()
         .map(|t| t.uri.clone())
         .unwrap_or_default();
+    let filter = if state.page_filter_open {
+        state.page_filter_query.trim().to_owned()
+    } else {
+        String::new()
+    };
 
     match state.library_tab {
         LibraryTab::Playlists => {
@@ -87,7 +92,17 @@ pub fn draw(
                 home::empty_panel(ui, "No playlists found in your library.");
                 return;
             }
-            let pls = state.library.playlists.clone();
+            let pls: Vec<_> = state
+                .library
+                .playlists
+                .iter()
+                .filter(|p| widgets::matches_filter(&filter, &[&p.name, &p.owner_name]))
+                .cloned()
+                .collect();
+            if pls.is_empty() {
+                home::empty_panel(ui, &format!("No playlists match \"{filter}\"."));
+                return;
+            }
             let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 168.0, 14.0);
             for (row_idx, chunk) in pls.chunks(cols).enumerate() {
                 let _ = arrive::step(ui, entered, now, row_idx);
@@ -119,16 +134,15 @@ pub fn draw(
                             state.navigate(Route::Playlist(pl.id.clone()));
                             reqs.push(UiRequest::LoadPlaylist(pl.id.clone()));
                         } else if card.menu {
-                            let mut next = state.app.settings.pinned_playlists.clone();
-                            if let Some(pos) = next.iter().position(|id| id == &pl.id) {
-                                next.remove(pos);
-                                state.set_toast("Unpinned playlist from sidebar.");
-                            } else {
-                                next.push(pl.id.clone());
-                                state.set_toast("Pinned playlist to sidebar.");
-                            }
-                            state.app.settings.pinned_playlists = next.clone();
-                            reqs.push(UiRequest::SetPinnedPlaylists(next));
+                            let pos = card
+                                .menu_pos
+                                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                                .unwrap_or(ui.cursor().min);
+                            state.open_context_menu(
+                                ui.ctx(),
+                                pos,
+                                ContextMenuTarget::Playlist(pl.clone()),
+                            );
                         }
                     }
                 });
@@ -140,7 +154,19 @@ pub fn draw(
                 home::empty_panel(ui, "No liked songs found.");
                 return;
             }
-            let tracks = state.library.saved_tracks.clone();
+            let tracks: Vec<_> = state
+                .library
+                .saved_tracks
+                .iter()
+                .filter(|t| {
+                    widgets::matches_filter(&filter, &[&t.name, &t.artist_line(), &t.album_name])
+                })
+                .cloned()
+                .collect();
+            if tracks.is_empty() {
+                home::empty_panel(ui, &format!("No liked songs match \"{filter}\"."));
+                return;
+            }
             let width = ui.available_width();
             for (idx, tr) in tracks.iter().enumerate() {
                 let row = widgets::track_row(
@@ -174,7 +200,18 @@ pub fn draw(
                     state.navigate(Route::Album(tr.album_id.clone()));
                     reqs.push(UiRequest::LoadAlbum(tr.album_id.clone()));
                 } else if row.menu {
-                    state.add_to_playlist_uri = Some(tr.uri.clone());
+                    let pos = row
+                        .menu_pos
+                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        .unwrap_or(row.rect.center());
+                    state.open_context_menu(
+                        ui.ctx(),
+                        pos,
+                        ContextMenuTarget::Track {
+                            track: tr.clone(),
+                            playlist_ctx: None,
+                        },
+                    );
                 }
             }
         }
@@ -183,7 +220,17 @@ pub fn draw(
                 home::empty_panel(ui, "No saved albums found.");
                 return;
             }
-            let albums = state.library.saved_albums.clone();
+            let albums: Vec<_> = state
+                .library
+                .saved_albums
+                .iter()
+                .filter(|a| widgets::matches_filter(&filter, &[&a.name, &a.artists.join(" ")]))
+                .cloned()
+                .collect();
+            if albums.is_empty() {
+                home::empty_panel(ui, &format!("No saved albums match \"{filter}\"."));
+                return;
+            }
             let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 168.0, 14.0);
             for chunk in albums.chunks(cols) {
                 ui.horizontal(|ui| {
@@ -208,7 +255,15 @@ pub fn draw(
                             state.navigate(Route::Album(alb.id.clone()));
                             reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
                         } else if card.menu {
-                            reqs.push(UiRequest::ToggleSaveAlbum(alb.id.clone()));
+                            let pos = card
+                                .menu_pos
+                                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                                .unwrap_or(ui.cursor().min);
+                            state.open_context_menu(
+                                ui.ctx(),
+                                pos,
+                                ContextMenuTarget::Album(alb.clone()),
+                            );
                         }
                     }
                 });
@@ -220,7 +275,17 @@ pub fn draw(
                 home::empty_panel(ui, "No followed artists found.");
                 return;
             }
-            let artists = state.library.followed_artists.clone();
+            let artists: Vec<_> = state
+                .library
+                .followed_artists
+                .iter()
+                .filter(|a| widgets::matches_filter(&filter, &[&a.name]))
+                .cloned()
+                .collect();
+            if artists.is_empty() {
+                home::empty_panel(ui, &format!("No followed artists match \"{filter}\"."));
+                return;
+            }
             let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 156.0, 14.0);
             for chunk in artists.chunks(cols) {
                 ui.horizontal(|ui| {
@@ -245,7 +310,15 @@ pub fn draw(
                             state.navigate(Route::Artist(artist.id.clone()));
                             reqs.push(UiRequest::LoadArtist(artist.id.clone()));
                         } else if card.menu {
-                            reqs.push(UiRequest::ToggleFollowArtist(artist.id.clone()));
+                            let pos = card
+                                .menu_pos
+                                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                                .unwrap_or(ui.cursor().min);
+                            state.open_context_menu(
+                                ui.ctx(),
+                                pos,
+                                ContextMenuTarget::Artist(artist.clone()),
+                            );
                         }
                     }
                 });

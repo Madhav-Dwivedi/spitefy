@@ -1,0 +1,327 @@
+//! Compact floating Mini Player mode (Ctrl+M) with always-on-top pin and smooth expand back to full window.
+
+use egui::{
+    Align, Color32, CornerRadius, CursorIcon, Layout, Rect, Sense, Stroke, StrokeKind, Ui,
+    ViewportCommand, WindowLevel, pos2, vec2,
+};
+use spite_core::PlaybackStatus;
+
+use crate::bridge::UiRequest;
+use crate::covers::CoverCache;
+use crate::fonts::{self, icon};
+use crate::shader::Background;
+use crate::state::UiState;
+use crate::theme;
+use crate::views::{now_playing, titlebar, widgets};
+
+pub const MINI_SIZE: egui::Vec2 = vec2(388.0, 156.0);
+pub const MINI_MIN_SIZE: egui::Vec2 = vec2(320.0, 136.0);
+
+pub fn toggle(ctx: &egui::Context, state: &mut UiState) {
+    if !state.mini_player {
+        state.saved_window_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+        state.now_playing_open = false;
+        state.command_palette_open = false;
+        state.settings_overlay_open = false;
+        state.page_filter_open = false;
+        state.context_menu = None;
+        state.mini_player = true;
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(MINI_MIN_SIZE));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(MINI_SIZE));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if state.mini_always_on_top {
+            WindowLevel::AlwaysOnTop
+        } else {
+            WindowLevel::Normal
+        }));
+    } else {
+        state.mini_player = false;
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(840.0, 560.0)));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(
+            state.saved_window_size.unwrap_or(vec2(1240.0, 800.0)),
+        ));
+    }
+}
+
+pub fn draw(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    bg: &Background,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let rect = ui.available_rect_before_wrap();
+    now_playing::paint_page_backdrop(ui, rect, state, covers, bg, accent);
+
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0, theme::glass(0.14)),
+        StrokeKind::Inside,
+    );
+
+    // Drag anywhere on empty backdrop to reposition mini player
+    titlebar::drag_area(ui, rect, "mini_player_drag");
+
+    let inner = rect.shrink2(vec2(14.0, 12.0));
+    let mut content = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    let (pos_ms, duration_ms, is_playing) = state.playback_progress();
+    if is_playing {
+        ui.ctx().request_repaint();
+    }
+
+    let scrubber_h = 22.0;
+    let top_h = (inner.height() - scrubber_h - 6.0).max(76.0);
+
+    content.allocate_ui_with_layout(
+        vec2(inner.width(), top_h),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            // Left cover art (click to expand back to full window)
+            let art_dim = top_h.clamp(72.0, 92.0);
+            let (art_rect, art_resp) = ui.allocate_exact_size(vec2(art_dim, art_dim), Sense::click());
+            let cover_url = state
+                .app
+                .playback
+                .current_track
+                .as_ref()
+                .map(|t| t.cover_url.as_str())
+                .unwrap_or("");
+            widgets::paint_cover(
+                ui,
+                covers,
+                cover_url,
+                art_rect,
+                10.0,
+                false,
+                if art_resp.hovered() { 1.0 } else { 0.0 },
+                0.04,
+                0.20,
+                Color32::WHITE,
+            );
+            if art_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if art_resp.clicked() {
+                toggle(ui.ctx(), state);
+            }
+
+            ui.add_space(12.0);
+            let right_w = (inner.width() - art_dim - 12.0).max(160.0);
+            ui.allocate_ui_with_layout(
+                vec2(right_w, top_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    // Title + compact window chrome controls
+                    ui.horizontal(|ui| {
+                        let title = state
+                            .app
+                            .playback
+                            .current_track
+                            .as_ref()
+                            .map(|t| t.name.as_str())
+                            .unwrap_or("Nothing playing");
+                        let text_w = (right_w - 84.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(text_w, 22.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(fonts::rich_bold(
+                                        widgets::ellipsis(title, 24),
+                                        14.5,
+                                        theme::text(),
+                                    ))
+                                    .selectable(false),
+                                );
+                            },
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if widgets::ghost_icon_btn(ui, icon::X, 13.5, 24.0, "Close").clicked() {
+                                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                            }
+                            if widgets::ghost_icon_btn(
+                                ui,
+                                icon::EXPAND,
+                                13.5,
+                                24.0,
+                                "Expand to full window (Ctrl+M)",
+                            )
+                            .clicked()
+                            {
+                                toggle(ui.ctx(), state);
+                            }
+                            let pin_glyph = if state.mini_always_on_top {
+                                icon::PIN
+                            } else {
+                                icon::PIN_OFF
+                            };
+                            let pin_col = if state.mini_always_on_top {
+                                accent
+                            } else {
+                                theme::text_dim()
+                            };
+                            if widgets::ghost_icon_btn_colored(
+                                ui,
+                                pin_glyph,
+                                13.5,
+                                24.0,
+                                pin_col,
+                                theme::text(),
+                                if state.mini_always_on_top {
+                                    "Unpin from top"
+                                } else {
+                                    "Pin always on top"
+                                },
+                            )
+                            .clicked()
+                            {
+                                state.mini_always_on_top = !state.mini_always_on_top;
+                                ui.ctx().send_viewport_cmd(ViewportCommand::WindowLevel(
+                                    if state.mini_always_on_top {
+                                        WindowLevel::AlwaysOnTop
+                                    } else {
+                                        WindowLevel::Normal
+                                    },
+                                ));
+                            }
+                        });
+                    });
+
+                    // Artist subtitle
+                    let artist = state
+                        .app
+                        .playback
+                        .current_track
+                        .as_ref()
+                        .map(|t| t.artist_line())
+                        .unwrap_or_else(|| "Spotify".to_owned());
+                    ui.add(
+                        egui::Label::new(fonts::rich_regular(
+                            widgets::ellipsis(&artist, 34),
+                            12.5,
+                            theme::text_dim(),
+                        ))
+                        .selectable(false),
+                    );
+
+                    ui.add_space(6.0);
+
+                    // Transport buttons + Like
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if widgets::ghost_icon_btn(ui, icon::SKIP_BACK, 16.5, 28.0, "Previous")
+                            .clicked()
+                        {
+                            reqs.push(UiRequest::Prev);
+                        }
+
+                        let (play_r, play_resp) =
+                            ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+                        let ph = theme::anim_bool(
+                            ui.ctx(),
+                            play_resp.id.with("h"),
+                            play_resp.hovered(),
+                            0.1,
+                        );
+                        if ui.is_rect_visible(play_r) {
+                            let draw_r = Rect::from_center_size(
+                                play_r.center(),
+                                vec2(34.0, 34.0) * (1.0 + 0.06 * ph),
+                            );
+                            ui.painter()
+                                .circle_filled(draw_r.center(), draw_r.width() * 0.5, accent);
+                            let glyph = if is_playing { icon::PAUSE } else { icon::PLAY };
+                            ui.painter().text(
+                                draw_r.center() + vec2(if is_playing { 0.0 } else { 1.0 }, 0.0),
+                                egui::Align2::CENTER_CENTER,
+                                glyph.to_string(),
+                                fonts::icon_font(16.0),
+                                theme::on_fill(accent),
+                            );
+                        }
+                        if play_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if play_resp.clicked() {
+                            if state.app.playback.status == PlaybackStatus::Playing {
+                                reqs.push(UiRequest::Pause);
+                            } else {
+                                reqs.push(UiRequest::Play);
+                            }
+                        }
+
+                        if widgets::ghost_icon_btn(ui, icon::SKIP_FORWARD, 16.5, 28.0, "Next")
+                            .clicked()
+                        {
+                            reqs.push(UiRequest::Next);
+                        }
+
+                        if let Some(ref tr) = state.app.playback.current_track
+                            && !tr.id.is_empty()
+                        {
+                            let saved = state.saved_track_ids.contains(&tr.id);
+                            if widgets::ghost_icon_btn_colored(
+                                ui,
+                                icon::HEART,
+                                15.5,
+                                28.0,
+                                if saved { accent } else { theme::text_dim() },
+                                accent,
+                                if saved {
+                                    "Remove from Liked Songs"
+                                } else {
+                                    "Save to Liked Songs"
+                                },
+                            )
+                            .clicked()
+                            {
+                                reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
+                            }
+                        }
+                    });
+                },
+            );
+        },
+    );
+
+    content.add_space(6.0);
+    // Compact scrubber row
+    content.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(fonts::rich_mono(
+            theme::format_ms(pos_ms),
+            10.5,
+            theme::text_faint(),
+        ));
+        let scrub_w = (inner.width() - 88.0).max(80.0);
+        let scrub = widgets::scrubber(
+            ui,
+            "mini_scrub",
+            pos_ms,
+            duration_ms.max(1),
+            scrub_w,
+            3.5,
+            theme::glass(0.18),
+            accent,
+            accent,
+            8.0,
+            state.app.playback.current_track.is_some() && duration_ms > 0,
+        );
+        if let Some(seek_to) = scrub.committed {
+            reqs.push(UiRequest::Seek(seek_to));
+        }
+        ui.label(fonts::rich_mono(
+            theme::format_ms(duration_ms),
+            10.5,
+            theme::text_faint(),
+        ));
+    });
+
+    let _ = pos2(0.0, 0.0);
+}

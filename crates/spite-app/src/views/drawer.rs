@@ -1,13 +1,13 @@
 //! Right-side Queue / Lyrics / Devices sheet matching `ytm-rs` styling.
 
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, ScrollArea, Stroke, Ui};
-use spite_core::PlaybackTarget;
+use spite_core::{PlaybackTarget, TrackRef};
 
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
 use crate::fonts::{self, icon};
 use crate::preset;
-use crate::state::{DrawerTab, Route, UiState};
+use crate::state::{ContextMenuTarget, DrawerTab, Route, UiState};
 use crate::theme;
 
 use super::karaoke::{self, KaraokeState};
@@ -133,7 +133,18 @@ fn draw_queue(
             reqs.push(UiRequest::LoadArtist(aid.clone()));
         }
         if row.menu {
-            state.add_to_playlist_uri = Some(cur.uri);
+            let pos = row
+                .menu_pos
+                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                .unwrap_or(row.rect.center());
+            state.open_context_menu(
+                ui.ctx(),
+                pos,
+                ContextMenuTarget::Track {
+                    track: cur,
+                    playlist_ctx: None,
+                },
+            );
         }
     } else {
         ui.label(fonts::rich_regular(
@@ -212,7 +223,18 @@ fn draw_queue(
                     state.navigate(Route::Artist(aid.clone()));
                     reqs.push(UiRequest::LoadArtist(aid));
                 } else if row.menu {
-                    state.add_to_playlist_uri = Some(track.uri.clone());
+                    let pos = row
+                        .menu_pos
+                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        .unwrap_or(row.rect.center());
+                    state.open_context_menu(
+                        ui.ctx(),
+                        pos,
+                        ContextMenuTarget::Track {
+                            track: TrackRef::from_api_track(track),
+                            playlist_ctx: None,
+                        },
+                    );
                 }
             }
         });

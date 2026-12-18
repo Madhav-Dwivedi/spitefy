@@ -6,7 +6,7 @@ use spite_core::TrackRef;
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
 use crate::fonts;
-use crate::state::{Route, UiState};
+use crate::state::{ContextMenuTarget, Route, UiState};
 use crate::theme;
 use crate::views::{arrive, widgets};
 
@@ -139,7 +139,18 @@ pub fn draw(
                             state.navigate(Route::Album(tr.album_id.clone()));
                             reqs.push(UiRequest::LoadAlbum(tr.album_id.clone()));
                         } else if row.menu {
-                            state.add_to_playlist_uri = Some(tr.uri.clone());
+                            let pos = row
+                                .menu_pos
+                                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                                .unwrap_or(row.rect.center());
+                            state.open_context_menu(
+                                ui.ctx(),
+                                pos,
+                                ContextMenuTarget::Track {
+                                    track: tr,
+                                    playlist_ctx: None,
+                                },
+                            );
                         }
                     }
                 }
@@ -205,6 +216,16 @@ pub fn draw(
                             state.loading_detail = true;
                             state.navigate(Route::Album(alb.id.clone()));
                             reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
+                        } else if card.menu {
+                            let pos = card
+                                .menu_pos
+                                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                                .unwrap_or(ui.cursor().min);
+                            state.open_context_menu(
+                                ui.ctx(),
+                                pos,
+                                ContextMenuTarget::Album(alb.clone()),
+                            );
                         }
                     }
                 },

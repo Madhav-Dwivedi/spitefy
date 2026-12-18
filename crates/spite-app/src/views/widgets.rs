@@ -18,18 +18,48 @@ pub struct CardResponse {
     pub open: bool,
     pub play: bool,
     pub menu: bool,
+    pub menu_pos: Option<Pos2>,
     pub hovered: bool,
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct RowResponse {
     pub play: bool,
     pub artist_clicked: bool,
     pub album_clicked: bool,
     pub toggle_save: bool,
     pub menu: bool,
+    pub menu_pos: Option<Pos2>,
+    pub drag_started: bool,
+    pub dragging: bool,
     pub hovered: bool,
+    pub rect: Rect,
+}
+
+impl Default for RowResponse {
+    fn default() -> Self {
+        Self {
+            play: false,
+            artist_clicked: false,
+            album_clicked: false,
+            toggle_save: false,
+            menu: false,
+            menu_pos: None,
+            drag_started: false,
+            dragging: false,
+            hovered: false,
+            rect: Rect::NOTHING,
+        }
+    }
+}
+
+pub fn matches_filter(query: &str, fields: &[&str]) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    fields.iter().any(|f| f.to_lowercase().contains(&q))
 }
 
 pub fn named(resp: Response, name: &str) -> Response {
@@ -315,6 +345,7 @@ pub fn media_card(
             }
             if menu_resp.clicked() {
                 out.menu = true;
+                out.menu_pos = Some(menu_r.center());
             }
         }
 
@@ -363,6 +394,10 @@ pub fn media_card(
     }
     if resp.secondary_clicked() {
         out.menu = true;
+        out.menu_pos = resp
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+            .or(Some(rect.center()));
     }
     out
 }
@@ -378,7 +413,8 @@ pub fn horizontal_shelf(
 ) {
     let salt = Id::unique(id);
     let offset_id = salt.with("scroll_x");
-    let mut scroll_x = ui.data(|d| d.get_temp::<f32>(offset_id).unwrap_or(0.0));
+    let last_x = ui.data(|d| d.get_temp::<f32>(offset_id).unwrap_or(0.0));
+    let mut pending_x: Option<f32> = None;
 
     ui.horizontal(|ui| {
         section_heading(ui, title, subtitle);
@@ -386,26 +422,29 @@ pub fn horizontal_shelf(
             let btn_right = ghost_icon_btn(ui, icon::CHEVRON_RIGHT, 16.0, 28.0, "Scroll right");
             let btn_left = ghost_icon_btn(ui, icon::CHEVRON_LEFT, 16.0, 28.0, "Scroll left");
             if btn_right.clicked() {
-                scroll_x += 380.0;
+                pending_x = Some(last_x + 380.0);
             }
             if btn_left.clicked() {
-                scroll_x = (scroll_x - 380.0).max(0.0);
+                pending_x = Some((last_x - 380.0).max(0.0));
             }
         });
     });
     ui.add_space(10.0);
 
-    let scroll = ScrollArea::horizontal()
+    let mut area = ScrollArea::horizontal()
         .id_salt(salt.with("area"))
-        .horizontal_scroll_offset(scroll_x)
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show(ui, |ui| {
-            ui.set_min_height(height);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
-                add_contents(ui);
-            });
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+    if let Some(target) = pending_x {
+        area = area.horizontal_scroll_offset(target);
+    }
+
+    let scroll = area.show(ui, |ui| {
+        ui.set_min_height(height);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            add_contents(ui);
         });
+    });
 
     let clamped = scroll.state.clamped_offset().x.max(0.0);
     ui.data_mut(|d| d.insert_temp(offset_id, clamped));
@@ -429,18 +468,100 @@ pub fn track_row(
     accent: Color32,
     show_like: bool,
 ) -> RowResponse {
+    track_row_inner(
+        ui,
+        covers,
+        id_salt,
+        width,
+        index,
+        thumb_url,
+        title,
+        artist,
+        album,
+        duration_ms,
+        is_current,
+        is_saved,
+        accent,
+        show_like,
+        false,
+    )
+}
+
+/// Borderless track row supporting vertical drag-and-drop reordering.
+#[allow(clippy::too_many_arguments)]
+pub fn track_row_reorderable(
+    ui: &mut Ui,
+    covers: &mut CoverCache,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    width: f32,
+    index: Option<usize>,
+    thumb_url: &str,
+    title: &str,
+    artist: &str,
+    album: Option<&str>,
+    duration_ms: u32,
+    is_current: bool,
+    is_saved: bool,
+    accent: Color32,
+    show_like: bool,
+) -> RowResponse {
+    track_row_inner(
+        ui,
+        covers,
+        id_salt,
+        width,
+        index,
+        thumb_url,
+        title,
+        artist,
+        album,
+        duration_ms,
+        is_current,
+        is_saved,
+        accent,
+        show_like,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn track_row_inner(
+    ui: &mut Ui,
+    covers: &mut CoverCache,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    width: f32,
+    index: Option<usize>,
+    thumb_url: &str,
+    title: &str,
+    artist: &str,
+    album: Option<&str>,
+    duration_ms: u32,
+    is_current: bool,
+    is_saved: bool,
+    accent: Color32,
+    show_like: bool,
+    reorderable: bool,
+) -> RowResponse {
     let app = &preset::active().app;
     let look = &app.row_look;
     let h_px = look.height.max(46.0);
     let thumb_px = look.thumb_px.clamp(32.0, h_px - 8.0);
     let id = ui.make_persistent_id(&id_salt);
-    let (alloc_rect, resp) = ui.allocate_exact_size(vec2(width, h_px), Sense::click());
+    let sense = if reorderable {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let (alloc_rect, resp) = ui.allocate_exact_size(vec2(width, h_px), sense);
     let hovered = resp.hovered() || ui.rect_contains_pointer(alloc_rect);
     let h = theme::anim_bool(ui.ctx(), id.with("h"), hovered, 0.12);
     let rect = alloc_rect.translate(vec2(0.0, -look.hover_lift * h));
 
     let mut out = RowResponse {
         hovered,
+        rect: alloc_rect,
+        drag_started: reorderable && resp.drag_started(),
+        dragging: reorderable && resp.dragged(),
         ..Default::default()
     };
 
@@ -555,6 +676,7 @@ pub fn track_row(
             );
             if m_resp.clicked() {
                 out.menu = true;
+                out.menu_pos = Some(menu_r.center());
             }
         }
         right_x -= 34.0;
@@ -691,6 +813,10 @@ pub fn track_row(
     }
     if resp.secondary_clicked() {
         out.menu = true;
+        out.menu_pos = resp
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+            .or(Some(rect.center()));
     }
     out
 }
@@ -932,16 +1058,28 @@ pub fn scrubber(
     let id = Id::unique(&id_salt);
     let hit_h = height.max(16.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(width.max(40.0), hit_h), Sense::click_and_drag());
+    let drag_id = id.with("drag_f");
     let max_f = max_ms.max(1) as f32;
-    let mut frac = (value_ms as f32 / max_f).clamp(0.0, 1.0);
+    let mut frac = if enabled && (resp.dragged() || resp.drag_stopped()) {
+        ui.data(|d| d.get_temp::<f32>(drag_id))
+            .unwrap_or_else(|| (value_ms as f32 / max_f).clamp(0.0, 1.0))
+    } else {
+        (value_ms as f32 / max_f).clamp(0.0, 1.0)
+    };
     let mut committed = None;
 
-    if enabled && (resp.dragged() || resp.clicked())
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        frac = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+    if enabled && (resp.dragged() || resp.clicked() || resp.drag_stopped()) {
+        if let Some(pos) = resp
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+        {
+            frac = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        }
         if resp.clicked() || resp.drag_stopped() {
             committed = Some((frac * max_f).round() as u32);
+            ui.data_mut(|d| d.remove_temp::<f32>(drag_id));
+        } else if resp.dragged() {
+            ui.data_mut(|d| d.insert_temp(drag_id, frac));
         }
     }
 
@@ -1051,4 +1189,18 @@ pub fn popover_frame(ui_style: &egui::Style) -> Frame {
         .corner_radius(CornerRadius::same(theme::menu_radius()))
         .inner_margin(Margin::same(8))
         .shadow(ui_style.visuals.popup_shadow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_filter;
+
+    #[test]
+    fn matches_filter_handles_empty_and_case_insensitive() {
+        assert!(matches_filter("", &["Midnight Drift", "Lana Del Rey"]));
+        assert!(matches_filter("   ", &["Midnight Drift"]));
+        assert!(matches_filter("drift", &["Midnight Drift", "Lana Del Rey"]));
+        assert!(matches_filter("LANA", &["Midnight Drift", "Lana Del Rey"]));
+        assert!(!matches_filter("daft", &["Midnight Drift", "Lana Del Rey"]));
+    }
 }

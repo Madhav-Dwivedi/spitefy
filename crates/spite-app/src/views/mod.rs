@@ -1,11 +1,14 @@
 pub mod arrive;
+pub mod context_menu;
 pub mod detail;
 pub mod discover;
 pub mod drawer;
 pub mod home;
 pub mod karaoke;
 pub mod library;
+pub mod mini_player;
 pub mod now_playing;
+pub mod overlays;
 pub mod player_bar;
 pub mod search;
 pub mod settings;
@@ -431,25 +434,64 @@ impl eframe::App for SpiteApp {
             stage_light,
         );
 
-        // Global shortcuts when not typing
-        if !ctx.egui_wants_keyboard_input() {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.state.now_playing_open {
-                    self.state.now_playing_open = false;
-                } else {
-                    self.state.create_playlist_open = false;
-                    self.state.add_to_playlist_uri = None;
-                }
+        // Global modifier shortcuts (always active)
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
+            self.state.context_menu = None;
+            if self.state.mini_player {
+                mini_player::toggle(&ctx, &mut self.state);
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::L)) {
+            self.state.command_palette_open = !self.state.command_palette_open;
+            if self.state.command_palette_open {
+                self.state.command_palette_query.clear();
+                self.state.command_palette_selected = 0;
+                self.state.command_palette_focus = true;
+            }
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F))
+            && !self.state.mini_player
+            && !self.state.now_playing_open
+        {
+            self.state.page_filter_open = true;
+            self.state.page_filter_focus = true;
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma))
+            && !self.state.mini_player
+        {
+            self.state.settings_overlay_open = !self.state.settings_overlay_open;
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::M)) {
+            mini_player::toggle(&ctx, &mut self.state);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.state.context_menu.is_some() {
+                self.state.context_menu = None;
+            } else if self.state.command_palette_open {
+                self.state.command_palette_open = false;
+            } else if self.state.settings_overlay_open {
+                self.state.settings_overlay_open = false;
+            } else if self.state.page_filter_open {
+                self.state.page_filter_open = false;
+                self.state.page_filter_query.clear();
+            } else if self.state.create_playlist_open || self.state.add_to_playlist_uri.is_some() {
+                self.state.create_playlist_open = false;
+                self.state.add_to_playlist_uri = None;
+            } else if self.state.now_playing_open {
+                self.state.now_playing_open = false;
+            } else if self.state.mini_player {
+                mini_player::toggle(&ctx, &mut self.state);
+            }
+        }
+
+        // Unmodified shortcuts when not typing
+        if !ctx.egui_wants_keyboard_input()
+            && !self.state.command_palette_open
+            && !self.state.settings_overlay_open
+        {
+            if !self.state.mini_player && ctx.input(|i| i.key_pressed(egui::Key::L)) {
                 self.state.now_playing_open = !self.state.now_playing_open;
                 if self.state.now_playing_open {
                     self.state.np_opened_at = now;
                 }
-            }
-            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K)) {
-                self.state.now_playing_open = false;
-                self.state.focus_search_box = true;
             }
             if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
                 if self.state.app.playback.status == PlaybackStatus::Playing {
@@ -464,7 +506,22 @@ impl eframe::App for SpiteApp {
         let floating_bar = player_bar::effective_floating(&self.state);
         let bar_h = player_bar::bar_height(floating_bar || self.state.now_playing_open);
 
-        if self.state.now_playing_open {
+        if self.state.mini_player {
+            CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ui, |ui| {
+                    mini_player::draw(
+                        ui,
+                        &mut self.state,
+                        &mut self.covers,
+                        &self.bg,
+                        accent,
+                        &mut reqs,
+                    );
+                });
+            draw_toast(&ctx, &mut self.state, accent, 8.0);
+            titlebar::resize_edges(&ctx);
+        } else if self.state.now_playing_open {
             // Leave room at bottom for unified player bar
             let full_rect = ctx.content_rect();
             let stage_rect = full_rect.with_max_y((full_rect.bottom() - bar_h).max(240.0));
@@ -678,12 +735,29 @@ impl eframe::App for SpiteApp {
             self.draw_modals(&ctx, accent, &mut reqs);
         }
 
-        // Floating glass toast banner
-        draw_toast(&ctx, &mut self.state, accent, bar_h);
+        if !self.state.mini_player {
+            // Rich overlays & context menus
+            if !self.state.now_playing_open {
+                overlays::draw_page_filter_bar(&ctx, &mut self.state, accent);
+            }
+            context_menu::draw(&ctx, &mut self.state, accent, &mut reqs);
+            overlays::draw_command_palette(&ctx, &mut self.state, &mut self.covers, accent, &mut reqs);
+            overlays::draw_settings_overlay(
+                &ctx,
+                &mut self.state,
+                &mut self.covers,
+                self.bridge.themes_dir(),
+                accent,
+                &mut reqs,
+            );
 
-        // Window chrome (top-right curved notch & window buttons + resize edges) painted last
-        titlebar::window_buttons(&ctx);
-        titlebar::resize_edges(&ctx);
+            // Floating glass toast banner
+            draw_toast(&ctx, &mut self.state, accent, bar_h);
+
+            // Window chrome (top-right curved notch & window buttons + resize edges) painted last
+            titlebar::window_buttons(&ctx);
+            titlebar::resize_edges(&ctx);
+        }
 
         for req in reqs {
             self.bridge.send(req);
@@ -787,6 +861,17 @@ fn draw_top_bar(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Ve
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
+                    if widgets::ghost_icon_btn(
+                        ui,
+                        icon::SETTINGS,
+                        15.0,
+                        28.0,
+                        "Quick Settings (Ctrl+,)",
+                    )
+                    .clicked()
+                    {
+                        state.settings_overlay_open = !state.settings_overlay_open;
+                    }
                     if state.app.auth.connected {
                         let user = state
                             .app
@@ -859,7 +944,7 @@ fn draw_search_pill(
         vec2((width - 54.0).max(80.0), 24.0),
         TextEdit::singleline(&mut state.title_search_input)
             .frame(Frame::NONE)
-            .hint_text("Search tracks, artists, albums (Ctrl+K)")
+            .hint_text("Search Spotify (Ctrl+K for Command Palette)")
             .font(fonts::regular(13.5)),
     );
 

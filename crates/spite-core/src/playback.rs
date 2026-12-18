@@ -79,6 +79,20 @@ pub enum RouteTarget {
     Unavailable(&'static str),
 }
 
+fn remote_device_fallback(
+    current_target: &PlaybackTarget,
+    preferred_remote_device_id: Option<&str>,
+) -> Option<String> {
+    match current_target {
+        PlaybackTarget::RemoteConnect { device_id, .. } if !device_id.is_empty() => {
+            Some(device_id.clone())
+        }
+        _ => preferred_remote_device_id
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
+    }
+}
+
 /// Pure routing decision function for playback commands.
 pub fn choose_route(
     current_target: &PlaybackTarget,
@@ -94,9 +108,11 @@ pub fn choose_route(
     }
 
     if soloist.logged_in && soloist.is_active {
-        if explicit_remote_selected && let Some(id) = preferred_remote_device_id {
+        if explicit_remote_selected
+            && let Some(id) = remote_device_fallback(current_target, preferred_remote_device_id)
+        {
             return RouteTarget::RemoteConnect {
-                device_id: Some(id.to_owned()),
+                device_id: Some(id),
             };
         }
         return RouteTarget::Soloist {
@@ -105,20 +121,15 @@ pub fn choose_route(
     }
 
     if soloist.logged_in && soloist.state == SoloistState::Ready {
-        if explicit_remote_selected {
-            let dev = match current_target {
-                PlaybackTarget::RemoteConnect { device_id, .. } => Some(device_id.clone()),
-                _ => preferred_remote_device_id.map(str::to_owned),
+        if explicit_remote_selected
+            && let Some(id) = remote_device_fallback(current_target, preferred_remote_device_id)
+        {
+            return RouteTarget::RemoteConnect {
+                device_id: Some(id),
             };
-            if dev.is_some() {
-                return RouteTarget::RemoteConnect { device_id: dev };
-            }
         }
         if !prefer_soloist_takeover && matches!(current_target, PlaybackTarget::RemoteConnect { .. }) {
-            let dev = match current_target {
-                PlaybackTarget::RemoteConnect { device_id, .. } => Some(device_id.clone()),
-                _ => preferred_remote_device_id.map(str::to_owned),
-            };
+            let dev = remote_device_fallback(current_target, preferred_remote_device_id);
             return RouteTarget::RemoteConnect { device_id: dev };
         }
         return RouteTarget::Soloist {
@@ -154,6 +165,9 @@ pub struct PlaybackController {
     explicit_remote_device: Mutex<bool>,
     connect_meta: Mutex<ConnectSessionMeta>,
     local_queued_uris: Mutex<Vec<(String, Instant)>>,
+    soloist_base_queue: Mutex<Vec<TrackRef>>,
+    extended_connect_tail: Mutex<Vec<TrackRef>>,
+    last_local_play_at: Mutex<Option<Instant>>,
     cmd_lock: AsyncMutex<()>,
 }
 
@@ -177,12 +191,19 @@ impl PlaybackController {
             explicit_remote_device: Mutex::new(false),
             connect_meta: Mutex::new(ConnectSessionMeta::default()),
             local_queued_uris: Mutex::new(Vec::new()),
+            soloist_base_queue: Mutex::new(Vec::new()),
+            extended_connect_tail: Mutex::new(Vec::new()),
+            last_local_play_at: Mutex::new(None),
             cmd_lock: AsyncMutex::new(()),
         })
     }
 
     pub fn connect_meta(&self) -> ConnectSessionMeta {
         self.connect_meta.lock().clone()
+    }
+
+    pub fn clear_connect_meta(&self) {
+        *self.connect_meta.lock() = ConnectSessionMeta::default();
     }
 
     pub fn set_optimistic_remote_target(&self, device_id: &str, device_name: &str) {
@@ -242,11 +263,24 @@ impl PlaybackController {
             .as_ref()
             .map(|t| t.uri.clone());
         let local_uris = self.prune_local_queued_uris(current_uri.as_deref(), &upcoming);
+        *self.soloist_base_queue.lock() = Vec::new();
+        *self.extended_connect_tail.lock() = Vec::new();
         self.queue_tx.send_modify(|q| {
             q.upcoming = upcoming;
             q.autoplay_uris = autoplay_uris;
             q.local_queued_uris = local_uris;
         });
+    }
+
+    fn maybe_record_spotify_play(&self, track: &TrackRef, context_uri: Option<&str>) {
+        if track.name.trim().is_empty() || !matches!(track.source, TrackSource::Spotify) {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(track)
+            && let Err(err) = self.store.record_play(&track.uri, &json, context_uri)
+        {
+            log::debug!("failed to record play history: {err}");
+        }
     }
 
     fn record_local_queued_uri(&self, uri: &str) {
@@ -286,14 +320,19 @@ impl PlaybackController {
     }
 
     /// Hydrates undecorated Soloist `current_track` and `upcoming` queue items using
-    /// full Spotify Web API metadata without altering Soloist's queue order or `autoplay_uris`.
+    /// full Spotify Web API metadata AND merges extended Connect queue tail items (tracks 11–20)
+    /// beyond Soloist's 10-track WebSocket window without altering `autoplay_uris`.
     pub fn hydrate_from_connect_queue(
         &self,
         currently_playing: Option<&ApiTrack>,
         queue: &[ApiTrack],
     ) {
         let cur_api = currently_playing.map(TrackRef::from_api_track);
-        let queue_refs: Vec<TrackRef> = queue.iter().map(TrackRef::from_api_track).collect();
+        let queue_refs: Vec<TrackRef> = queue
+            .iter()
+            .filter(|t| t.is_track() && !t.uri.is_empty())
+            .map(TrackRef::from_api_track)
+            .collect();
         let find_hydrated = |uri: &str| -> Option<&TrackRef> {
             cur_api
                 .as_ref()
@@ -305,11 +344,13 @@ impl PlaybackController {
                 })
         };
 
+        let mut newly_hydrated_current: Option<(TrackRef, Option<String>)> = None;
         self.snapshot_tx.send_if_modified(|cur| {
             let Some(ref existing) = cur.current_track else {
                 return false;
             };
-            if !existing.name.trim().is_empty() {
+            let was_unnamed = existing.name.trim().is_empty();
+            if !was_unnamed {
                 return false;
             }
             let Some(hydrated) = find_hydrated(&existing.uri) else {
@@ -317,27 +358,65 @@ impl PlaybackController {
             };
             let merged = merge_track_metadata(existing.clone(), Some(hydrated));
             if merged != *existing {
+                if !merged.name.trim().is_empty() {
+                    newly_hydrated_current = Some((merged.clone(), cur.context_uri.clone()));
+                }
                 cur.current_track = Some(merged);
                 true
             } else {
                 false
             }
         });
+        if let Some((track, ctx)) = newly_hydrated_current {
+            self.maybe_record_spotify_play(&track, ctx.as_deref());
+        }
 
-        self.queue_tx.send_if_modified(|q| {
-            let mut changed = false;
-            for tr in &mut q.upcoming {
-                if !tr.name.trim().is_empty() {
-                    continue;
-                }
-                if let Some(hydrated) = find_hydrated(&tr.uri) {
-                    let merged = merge_track_metadata(tr.clone(), Some(hydrated));
-                    if merged != *tr {
-                        *tr = merged;
-                        changed = true;
-                    }
+        let current_uri = self
+            .snapshot_tx
+            .borrow()
+            .current_track
+            .as_ref()
+            .map(|t| t.uri.clone());
+
+        let (merged_upcoming, tail_snapshot) = {
+            let mut base = self.soloist_base_queue.lock();
+            for tr in base.iter_mut() {
+                if tr.name.trim().is_empty()
+                    && let Some(hydrated) = find_hydrated(&tr.uri)
+                {
+                    *tr = merge_track_metadata(tr.clone(), Some(hydrated));
                 }
             }
+            let base_ref = if !base.is_empty() {
+                base.clone()
+            } else {
+                self.queue_tx.borrow().upcoming.clone()
+            };
+            let new_tail = extract_extended_connect_tail(&base_ref, &queue_refs);
+            *self.extended_connect_tail.lock() = new_tail.clone();
+
+            let combined = if base.is_empty() && !queue_refs.is_empty() {
+                queue_refs.clone()
+            } else {
+                let mut combined = base_ref;
+                combined.extend(new_tail.clone());
+                combined
+            };
+            (combined, new_tail)
+        };
+
+        let local_uris = self.prune_local_queued_uris(current_uri.as_deref(), &merged_upcoming);
+        self.queue_tx.send_if_modified(|q| {
+            let mut changed = false;
+            if q.upcoming != merged_upcoming {
+                q.upcoming = merged_upcoming.clone();
+                changed = true;
+            }
+            if q.local_queued_uris != local_uris {
+                q.local_queued_uris = local_uris.clone();
+                changed = true;
+            }
+            let _ = &tail_snapshot;
             changed
         });
     }
@@ -346,9 +425,17 @@ impl PlaybackController {
     /// WebSocket event, returning `Some(TrackRef)` when a new track starts.
     pub fn apply_soloist_event(&self, event: &SoloistEvent) -> Option<TrackRef> {
         let mut new_track: Option<TrackRef> = None;
+        let is_remote_target = matches!(
+            self.snapshot_tx.borrow().target,
+            PlaybackTarget::RemoteConnect { .. }
+        );
+        let soloist_currently_active = self.soloist.status().is_active;
 
         match event {
             SoloistEvent::PlaybackState(snap) => {
+                if !snap.is_active && is_remote_target {
+                    return None;
+                }
                 let existing_cur = self.snapshot_tx.borrow().current_track.clone();
                 let maybe_track = TrackRef::from_soloist_entity(&snap.item)
                     .map(|t| merge_track_metadata(t, existing_cur.as_ref()));
@@ -360,6 +447,7 @@ impl PlaybackController {
                 }
                 if snap.is_active {
                     *self.explicit_remote_device.lock() = false;
+                    self.clear_connect_meta();
                 }
                 self.snapshot_tx.send_modify(|cur| {
                     if snap.is_active {
@@ -377,10 +465,18 @@ impl PlaybackController {
                 });
             }
             SoloistEvent::TrackChanged { item } => {
+                if !soloist_currently_active && is_remote_target {
+                    return None;
+                }
                 let existing_cur = self.snapshot_tx.borrow().current_track.clone();
                 let maybe_track = TrackRef::from_soloist_entity(item)
                     .map(|t| merge_track_metadata(t, existing_cur.as_ref()));
-                new_track = maybe_track.clone();
+                let prev_uri = existing_cur.as_ref().map(|t| t.uri.as_str());
+                if let Some(ref t) = maybe_track
+                    && prev_uri != Some(t.uri.as_str())
+                {
+                    new_track = Some(t.clone());
+                }
                 self.snapshot_tx.send_modify(|cur| {
                     cur.current_track = maybe_track;
                     cur.position = SoloistPosition {
@@ -391,6 +487,9 @@ impl PlaybackController {
                 });
             }
             SoloistEvent::PlaybackChanged { status } => {
+                if !soloist_currently_active && is_remote_target {
+                    return None;
+                }
                 self.snapshot_tx.send_modify(|cur| {
                     let next = PlaybackStatus::from_soloist(status);
                     if cur.status == PlaybackStatus::Playing && next != PlaybackStatus::Playing {
@@ -402,11 +501,17 @@ impl PlaybackController {
                 });
             }
             SoloistEvent::PositionSync { position } => {
+                if !soloist_currently_active && is_remote_target {
+                    return None;
+                }
                 self.snapshot_tx.send_modify(|cur| {
                     cur.position = *position;
                 });
             }
             SoloistEvent::VolumeChanged { volume } => {
+                if !soloist_currently_active && is_remote_target {
+                    return None;
+                }
                 self.snapshot_tx.send_modify(|cur| {
                     cur.volume = *volume;
                 });
@@ -414,6 +519,10 @@ impl PlaybackController {
             SoloistEvent::DeviceChanged { is_active, .. } => {
                 if *is_active {
                     *self.explicit_remote_device.lock() = false;
+                    self.clear_connect_meta();
+                } else {
+                    *self.soloist_base_queue.lock() = Vec::new();
+                    *self.extended_connect_tail.lock() = Vec::new();
                 }
                 self.snapshot_tx.send_modify(|cur| {
                     if *is_active {
@@ -424,18 +533,27 @@ impl PlaybackController {
                 });
             }
             SoloistEvent::ContextChanged { context } => {
+                if !soloist_currently_active && is_remote_target {
+                    return None;
+                }
                 self.snapshot_tx.send_modify(|cur| {
                     cur.context_uri = (!context.uri.is_empty()).then(|| context.uri.clone());
                     cur.context_name = (!context.name.is_empty()).then(|| context.name.clone());
                 });
             }
             SoloistEvent::OptionsChanged { shuffle, repeat } => {
+                if !soloist_currently_active && is_remote_target {
+                    return None;
+                }
                 self.snapshot_tx.send_modify(|cur| {
                     cur.shuffle = *shuffle;
                     cur.repeat = *repeat;
                 });
             }
             SoloistEvent::QueueChanged { upcoming } => {
+                if !soloist_currently_active && is_remote_target {
+                    return None;
+                }
                 let raw_items: Vec<TrackRef> = upcoming
                     .iter()
                     .filter_map(TrackRef::from_soloist_entity)
@@ -447,13 +565,35 @@ impl PlaybackController {
                     .as_ref()
                     .map(|t| t.uri.clone());
                 let prev_items = self.queue_tx.borrow().upcoming.clone();
-                let merged_items: Vec<TrackRef> = raw_items
+                let merged_base: Vec<TrackRef> = raw_items
                     .into_iter()
                     .map(|t| {
                         let existing = prev_items.iter().find(|prev| prev.uri == t.uri);
                         merge_track_metadata(t, existing)
                     })
                     .collect();
+
+                let merged_items = {
+                    *self.soloist_base_queue.lock() = merged_base.clone();
+                    let mut tail = self.extended_connect_tail.lock();
+                    if merged_base.is_empty() {
+                        tail.clear();
+                        merged_base
+                    } else {
+                        while let Some(front) = tail.first() {
+                            if Some(front.uri.as_str()) == current_uri.as_deref()
+                                || merged_base.iter().any(|b| b.uri == front.uri)
+                            {
+                                tail.remove(0);
+                            } else {
+                                break;
+                            }
+                        }
+                        let mut combined = merged_base;
+                        combined.extend(tail.clone());
+                        combined
+                    }
+                };
                 let local_uris =
                     self.prune_local_queued_uris(current_uri.as_deref(), &merged_items);
                 self.queue_tx.send_modify(|q| {
@@ -466,6 +606,8 @@ impl PlaybackController {
                 });
             }
             SoloistEvent::Disconnected => {
+                *self.soloist_base_queue.lock() = Vec::new();
+                *self.extended_connect_tail.lock() = Vec::new();
                 self.snapshot_tx.send_modify(|cur| {
                     if matches!(cur.target, PlaybackTarget::Soloist) {
                         cur.target = PlaybackTarget::None;
@@ -478,6 +620,7 @@ impl PlaybackController {
             } => {
                 if *is_active {
                     *self.explicit_remote_device.lock() = false;
+                    self.clear_connect_meta();
                     self.snapshot_tx.send_modify(|cur| {
                         cur.target = PlaybackTarget::Soloist;
                     });
@@ -486,45 +629,96 @@ impl PlaybackController {
             SoloistEvent::CommandResult { .. } | SoloistEvent::Error { .. } => {}
         }
 
-        if let Some(ref track) = new_track
-            && !track.name.trim().is_empty()
-            && matches!(track.source, TrackSource::Spotify)
-            && let Ok(json) = serde_json::to_string(track)
-        {
+        if let Some(ref track) = new_track {
             let ctx = self.snapshot_tx.borrow().context_uri.clone();
-            if let Err(err) = self.store.record_play(&track.uri, &json, ctx.as_deref()) {
-                log::debug!("failed to record play history: {err}");
-            }
+            self.maybe_record_spotify_play(track, ctx.as_deref());
         }
         new_track
     }
 
     pub async fn refresh_connect_state(&self) -> Result<(), PlaybackError> {
         let Some(state) = self.api.player_state().await? else {
-            *self.connect_meta.lock() = ConnectSessionMeta::default();
+            self.clear_connect_meta();
             return Ok(());
         };
-        if let Some(dev_id) = state.device.id.clone() {
+        let soloist_status = self.soloist.status();
+        let soloist_dev_id = self.soloist.device_id();
+        let is_soloist_dev = soloist_dev_id
+            .as_deref()
+            .is_some_and(|sid| state.device.id.as_deref() == Some(sid))
+            || (!soloist_status.device_name.is_empty()
+                && state
+                    .device
+                    .name
+                    .eq_ignore_ascii_case(&soloist_status.device_name));
+
+        if !is_soloist_dev && let Some(dev_id) = state.device.id.clone() {
             *self.preferred_remote_device_id.lock() = Some(dev_id);
         }
+
         let context_uri = state
             .context
             .as_ref()
             .map(|c| c.uri.clone())
             .filter(|s| !s.is_empty());
-        *self.connect_meta.lock() = ConnectSessionMeta {
-            device_id: state.device.id.clone(),
-            device_name: state.device.name.clone(),
-            device_kind: state.device.kind.clone(),
-            is_private_session: state.device.is_private_session,
-            is_restricted_device: state.device.is_restricted,
-            smart_shuffle: state.smart_shuffle,
-            disallows: state.actions.disallows.clone(),
-            context_uri: context_uri.clone(),
-        };
+
+        let mut soloist_active = soloist_status.is_active;
+
+        // Split-brain detection: if Spotify Connect says a *different* device is actively
+        // playing while local Soloist also thinks it is active, yield Soloist immediately
+        // unless we literally just triggered local playback in the last 4 seconds.
+        if soloist_active && !is_soloist_dev && state.is_playing {
+            let just_started_local = self
+                .last_local_play_at
+                .lock()
+                .is_some_and(|ts| ts.elapsed() < Duration::from_secs(4));
+            if !just_started_local {
+                log::warn!(
+                    "Connect reports active playback on {}; yielding local Soloist to prevent split-brain",
+                    state.device.name
+                );
+                let _ = self.soloist.send_command(SoloistCommand::Pause).await;
+                let _ = self.soloist.send_command(SoloistCommand::Deactivate).await;
+                *self.soloist_base_queue.lock() = Vec::new();
+                *self.extended_connect_tail.lock() = Vec::new();
+                soloist_active = false;
+            }
+        }
+
+        if is_soloist_dev {
+            *self.connect_meta.lock() = ConnectSessionMeta {
+                device_id: state.device.id.clone(),
+                device_name: state.device.name.clone(),
+                device_kind: state.device.kind.clone(),
+                is_private_session: state.device.is_private_session,
+                is_restricted_device: false,
+                smart_shuffle: state.smart_shuffle,
+                disallows: spite_api::ConnectDisallows::default(),
+                context_uri: context_uri.clone(),
+            };
+        } else if !soloist_active {
+            *self.connect_meta.lock() = ConnectSessionMeta {
+                device_id: state.device.id.clone(),
+                device_name: state.device.name.clone(),
+                device_kind: state.device.kind.clone(),
+                is_private_session: state.device.is_private_session,
+                is_restricted_device: state.device.is_restricted,
+                smart_shuffle: state.smart_shuffle,
+                disallows: state.actions.disallows.clone(),
+                context_uri: context_uri.clone(),
+            };
+        } else {
+            self.clear_connect_meta();
+        }
+
         // Only overwrite snapshot when Soloist itself isn't actively driving local playback.
-        let soloist_active = self.soloist.status().is_active;
         if !soloist_active {
+            let prev_track_uri = self
+                .snapshot_tx
+                .borrow()
+                .current_track
+                .as_ref()
+                .map(|t| t.uri.clone());
             let track = state.item.as_ref().map(TrackRef::from_api_track);
             let target = match state.device.id {
                 Some(id) => PlaybackTarget::RemoteConnect {
@@ -540,8 +734,8 @@ impl PlaybackController {
                 } else {
                     PlaybackStatus::Paused
                 };
-                cur.current_track = track;
-                cur.context_uri = context_uri;
+                cur.current_track = track.clone();
+                cur.context_uri = context_uri.clone();
                 cur.position = SoloistPosition {
                     position_ms: state.progress_ms.unwrap_or(0),
                     timestamp_ms: if state.is_playing {
@@ -558,10 +752,18 @@ impl PlaybackController {
                 cur.shuffle = state.shuffle_state;
                 cur.repeat = RepeatMode::from_wire(Some(state.repeat_state.as_str()));
             });
-        } else if let Some(ref item) = state.item
+            if state.is_playing
+                && let Some(ref t) = track
+                && prev_track_uri.as_deref() != Some(t.uri.as_str())
+            {
+                self.maybe_record_spotify_play(t, context_uri.as_deref());
+            }
+        } else if is_soloist_dev
+            && let Some(ref item) = state.item
             && !item.name.trim().is_empty()
         {
             let hydrated = TrackRef::from_api_track(item);
+            let mut recorded: Option<(TrackRef, Option<String>)> = None;
             self.snapshot_tx.send_if_modified(|cur| {
                 let Some(ref existing) = cur.current_track else {
                     return false;
@@ -569,9 +771,16 @@ impl PlaybackController {
                 if !existing.name.trim().is_empty() || existing.uri != hydrated.uri {
                     return false;
                 }
-                cur.current_track = Some(merge_track_metadata(existing.clone(), Some(&hydrated)));
+                let merged = merge_track_metadata(existing.clone(), Some(&hydrated));
+                if !merged.name.trim().is_empty() {
+                    recorded = Some((merged.clone(), cur.context_uri.clone()));
+                }
+                cur.current_track = Some(merged);
                 true
             });
+            if let Some((t, ctx)) = recorded {
+                self.maybe_record_spotify_play(&t, ctx.as_deref());
+            }
         }
         Ok(())
     }
@@ -593,17 +802,28 @@ impl PlaybackController {
         )
     }
 
-    async fn resolve_soloist_device_id(&self) -> Option<String> {
-        if let Some(id) = self.soloist.device_id() {
-            return Some(id);
-        }
+    /// Verifies Soloist's Connect device ID against live `/me/player/devices` so
+    /// we never pass a stale `.device_id` or `None` (which targets the wrong Connect device).
+    async fn verified_soloist_device_id(&self) -> Option<String> {
+        let local_id = self.soloist.device_id();
         let target_name = self.soloist.status().device_name;
-        self.api.devices().await.ok().and_then(|devices| {
-            devices
-                .into_iter()
-                .find(|d| d.name.eq_ignore_ascii_case(&target_name))
-                .and_then(|d| d.id)
-        })
+        for attempt in 0..2_u8 {
+            if let Ok(devices) = self.api.devices().await {
+                if let Some(found) = devices.into_iter().find(|d| {
+                    local_id
+                        .as_deref()
+                        .is_some_and(|lid| d.id.as_deref() == Some(lid))
+                        || (!target_name.is_empty() && d.name.eq_ignore_ascii_case(&target_name))
+                }) && let Some(id) = found.id
+                {
+                    return Some(id);
+                }
+            }
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+        None
     }
 
     async fn wait_if_soloist_starting(&self) {
@@ -684,11 +904,13 @@ impl PlaybackController {
     pub async fn play(&self) -> Result<(), PlaybackError> {
         let _cmd = self.cmd_lock.lock().await;
         self.wait_if_soloist_starting().await;
-        match self.resolve_route(None, true) {
+        let takeover = !matches!(self.snapshot().target, PlaybackTarget::RemoteConnect { .. });
+        match self.resolve_route(None, takeover) {
             RouteTarget::Soloist { needs_activate } => {
                 if needs_activate {
                     self.ensure_soloist_active().await?;
                 }
+                *self.last_local_play_at.lock() = Some(Instant::now());
                 self.soloist.send_command(SoloistCommand::Play).await?;
                 Ok(())
             }
@@ -715,6 +937,7 @@ impl PlaybackController {
                 if needs_activate {
                     self.ensure_soloist_active().await?;
                 }
+                *self.last_local_play_at.lock() = Some(Instant::now());
                 self.soloist
                     .send_command(SoloistCommand::PlayUri(uri.to_owned()))
                     .await?;
@@ -748,6 +971,23 @@ impl PlaybackController {
         offset: Option<PlayOffset>,
         fallback_track_uri: Option<&str>,
     ) -> Result<(), PlaybackError> {
+        let fallback_uris: Vec<String> = fallback_track_uri.into_iter().map(str::to_owned).collect();
+        self.play_context_with_fallback_uris(context_uri, offset, &fallback_uris, 0)
+            .await
+    }
+
+    /// Plays `context_uri` (album or playlist) at `offset`, always targeting a verified
+    /// Soloist Connect device ID so Spotify never routes an untargeted `PUT /me/player/play`
+    /// onto another PC/phone. If Web API context play is unavailable or returns an error,
+    /// plays `fallback_uris[start_index]` via Soloist and queues the remaining context tracks
+    /// cleanly so album/playlist order is preserved.
+    pub async fn play_context_with_fallback_uris(
+        &self,
+        context_uri: &str,
+        offset: Option<PlayOffset>,
+        fallback_uris: &[String],
+        start_index: usize,
+    ) -> Result<(), PlaybackError> {
         let _cmd = self.cmd_lock.lock().await;
         self.wait_if_soloist_starting().await;
         match self.resolve_route(Some(context_uri), true) {
@@ -755,30 +995,49 @@ impl PlaybackController {
                 if needs_activate {
                     self.ensure_soloist_active().await?;
                 }
-                let dev_id = self.resolve_soloist_device_id().await;
-                match self
-                    .api
-                    .remote_play_with_offset(
-                        dev_id.as_deref(),
-                        Some(context_uri),
-                        None,
-                        offset.as_ref(),
-                        None,
-                    )
-                    .await
-                {
-                    Ok(()) => Ok(()),
-                    Err(err) => {
-                        log::warn!(
-                            "Web API play_context failed ({err}); falling back to Soloist PlayUri"
-                        );
-                        let target = fallback_track_uri.unwrap_or(context_uri);
-                        self.soloist
-                            .send_command(SoloistCommand::PlayUri(target.to_owned()))
-                            .await?;
-                        Ok(())
+                *self.last_local_play_at.lock() = Some(Instant::now());
+                if let Some(dev_id) = self.verified_soloist_device_id().await {
+                    match self
+                        .api
+                        .remote_play_with_offset(
+                            Some(&dev_id),
+                            Some(context_uri),
+                            None,
+                            offset.as_ref(),
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(()) => return Ok(()),
+                        Err(err) => {
+                            log::warn!(
+                                "Web API play_context failed ({err}); falling back to Soloist track queue"
+                            );
+                        }
                     }
+                } else {
+                    log::warn!(
+                        "Soloist Connect device not visible in /me/player/devices; falling back to Soloist track queue"
+                    );
                 }
+
+                if !fallback_uris.is_empty() {
+                    let idx = start_index.min(fallback_uris.len() - 1);
+                    self.soloist
+                        .send_command(SoloistCommand::PlayUri(fallback_uris[idx].clone()))
+                        .await?;
+                    for uri in fallback_uris[idx + 1..].iter().take(49) {
+                        let _ = self
+                            .soloist
+                            .send_command(SoloistCommand::AddToQueue(uri.clone()))
+                            .await;
+                    }
+                    return Ok(());
+                }
+                self.soloist
+                    .send_command(SoloistCommand::PlayUri(context_uri.to_owned()))
+                    .await?;
+                Ok(())
             }
             RouteTarget::RemoteConnect { device_id } => {
                 self.api
@@ -793,7 +1052,7 @@ impl PlaybackController {
                 Ok(())
             }
             RouteTarget::Local => {
-                if let Some(fb) = fallback_track_uri {
+                if let Some(fb) = fallback_uris.get(start_index).or_else(|| fallback_uris.first()) {
                     self.local_backend
                         .play_local(fb)
                         .await
@@ -817,13 +1076,16 @@ impl PlaybackController {
             return Ok(());
         }
         let idx = start_index.min(uris.len().saturating_sub(1));
-        let window_start = if idx >= 50 { idx } else { 0 };
+        let (window_start, rel_pos) = if uris.len() <= 50 {
+            (0_usize, PlayOffset::Position(idx as u32))
+        } else {
+            (idx, PlayOffset::Position(0))
+        };
         let window_refs: Vec<&str> = uris[window_start..]
             .iter()
             .take(50)
             .map(String::as_str)
             .collect();
-        let rel_pos = PlayOffset::Position((idx - window_start) as u32);
 
         let _cmd = self.cmd_lock.lock().await;
         self.wait_if_soloist_starting().await;
@@ -832,29 +1094,37 @@ impl PlaybackController {
                 if needs_activate {
                     self.ensure_soloist_active().await?;
                 }
-                let dev_id = self.resolve_soloist_device_id().await;
-                match self
-                    .api
-                    .remote_play_with_offset(
-                        dev_id.as_deref(),
-                        None,
-                        Some(&window_refs),
-                        Some(&rel_pos),
-                        None,
-                    )
-                    .await
-                {
-                    Ok(()) => Ok(()),
-                    Err(err) => {
-                        log::warn!(
-                            "Web API play_track_list failed ({err}); falling back to Soloist PlayUri"
-                        );
-                        self.soloist
-                            .send_command(SoloistCommand::PlayUri(uris[idx].clone()))
-                            .await?;
-                        Ok(())
+                *self.last_local_play_at.lock() = Some(Instant::now());
+                if let Some(dev_id) = self.verified_soloist_device_id().await {
+                    match self
+                        .api
+                        .remote_play_with_offset(
+                            Some(&dev_id),
+                            None,
+                            Some(&window_refs),
+                            Some(&rel_pos),
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(()) => return Ok(()),
+                        Err(err) => {
+                            log::warn!(
+                                "Web API play_track_list failed ({err}); falling back to Soloist track queue"
+                            );
+                        }
                     }
                 }
+                self.soloist
+                    .send_command(SoloistCommand::PlayUri(uris[idx].clone()))
+                    .await?;
+                for uri in uris[idx + 1..].iter().take(49) {
+                    let _ = self
+                        .soloist
+                        .send_command(SoloistCommand::AddToQueue(uri.clone()))
+                        .await;
+                }
+                Ok(())
             }
             RouteTarget::RemoteConnect { device_id } => {
                 self.api
@@ -904,7 +1174,7 @@ impl PlaybackController {
     pub async fn next(&self) -> Result<(), PlaybackError> {
         let _cmd = self.cmd_lock.lock().await;
         self.wait_if_soloist_starting().await;
-        match self.resolve_route(None, true) {
+        match self.resolve_route(None, false) {
             RouteTarget::Soloist { needs_activate } => {
                 if needs_activate {
                     self.ensure_soloist_active().await?;
@@ -926,7 +1196,7 @@ impl PlaybackController {
     pub async fn prev(&self) -> Result<(), PlaybackError> {
         let _cmd = self.cmd_lock.lock().await;
         self.wait_if_soloist_starting().await;
-        match self.resolve_route(None, true) {
+        match self.resolve_route(None, false) {
             RouteTarget::Soloist { needs_activate } => {
                 if needs_activate {
                     self.ensure_soloist_active().await?;
@@ -948,7 +1218,7 @@ impl PlaybackController {
     pub async fn seek(&self, position_ms: u32) -> Result<(), PlaybackError> {
         let _cmd = self.cmd_lock.lock().await;
         self.wait_if_soloist_starting().await;
-        match self.resolve_route(None, true) {
+        match self.resolve_route(None, false) {
             RouteTarget::Soloist { needs_activate } => {
                 if needs_activate {
                     self.ensure_soloist_active().await?;
@@ -977,7 +1247,7 @@ impl PlaybackController {
         let _cmd = self.cmd_lock.lock().await;
         self.wait_if_soloist_starting().await;
         let vol = volume.min(100);
-        match self.resolve_route(None, true) {
+        match self.resolve_route(None, false) {
             RouteTarget::Soloist { needs_activate } => {
                 if needs_activate {
                     self.ensure_soloist_active().await?;
@@ -1003,7 +1273,7 @@ impl PlaybackController {
     pub async fn set_shuffle(&self, enabled: bool) -> Result<(), PlaybackError> {
         let _cmd = self.cmd_lock.lock().await;
         self.wait_if_soloist_starting().await;
-        match self.resolve_route(None, true) {
+        match self.resolve_route(None, false) {
             RouteTarget::Soloist { needs_activate } => {
                 if needs_activate {
                     self.ensure_soloist_active().await?;
@@ -1027,7 +1297,7 @@ impl PlaybackController {
     pub async fn set_repeat(&self, mode: RepeatMode) -> Result<(), PlaybackError> {
         let _cmd = self.cmd_lock.lock().await;
         self.wait_if_soloist_starting().await;
-        match self.resolve_route(None, true) {
+        match self.resolve_route(None, false) {
             RouteTarget::Soloist { needs_activate } => {
                 if needs_activate {
                     self.ensure_soloist_active().await?;
@@ -1051,7 +1321,11 @@ impl PlaybackController {
     pub async fn deactivate_soloist(&self) -> Result<(), PlaybackError> {
         let _cmd = self.cmd_lock.lock().await;
         self.wait_if_soloist_starting().await;
+        *self.soloist_base_queue.lock() = Vec::new();
+        *self.extended_connect_tail.lock() = Vec::new();
+        self.clear_connect_meta();
         if self.soloist.status().is_active {
+            let _ = self.soloist.send_command(SoloistCommand::Pause).await;
             self.soloist
                 .send_command(SoloistCommand::Deactivate)
                 .await?;
@@ -1102,6 +1376,24 @@ impl PlaybackController {
         }
         res
     }
+}
+
+fn extract_extended_connect_tail(base: &[TrackRef], connect_queue: &[TrackRef]) -> Vec<TrackRef> {
+    if connect_queue.is_empty() {
+        return Vec::new();
+    }
+    if base.is_empty() {
+        return connect_queue.to_vec();
+    }
+    if let Some(last_base) = base.last()
+        && let Some(pos) = connect_queue.iter().rposition(|t| t.uri == last_base.uri)
+    {
+        return connect_queue[pos + 1..].to_vec();
+    }
+    if connect_queue.len() > base.len() {
+        return connect_queue[base.len()..].to_vec();
+    }
+    Vec::new()
 }
 
 fn merge_track_metadata(mut incoming: TrackRef, existing: Option<&TrackRef>) -> TrackRef {
@@ -1379,6 +1671,31 @@ mod tests {
         assert_eq!(q_snap_after.upcoming[0].name, "First Queued");
         assert_eq!(q_snap_after.upcoming[1].name, "Autoplay Pick");
         assert_eq!(q_snap_after.autoplay_uris, vec![q2_uri.to_owned()]);
+
+        // Deep queue merge: 10 Soloist items + 20 Connect queue items preserves all 20
+        // even after a subsequent 10-track QueueChanged event.
+        let ten_soloist: Vec<SoloistEntity> = (1..=10)
+            .map(|i| SoloistEntity {
+                uri: format!("spotify:track:t{i}"),
+                name: format!("Track {i}"),
+                ..Default::default()
+            })
+            .collect();
+        ctrl.apply_soloist_event(&SoloistEvent::QueueChanged {
+            upcoming: ten_soloist.clone(),
+        });
+        let twenty_api: Vec<ApiTrack> = (1..=20)
+            .map(|i| api_track(&format!("t{i}"), &format!("Track {i}"), "Artist X"))
+            .collect();
+        ctrl.hydrate_from_connect_queue(Some(&hydrated_cur), &twenty_api);
+        assert_eq!(ctrl.queue().upcoming.len(), 20);
+        assert_eq!(ctrl.queue().upcoming[19].uri, "spotify:track:t20");
+
+        ctrl.apply_soloist_event(&SoloistEvent::QueueChanged {
+            upcoming: ten_soloist,
+        });
+        assert_eq!(ctrl.queue().upcoming.len(), 20);
+        assert_eq!(ctrl.queue().upcoming[10].uri, "spotify:track:t11");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

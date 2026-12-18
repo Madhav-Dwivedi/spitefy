@@ -25,6 +25,10 @@ pub struct TrackQuery {
 #[serde(rename_all = "camelCase")]
 struct LrclibTrack {
     #[serde(default)]
+    track_name: Option<String>,
+    #[serde(default)]
+    artist_name: Option<String>,
+    #[serde(default)]
     duration: Option<f64>,
     #[serde(default)]
     synced_lyrics: Option<String>,
@@ -165,12 +169,50 @@ async fn fetch_lrclib(http: &Client, query: &TrackQuery) -> Option<Lyrics> {
         return None;
     }
     let items: Vec<LrclibTrack> = resp.json().await.ok()?;
+    let best = select_best_lrclib_match(items, query)?;
+
+    parse_lrclib_item(&best)
+}
+
+fn select_best_lrclib_match(items: Vec<LrclibTrack>, query: &TrackQuery) -> Option<LrclibTrack> {
     let target_secs = query.duration_ms as f64 / 1000.0;
-    let best = items
+    let query_title_tokens = normalized_tokens(&query.title);
+    let query_artist_tokens = normalized_tokens(&query.artist);
+    items
         .into_iter()
         .filter(|item| {
-            item.synced_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty())
-                || item.plain_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty())
+            let has_lyrics = item
+                .synced_lyrics
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || item
+                    .plain_lyrics
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+            if !has_lyrics {
+                return false;
+            }
+            if query.duration_ms > 0
+                && let Some(d) = item.duration
+                && ((d * 1000.0) - query.duration_ms as f64).abs() > 15_000.0
+            {
+                return false;
+            }
+            if !query_title_tokens.is_empty()
+                && let Some(cand_title) = item.track_name.as_deref()
+                && !cand_title.trim().is_empty()
+                && !tokens_overlap(&query_title_tokens, &normalized_tokens(cand_title))
+            {
+                return false;
+            }
+            if !query_artist_tokens.is_empty()
+                && let Some(cand_artist) = item.artist_name.as_deref()
+                && !cand_artist.trim().is_empty()
+                && !tokens_overlap(&query_artist_tokens, &normalized_tokens(cand_artist))
+            {
+                return false;
+            }
+            true
         })
         .min_by_key(|item| {
             let has_sync_penalty = if item
@@ -187,9 +229,18 @@ async fn fetch_lrclib(http: &Client, query: &TrackQuery) -> Option<Lyrics> {
                 _ => 500,
             };
             has_sync_penalty + dur_diff
-        })?;
+        })
+}
 
-    parse_lrclib_item(&best)
+fn normalized_tokens(raw: &str) -> Vec<String> {
+    raw.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
+}
+
+fn tokens_overlap(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|tok| b.iter().any(|other| other == tok))
 }
 
 fn parse_lrclib_item(item: &LrclibTrack) -> Option<Lyrics> {
@@ -202,4 +253,45 @@ fn parse_lrclib_item(item: &LrclibTrack) -> Option<Lyrics> {
         return lrc::parse_plain(plain, LyricsProvider::Lrclib);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lrclib_search_matcher_rejects_duration_or_title_artist_mismatch() {
+        let query = TrackQuery {
+            track_key: "spotify:track:test".into(),
+            title: "Car Radio".into(),
+            artist: "Twenty One Pilots".into(),
+            album: "Vessel".into(),
+            duration_ms: 268_000,
+        };
+        let items = vec![
+            LrclibTrack {
+                track_name: Some("Unrelated Song".into()),
+                artist_name: Some("Other Artist".into()),
+                duration: Some(268.0),
+                synced_lyrics: Some("[00:01.00] Wrong".into()),
+                plain_lyrics: None,
+            },
+            LrclibTrack {
+                track_name: Some("Car Radio (Extended Remix)".into()),
+                artist_name: Some("Twenty One Pilots".into()),
+                duration: Some(320.0), // > 15s off
+                synced_lyrics: Some("[00:01.00] Too long".into()),
+                plain_lyrics: None,
+            },
+            LrclibTrack {
+                track_name: Some("Car Radio".into()),
+                artist_name: Some("Twenty One Pilots".into()),
+                duration: Some(269.0),
+                synced_lyrics: Some("[00:01.00] Right".into()),
+                plain_lyrics: None,
+            },
+        ];
+        let best = select_best_lrclib_match(items, &query).unwrap();
+        assert_eq!(best.track_name.as_deref(), Some("Car Radio"));
+    }
 }

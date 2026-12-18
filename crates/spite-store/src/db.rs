@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
@@ -7,7 +8,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 4;
+static FOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -71,6 +73,15 @@ pub struct BlocklistEntry {
     pub created_at: i64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistFolder {
+    pub id: String,
+    pub name: String,
+    pub sort_order: i64,
+    pub collapsed: bool,
+    pub playlist_ids: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreStats {
     pub api_cache_rows: u64,
@@ -100,16 +111,16 @@ impl Store {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path)?;
-        configure_and_migrate(&conn)?;
+        let mut conn = Connection::open(db_path)?;
+        configure_and_migrate(&mut conn)?;
         Ok(Arc::new(Self {
             conn: Arc::new(Mutex::new(conn)),
         }))
     }
 
     pub fn open_in_memory() -> Result<Arc<Self>, StoreError> {
-        let conn = Connection::open_in_memory()?;
-        configure_and_migrate(&conn)?;
+        let mut conn = Connection::open_in_memory()?;
+        configure_and_migrate(&mut conn)?;
         Ok(Arc::new(Self {
             conn: Arc::new(Mutex::new(conn)),
         }))
@@ -186,7 +197,7 @@ impl Store {
             "INSERT INTO api_cache (cache_key, etag, payload_json, updated_at, ttl_secs)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(cache_key) DO UPDATE SET
-               etag = COALESCE(excluded.etag, api_cache.etag),
+               etag = excluded.etag,
                payload_json = excluded.payload_json,
                updated_at = excluded.updated_at,
                ttl_secs = excluded.ttl_secs",
@@ -198,11 +209,19 @@ impl Store {
     pub fn purge_expired_cache(&self) -> Result<usize, StoreError> {
         let guard = self.conn.lock();
         let now = now_epoch_secs();
-        let removed = guard.execute(
+        let removed_api = guard.execute(
             "DELETE FROM api_cache WHERE (updated_at + ttl_secs) <= ?1",
             params![now],
         )?;
-        Ok(removed)
+        let pos_cutoff = now.saturating_sub(30 * 86_400);
+        let neg_cutoff = now.saturating_sub(7 * 86_400);
+        let removed_disc = guard.execute(
+            "DELETE FROM discovery_uri_map
+             WHERE resolved_at <= ?1
+                OR (spotify_uri IS NULL AND resolved_at <= ?2)",
+            params![pos_cutoff, neg_cutoff],
+        )?;
+        Ok(removed_api + removed_disc)
     }
 
     // -----------------------------------------------------------------------
@@ -316,8 +335,12 @@ impl Store {
             && played_at.saturating_sub(prev_ts) < 30
         {
             guard.execute(
-                "UPDATE play_history SET played_at = ?1, track_json = ?2 WHERE id = ?3",
-                params![played_at, track_json, row_id],
+                "UPDATE play_history
+                 SET played_at = ?1,
+                     track_json = ?2,
+                     context_uri = COALESCE(NULLIF(?3, ''), context_uri)
+                 WHERE id = ?4",
+                params![played_at, track_json, context_uri, row_id],
             )?;
             return Ok(());
         }
@@ -568,6 +591,245 @@ impl Store {
     }
 
     // -----------------------------------------------------------------------
+    // Playlist Folders (Schema v4)
+    // -----------------------------------------------------------------------
+
+    pub fn list_playlist_folders(&self) -> Result<Vec<PlaylistFolder>, StoreError> {
+        let guard = self.conn.lock();
+        let mut folder_stmt = guard.prepare(
+            "SELECT id, name, sort_order, collapsed
+             FROM playlist_folders
+             ORDER BY sort_order ASC, created_at ASC, id ASC",
+        )?;
+        let mut folders = folder_stmt
+            .query_map([], |r| {
+                let collapsed_int: i64 = r.get(3)?;
+                Ok(PlaylistFolder {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    sort_order: r.get(2)?,
+                    collapsed: collapsed_int != 0,
+                    playlist_ids: Vec::new(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut item_stmt = guard.prepare(
+            "SELECT folder_id, playlist_id
+             FROM playlist_folder_items
+             ORDER BY sort_order ASC, playlist_id ASC",
+        )?;
+        let pairs = item_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (folder_id, playlist_id) in pairs {
+            if let Some(folder) = folders.iter_mut().find(|f| f.id == folder_id) {
+                folder.playlist_ids.push(playlist_id);
+            }
+        }
+        Ok(folders)
+    }
+
+    pub fn create_playlist_folder(&self, name: &str) -> Result<PlaylistFolder, StoreError> {
+        let trimmed = name.trim();
+        let folder_name = if trimmed.is_empty() {
+            "New Folder"
+        } else {
+            trimmed
+        };
+        let guard = self.conn.lock();
+        let now = now_epoch_secs();
+        let seq = FOLDER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("folder_{now}_{seq}");
+        let next_order: i64 = guard
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM playlist_folders",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        guard.execute(
+            "INSERT INTO playlist_folders (id, name, sort_order, collapsed, created_at)
+             VALUES (?1, ?2, ?3, 0, ?4)",
+            params![id, folder_name, next_order, now],
+        )?;
+        Ok(PlaylistFolder {
+            id,
+            name: folder_name.to_owned(),
+            sort_order: next_order,
+            collapsed: false,
+            playlist_ids: Vec::new(),
+        })
+    }
+
+    pub fn rename_playlist_folder(&self, folder_id: &str, name: &str) -> Result<bool, StoreError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let guard = self.conn.lock();
+        let changed = guard.execute(
+            "UPDATE playlist_folders SET name = ?1 WHERE id = ?2",
+            params![trimmed, folder_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn set_playlist_folder_collapsed(
+        &self,
+        folder_id: &str,
+        collapsed: bool,
+    ) -> Result<bool, StoreError> {
+        let guard = self.conn.lock();
+        let changed = guard.execute(
+            "UPDATE playlist_folders SET collapsed = ?1 WHERE id = ?2",
+            params![if collapsed { 1_i64 } else { 0_i64 }, folder_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_playlist_folder(&self, folder_id: &str) -> Result<bool, StoreError> {
+        let guard = self.conn.lock();
+        let removed = guard.execute(
+            "DELETE FROM playlist_folders WHERE id = ?1",
+            params![folder_id],
+        )?;
+        Ok(removed > 0)
+    }
+
+    pub fn move_playlist_to_folder(
+        &self,
+        playlist_id: &str,
+        folder_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let pid = normalize_playlist_id(playlist_id);
+        if pid.is_empty() {
+            return Ok(());
+        }
+        let guard = self.conn.lock();
+        match folder_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(fid) => {
+                let next_order: i64 = guard
+                    .query_row(
+                        "SELECT COALESCE(MAX(sort_order) + 1, 0)
+                         FROM playlist_folder_items
+                         WHERE folder_id = ?1",
+                        params![fid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                guard.execute(
+                    "INSERT INTO playlist_folder_items (playlist_id, folder_id, sort_order)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(playlist_id) DO UPDATE SET
+                       folder_id = excluded.folder_id,
+                       sort_order = excluded.sort_order",
+                    params![pid, fid, next_order],
+                )?;
+            }
+            None => {
+                guard.execute(
+                    "DELETE FROM playlist_folder_items WHERE playlist_id = ?1",
+                    params![pid],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn export_playlist_folders_json(&self) -> Result<String, StoreError> {
+        let folders = self.list_playlist_folders()?;
+        Ok(serde_json::to_string_pretty(&folders)?)
+    }
+
+    /// Imports playlist folders from either spitefy's exported JSON (`Vec<PlaylistFolder>` or
+    /// `{ "folders": [...] }`) or common Spotify folder JSON exports (`{ "items": [...] }`
+    /// with `type: "folder"` + playlist URIs/IDs).
+    pub fn import_playlist_folders_json(&self, raw: &str) -> Result<usize, StoreError> {
+        let imported = parse_imported_folders(raw)?;
+        if imported.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.conn.lock();
+        let tx = guard.transaction()?;
+        let now = now_epoch_secs();
+        let mut count = 0_usize;
+
+        for spec in imported {
+            let folder_name = spec.name.trim();
+            if folder_name.is_empty() {
+                continue;
+            }
+            let existing_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM playlist_folders WHERE LOWER(name) = LOWER(?1) LIMIT 1",
+                    params![folder_name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+
+            let folder_id = if let Some(id) = existing_id {
+                id
+            } else {
+                let seq = FOLDER_SEQ.fetch_add(1, Ordering::Relaxed);
+                let id = if !spec.id.is_empty() {
+                    spec.id.clone()
+                } else {
+                    format!("folder_{now}_{seq}")
+                };
+                let next_order: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM playlist_folders",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                tx.execute(
+                    "INSERT OR REPLACE INTO playlist_folders (id, name, sort_order, collapsed, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        id,
+                        folder_name,
+                        next_order,
+                        if spec.collapsed { 1_i64 } else { 0_i64 },
+                        now
+                    ],
+                )?;
+                id
+            };
+
+            let mut item_order: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(sort_order) + 1, 0)
+                     FROM playlist_folder_items
+                     WHERE folder_id = ?1",
+                    params![folder_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+
+            for raw_pid in spec.playlist_ids {
+                let pid = normalize_playlist_id(&raw_pid);
+                if pid.is_empty() {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO playlist_folder_items (playlist_id, folder_id, sort_order)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(playlist_id) DO UPDATE SET
+                       folder_id = excluded.folder_id,
+                       sort_order = excluded.sort_order",
+                    params![pid, folder_id, item_order],
+                )?;
+                item_order += 1;
+            }
+            count += 1;
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    // -----------------------------------------------------------------------
     // Diagnostics
     // -----------------------------------------------------------------------
 
@@ -601,7 +863,106 @@ fn normalize_blocklist_key(kind: &str, target_key: &str) -> Option<(&'static str
     }
 }
 
-fn configure_and_migrate(conn: &Connection) -> Result<(), StoreError> {
+fn normalize_playlist_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("spotify:playlist:") {
+        return rest.trim().to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn parse_imported_folders(raw: &str) -> Result<Vec<PlaylistFolder>, StoreError> {
+    if let Ok(direct) = serde_json::from_str::<Vec<PlaylistFolder>>(raw) {
+        return Ok(direct);
+    }
+    #[derive(Deserialize)]
+    struct WrappedFolders {
+        #[serde(default)]
+        folders: Vec<PlaylistFolder>,
+    }
+    if let Ok(wrapped) = serde_json::from_str::<WrappedFolders>(raw)
+        && !wrapped.folders.is_empty()
+    {
+        return Ok(wrapped.folders);
+    }
+
+    // Fallback: parse Spotify Web Player / Spicetify folder tree JSON recursively.
+    let root: serde_json::Value = serde_json::from_str(raw)?;
+    let mut out = Vec::new();
+    collect_spotify_folder_nodes(&root, &mut out);
+    Ok(out)
+}
+
+fn collect_spotify_folder_nodes(node: &serde_json::Value, out: &mut Vec<PlaylistFolder>) {
+    let Some(obj) = node.as_object() else {
+        if let Some(arr) = node.as_array() {
+            for entry in arr {
+                collect_spotify_folder_nodes(entry, out);
+            }
+        }
+        return;
+    };
+
+    let children = obj
+        .get("children")
+        .or_else(|| obj.get("items"))
+        .or_else(|| obj.get("contents"))
+        .and_then(|v| v.as_array());
+
+    let node_type = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let is_folder = node_type.eq_ignore_ascii_case("folder")
+        || (obj.get("name").is_some() && children.is_some());
+
+    if is_folder
+        && let Some(name) = obj.get("name").and_then(|v| v.as_str())
+        && let Some(child_arr) = children
+    {
+        let mut playlist_ids = Vec::new();
+        for child in child_arr {
+            if let Some(pid) = child
+                .as_str()
+                .map(normalize_playlist_id)
+                .filter(|s| !s.is_empty())
+            {
+                playlist_ids.push(pid);
+            } else if let Some(cobj) = child.as_object() {
+                let ctype = cobj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if !ctype.eq_ignore_ascii_case("folder")
+                    && let Some(uri_or_id) = cobj
+                        .get("uri")
+                        .or_else(|| cobj.get("id"))
+                        .and_then(|v| v.as_str())
+                {
+                    let pid = normalize_playlist_id(uri_or_id);
+                    if !pid.is_empty() {
+                        playlist_ids.push(pid);
+                    }
+                } else {
+                    collect_spotify_folder_nodes(child, out);
+                }
+            }
+        }
+        out.push(PlaylistFolder {
+            id: String::new(),
+            name: name.to_owned(),
+            sort_order: out.len() as i64,
+            collapsed: false,
+            playlist_ids,
+        });
+        return;
+    }
+
+    if let Some(child_arr) = children {
+        for entry in child_arr {
+            collect_spotify_folder_nodes(entry, out);
+        }
+    }
+}
+
+fn configure_and_migrate(conn: &mut Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -610,7 +971,8 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), StoreError> {
     )?;
     let current_version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if current_version < 1 {
-        conn.execute_batch(
+        let tx = conn.transaction()?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS api_cache (
                  cache_key TEXT PRIMARY KEY,
                  etag TEXT,
@@ -661,10 +1023,12 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), StoreError> {
                  resolved_at INTEGER NOT NULL
              );",
         )?;
-        conn.pragma_update(None, "user_version", 1_u32)?;
+        tx.pragma_update(None, "user_version", 1_u32)?;
+        tx.commit()?;
     }
     if current_version < 2 {
-        conn.execute_batch(
+        let tx = conn.transaction()?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS discovery_blocklist (
                  kind TEXT NOT NULL CHECK (kind IN ('track', 'artist')),
                  target_key TEXT NOT NULL,
@@ -675,7 +1039,38 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), StoreError> {
              CREATE INDEX IF NOT EXISTS idx_discovery_blocklist_created
                  ON discovery_blocklist (created_at DESC);",
         )?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.pragma_update(None, "user_version", 2_u32)?;
+        tx.commit()?;
+    }
+    if current_version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_artist_releases_artist_fetched
+                 ON artist_releases (artist_id, fetched_at);",
+        )?;
+        tx.pragma_update(None, "user_version", 3_u32)?;
+        tx.commit()?;
+    }
+    if current_version < 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS playlist_folders (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 sort_order INTEGER NOT NULL DEFAULT 0,
+                 collapsed INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS playlist_folder_items (
+                 playlist_id TEXT PRIMARY KEY,
+                 folder_id TEXT NOT NULL REFERENCES playlist_folders(id) ON DELETE CASCADE,
+                 sort_order INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_playlist_folder_items_folder
+                 ON playlist_folder_items (folder_id, sort_order ASC);",
+        )?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -813,5 +1208,91 @@ mod tests {
             .unwrap();
         let sample = store.cached_playlist_tracks_sample(10).unwrap();
         assert_eq!(sample.len(), 2);
+    }
+
+    #[test]
+    fn etag_clears_context_backfills_and_cache_purges_discovery() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .set_api_cache_at("k", Some("\"v1\""), "{}", 1000, 60)
+            .unwrap();
+        store.set_api_cache_at("k", None, "{}", 1010, 60).unwrap();
+        assert_eq!(store.get_api_cache("k").unwrap().unwrap().etag, None);
+
+        store
+            .record_play_at("spotify:track:x", r#"{"name":"X"}"#, None, 500)
+            .unwrap();
+        store
+            .record_play_at(
+                "spotify:track:x",
+                r#"{"name":"X"}"#,
+                Some("spotify:playlist:ctx1"),
+                510,
+            )
+            .unwrap();
+        let hist = store.recent_history(5).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].context_uri.as_deref(), Some("spotify:playlist:ctx1"));
+
+        // Backdated negative & positive mappings purge when stale.
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "INSERT INTO discovery_uri_map (lookup_key, spotify_uri, payload_json, resolved_at)
+                 VALUES ('neg_old', NULL, NULL, 100), ('pos_old', 'spotify:track:1', '{}', 100)",
+                [],
+            )
+            .unwrap();
+        }
+        let purged = store.purge_expired_cache().unwrap();
+        assert!(purged >= 2);
+    }
+
+    #[test]
+    fn playlist_folders_crud_and_spotify_json_import_work() {
+        let store = Store::open_in_memory().unwrap();
+        let rock = store.create_playlist_folder("Rock").unwrap();
+        assert_eq!(rock.name, "Rock");
+        store.move_playlist_to_folder("pl1", Some(&rock.id)).unwrap();
+        store
+            .move_playlist_to_folder("spotify:playlist:pl2", Some(&rock.id))
+            .unwrap();
+        assert!(store.set_playlist_folder_collapsed(&rock.id, true).unwrap());
+        assert!(store.rename_playlist_folder(&rock.id, "Alt Rock").unwrap());
+
+        let folders = store.list_playlist_folders().unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].name, "Alt Rock");
+        assert!(folders[0].collapsed);
+        assert_eq!(folders[0].playlist_ids, vec!["pl1", "pl2"]);
+
+        let exported = store.export_playlist_folders_json().unwrap();
+        assert!(store.delete_playlist_folder(&rock.id).unwrap());
+        assert!(store.list_playlist_folders().unwrap().is_empty());
+
+        let imported = store.import_playlist_folders_json(&exported).unwrap();
+        assert_eq!(imported, 1);
+        let reloaded = store.list_playlist_folders().unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].playlist_ids, vec!["pl1", "pl2"]);
+
+        let spotify_tree = r#"{
+            "type": "folder",
+            "name": "Workout",
+            "children": [
+                { "type": "playlist", "uri": "spotify:playlist:w1" },
+                { "type": "playlist", "uri": "spotify:playlist:w2" }
+            ]
+        }"#;
+        let tree_count = store.import_playlist_folders_json(spotify_tree).unwrap();
+        assert_eq!(tree_count, 1);
+        let all = store.list_playlist_folders().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].name, "Workout");
+        assert_eq!(all[1].playlist_ids, vec!["w1", "w2"]);
+
+        store.move_playlist_to_folder("w1", None).unwrap();
+        let after_unassign = store.list_playlist_folders().unwrap();
+        assert_eq!(after_unassign[1].playlist_ids, vec!["w2"]);
     }
 }

@@ -573,25 +573,59 @@ impl SpotifyAuth {
 
         match self.refresh_grant(&client_id, &existing_grant).await {
             Ok(updated) => {
+                let still_current = {
+                    let session = self.session.lock();
+                    session.client_id == client_id
+                        && session
+                            .grant
+                            .as_ref()
+                            .is_some_and(|g| g.refresh_token == existing_grant.refresh_token)
+                };
+                if !still_current {
+                    return Err(TokenError::NotAuthenticated(
+                        "Spotify session changed during token refresh.".to_owned(),
+                    ));
+                }
                 if let Err(err) = self.vault.save(&updated).await {
                     log::warn!("failed to persist refreshed Spotify token: {err}");
                 }
                 let token = updated.access_token.clone();
                 let mut session = self.session.lock();
-                if session.client_id == client_id {
+                if session.client_id == client_id
+                    && session
+                        .grant
+                        .as_ref()
+                        .is_some_and(|g| g.refresh_token == existing_grant.refresh_token)
+                {
                     session.grant = Some(updated);
                     session.error = None;
                     self.publish_status(&session);
+                    Ok(token)
+                } else {
+                    Err(TokenError::NotAuthenticated(
+                        "Spotify session changed during token refresh.".to_owned(),
+                    ))
                 }
-                Ok(token)
             }
             Err(err) => {
                 if err.invalid_grant {
-                    let _ = self.vault.erase().await;
-                    let mut session = self.session.lock();
-                    session.grant = None;
-                    session.error = Some(err.message.clone());
-                    self.publish_status(&session);
+                    let still_current = {
+                        let mut session = self.session.lock();
+                        let matches = session.client_id == client_id
+                            && session
+                                .grant
+                                .as_ref()
+                                .is_some_and(|g| g.refresh_token == existing_grant.refresh_token);
+                        if matches {
+                            session.grant = None;
+                            session.error = Some(err.message.clone());
+                            self.publish_status(&session);
+                        }
+                        matches
+                    };
+                    if still_current {
+                        let _ = self.vault.erase().await;
+                    }
                     Err(TokenError::NotAuthenticated(err.message))
                 } else {
                     Err(TokenError::Transient(err.message))
@@ -861,6 +895,10 @@ async fn await_callback(
                 };
                 match read_callback_request(&mut stream, expected_state).await {
                     CallbackOutcome::Ignore => continue,
+                    CallbackOutcome::StaleState(msg) => {
+                        let _ = write_callback_html(&mut stream, false, &msg).await;
+                        continue;
+                    }
                     CallbackOutcome::Code(code) => {
                         let _ = write_callback_html(&mut stream, true, "Signed in to spitefy. You can close this tab.").await;
                         drop(listener);
@@ -879,6 +917,7 @@ async fn await_callback(
 
 enum CallbackOutcome {
     Ignore,
+    StaleState(String),
     Code(String),
     Rejected(String),
 }
@@ -922,7 +961,10 @@ async fn read_callback_request(stream: &mut TcpStream, expected_state: &str) -> 
         }
     }
     if state.as_deref() != Some(expected_state) {
-        return CallbackOutcome::Rejected("OAuth state mismatch. Please try again.".to_owned());
+        return CallbackOutcome::StaleState(
+            "Stale or mismatched OAuth state. Complete sign-in in the newest browser tab."
+                .to_owned(),
+        );
     }
     if let Some(err) = error {
         return CallbackOutcome::Rejected(format!("Spotify authorization declined: {err}"));

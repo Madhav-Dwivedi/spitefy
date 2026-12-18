@@ -93,8 +93,25 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn load_or_default(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => Self::default(),
+            Ok(raw) => match serde_json::from_str::<Self>(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    log::warn!(
+                        "corrupt settings file at {}: {err}; backing up to .json.corrupt and using defaults",
+                        path.display()
+                    );
+                    let backup = path.with_extension("json.corrupt");
+                    if let Err(copy_err) = std::fs::copy(path, &backup) {
+                        log::warn!("failed to back up corrupt settings file: {copy_err}");
+                    }
+                    Self::default()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(err) => {
+                log::warn!("could not read settings file at {}: {err}", path.display());
+                Self::default()
+            }
         }
     }
 
@@ -181,6 +198,12 @@ mod tests {
         updated.save_atomic(&path).unwrap();
         let reloaded = AppSettings::load_or_default(&path);
         assert_eq!(updated, reloaded);
+
+        // Corrupt settings file logs a warning, backs up to .json.corrupt, and returns defaults.
+        std::fs::write(&path, "{not valid json").unwrap();
+        let fallback = AppSettings::load_or_default(&path);
+        assert_eq!(fallback, AppSettings::default());
+        assert!(path.with_extension("json.corrupt").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

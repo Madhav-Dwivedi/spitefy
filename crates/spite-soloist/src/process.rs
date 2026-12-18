@@ -40,6 +40,9 @@ pub(crate) fn send_graceful_stop(pid: u32) -> bool {
             let attached_child = !has_console && AttachConsole(pid).is_ok();
             let handler_installed = SetConsoleCtrlHandler(Some(ignore_ctrl), true).is_ok();
             let sent = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid).is_ok();
+            if sent {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
             if handler_installed {
                 let _ = SetConsoleCtrlHandler(Some(ignore_ctrl), false);
             }

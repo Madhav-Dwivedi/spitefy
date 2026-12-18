@@ -403,7 +403,7 @@ impl ConnectDisallows {
     pub fn is_restricted_participant(&self) -> bool {
         self.interrupting_playback
             || self.transferring_playback
-            || (self.toggling_shuffle && self.toggling_repeat_context)
+            || (self.pausing && self.resuming)
     }
 
     pub fn any_disallowed(&self) -> bool {
@@ -534,7 +534,8 @@ mod tests {
                     "seeking": true,
                     "skipping_prev": true,
                     "toggling_shuffle": true,
-                    "toggling_repeat_context": true
+                    "toggling_repeat_context": true,
+                    "transferring_playback": true
                 }
             }
         }"#;
@@ -552,6 +553,23 @@ mod tests {
         assert!(parsed.actions.disallows.skipping_prev);
         assert!(parsed.actions.disallows.is_restricted_participant());
         assert!(parsed.actions.disallows.any_disallowed());
+
+        // Single-track / radio contexts set toggling_shuffle + toggling_repeat_context;
+        // that alone must NOT flag a device as a restricted Jam participant.
+        let radio_disallows = ConnectDisallows {
+            toggling_shuffle: true,
+            toggling_repeat_context: true,
+            pausing: true,
+            ..Default::default()
+        };
+        assert!(!radio_disallows.is_restricted_participant());
+
+        let locked_transport = ConnectDisallows {
+            pausing: true,
+            resuming: true,
+            ..Default::default()
+        };
+        assert!(locked_transport.is_restricted_participant());
 
         let with_null_ctx = r#"{
             "device": null,

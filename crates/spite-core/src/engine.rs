@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use spite_soloist::{
     RepeatMode, SoloistCommand, SoloistConfig, SoloistError, SoloistEvent, SoloistManager,
     SoloistState,
 };
-use spite_store::{AppPaths, AppSettings, BlocklistEntry, Store, StoreError};
+use spite_store::{AppPaths, AppSettings, BlocklistEntry, PlaylistFolder, Store, StoreError};
 use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -129,6 +130,7 @@ pub struct AppEngine {
     events_tx: broadcast::Sender<AppEvent>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     last_stats_refresh: Mutex<Instant>,
+    sync_lock: Mutex<()>,
 }
 
 impl AppEngine {
@@ -197,6 +199,7 @@ impl AppEngine {
             events_tx,
             tasks: Mutex::new(Vec::new()),
             last_stats_refresh: Mutex::new(Instant::now()),
+            sync_lock: Mutex::new(()),
         });
         engine.spawn_watchers();
         Ok(engine)
@@ -550,7 +553,13 @@ impl AppEngine {
             self.api.saved_albums(16, 0),
         );
 
-        let raw_recent: Vec<TrackRef> = match propagate_critical_api_err(recent_res)? {
+        let recently_played_api = propagate_critical_api_err(recent_res)?;
+        let recent_playlist_ids = collect_recent_playlist_ids(
+            recently_played_api.as_ref(),
+            &self.store,
+        );
+
+        let raw_recent: Vec<TrackRef> = match recently_played_api {
             Some(cursor) => cursor
                 .items
                 .iter()
@@ -564,7 +573,7 @@ impl AppEngine {
                 .filter_map(|row| serde_json::from_str::<TrackRef>(&row.track_json).ok())
                 .collect(),
         };
-        let mut seen_uris = std::collections::HashSet::with_capacity(raw_recent.len());
+        let mut seen_uris = HashSet::with_capacity(raw_recent.len());
         let mut recently_played = Vec::with_capacity(24);
         for tr in raw_recent {
             if !tr.uri.is_empty() && !seen_uris.insert(tr.uri.clone()) {
@@ -593,9 +602,12 @@ impl AppEngine {
                     .collect()
             })
             .unwrap_or_default();
-        let quick_playlists = propagate_critical_api_err(playlists_res)?
+        let my_playlists: Vec<PlaylistSummary> = propagate_critical_api_err(playlists_res)?
             .map(|p| p.items.iter().map(PlaylistSummary::from).collect())
             .unwrap_or_default();
+        let quick_playlists = self
+            .resolve_recent_playlists(recent_playlist_ids, &my_playlists, 10)
+            .await;
         let saved_albums = propagate_critical_api_err(albums_res)?
             .map(|p| {
                 p.items
@@ -862,6 +874,20 @@ impl AppEngine {
             .map_err(AppError::from)
     }
 
+    pub async fn play_context_with_fallback_uris(
+        &self,
+        context_uri: &str,
+        offset: Option<PlayOffset>,
+        fallback_uris: &[String],
+        start_index: usize,
+    ) -> Result<(), AppError> {
+        self.on_manual_play_reset();
+        self.playback
+            .play_context_with_fallback_uris(context_uri, offset, fallback_uris, start_index)
+            .await
+            .map_err(AppError::from)
+    }
+
     pub async fn play_track_list(
         &self,
         uris: &[String],
@@ -872,6 +898,53 @@ impl AppEngine {
             .play_track_list(uris, start_index)
             .await
             .map_err(AppError::from)
+    }
+
+    // -----------------------------------------------------------------------
+    // Playlist Folders (SQLite v4)
+    // -----------------------------------------------------------------------
+
+    pub fn list_playlist_folders(&self) -> Result<Vec<PlaylistFolder>, AppError> {
+        Ok(self.store.list_playlist_folders()?)
+    }
+
+    pub fn create_playlist_folder(&self, name: &str) -> Result<PlaylistFolder, AppError> {
+        Ok(self.store.create_playlist_folder(name)?)
+    }
+
+    pub fn rename_playlist_folder(&self, folder_id: &str, name: &str) -> Result<bool, AppError> {
+        Ok(self.store.rename_playlist_folder(folder_id, name)?)
+    }
+
+    pub fn set_playlist_folder_collapsed(
+        &self,
+        folder_id: &str,
+        collapsed: bool,
+    ) -> Result<bool, AppError> {
+        Ok(self
+            .store
+            .set_playlist_folder_collapsed(folder_id, collapsed)?)
+    }
+
+    pub fn delete_playlist_folder(&self, folder_id: &str) -> Result<bool, AppError> {
+        Ok(self.store.delete_playlist_folder(folder_id)?)
+    }
+
+    pub fn move_playlist_to_folder(
+        &self,
+        playlist_id: &str,
+        folder_id: Option<&str>,
+    ) -> Result<(), AppError> {
+        self.store.move_playlist_to_folder(playlist_id, folder_id)?;
+        Ok(())
+    }
+
+    pub fn export_playlist_folders_json(&self) -> Result<String, AppError> {
+        Ok(self.store.export_playlist_folders_json()?)
+    }
+
+    pub fn import_playlist_folders_json(&self, raw: &str) -> Result<usize, AppError> {
+        Ok(self.store.import_playlist_folders_json(raw)?)
     }
 
     // -----------------------------------------------------------------------
@@ -1137,6 +1210,37 @@ impl AppEngine {
 
     pub async fn deactivate_soloist(&self) -> Result<(), AppError> {
         self.playback.deactivate_soloist().await?;
+        self.sync_state();
+        Ok(())
+    }
+
+    pub async fn activate_soloist(&self) -> Result<(), AppError> {
+        if !self.soloist.status().logged_in {
+            return Err(AppError::Message(self.soloist.not_ready_message()));
+        }
+        self.playback.set_explicit_remote_device(false);
+        self.playback.set_preferred_remote_device(None);
+        self.playback.clear_connect_meta();
+        let activated = self
+            .soloist
+            .activate_and_wait(Duration::from_secs(4))
+            .await?;
+        if !activated {
+            let soloist_name = self.soloist.status().device_name;
+            let mut dev_id = self.soloist.device_id();
+            if dev_id.is_none()
+                && let Ok(devices) = self.api.devices().await
+            {
+                dev_id = devices
+                    .into_iter()
+                    .find(|d| d.name.eq_ignore_ascii_case(&soloist_name))
+                    .and_then(|d| d.id);
+            }
+            if let Some(id) = dev_id {
+                self.api.transfer_playback(&id, false).await?;
+            }
+        }
+        self.playback.set_optimistic_soloist_target();
         self.sync_state();
         Ok(())
     }
@@ -1455,7 +1559,6 @@ impl AppEngine {
     }
 
     pub async fn transfer_device(&self, device_id: &str, play: bool) -> Result<(), AppError> {
-        self.api.transfer_playback(device_id, play).await?;
         let soloist_name = self.soloist.status().device_name;
         let matching_dev = self
             .state_tx
@@ -1468,11 +1571,19 @@ impl AppEngine {
             || matching_dev
                 .as_ref()
                 .is_some_and(|d| d.name.eq_ignore_ascii_case(&soloist_name));
+
+        if !is_soloist {
+            // Stop & yield local Soloist BEFORE transferring so both devices never play at once.
+            let _ = self.playback.deactivate_soloist().await;
+        }
+
+        self.api.transfer_playback(device_id, play).await?;
         self.playback.set_explicit_remote_device(!is_soloist);
         self.playback
             .set_preferred_remote_device((!is_soloist).then(|| device_id.to_owned()));
 
         if is_soloist {
+            self.playback.clear_connect_meta();
             self.playback.set_optimistic_soloist_target();
             if !self.soloist.status().is_active && self.soloist.status().logged_in {
                 let _ = self.soloist.send_command(SoloistCommand::Activate).await;
@@ -1538,14 +1649,18 @@ impl AppEngine {
                             }
                             engine.sync_state();
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            engine.reconcile_autoplay_queue(false);
+                            engine.sync_state();
+                            continue;
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
             }));
         }
 
-        // Watch Soloist status
+        // Watch Soloist status (probe Connect before auto-activating to avoid stealing MADDY_PC)
         {
             let engine = Arc::clone(self);
             let mut rx = self.soloist.subscribe_status();
@@ -1560,9 +1675,21 @@ impl AppEngine {
                             && engine.playback.snapshot().status != PlaybackStatus::Playing
                         {
                             auto_activated_session = Some(sid);
-                            let soloist = Arc::clone(&engine.soloist);
+                            let eng = Arc::clone(&engine);
                             tokio::spawn(async move {
-                                let _ = soloist.send_command(SoloistCommand::Activate).await;
+                                if eng.auth.status().connected {
+                                    let _ = eng.playback.refresh_connect_state().await;
+                                }
+                                let snap = eng.playback.snapshot();
+                                let cur_status = eng.soloist.status();
+                                if cur_status.state == SoloistState::Ready
+                                    && cur_status.logged_in
+                                    && !cur_status.is_active
+                                    && !eng.playback.is_explicit_remote()
+                                    && snap.status != PlaybackStatus::Playing
+                                {
+                                    let _ = eng.soloist.send_command(SoloistCommand::Activate).await;
+                                }
                             });
                         }
                     }
@@ -1609,7 +1736,7 @@ impl AppEngine {
             }));
         }
 
-        // Poll Remote Connect playback & queue when Soloist isn't active
+        // Poll Remote Connect playback, deep queue tail & split-brain guard cleanly
         {
             let engine = Arc::clone(self);
             handles.push(tokio::spawn(async move {
@@ -1617,6 +1744,10 @@ impl AppEngine {
                 let mut ticker = tokio::time::interval_at(start, Duration::from_secs(10));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut quota_paused_until: Option<Instant> = None;
+                let mut last_split_brain_check = Instant::now();
+                let mut last_paused_connect_poll: Option<Instant> = None;
+                let mut last_deep_queue_anchor: Option<String> = None;
+                let mut hydration_attempted: HashMap<String, Instant> = HashMap::new();
                 loop {
                     ticker.tick().await;
                     if !engine.auth.status().connected {
@@ -1625,68 +1756,130 @@ impl AppEngine {
                     if quota_paused_until.is_some_and(|until| Instant::now() < until) {
                         continue;
                     }
+                    if hydration_attempted.len() > 200 {
+                        let cutoff = Instant::now() - Duration::from_secs(300);
+                        hydration_attempted.retain(|_, ts| *ts >= cutoff);
+                    }
+
                     if engine.soloist.status().is_active {
                         let jam_enabled = engine.jam.is_companion_enabled();
-                        let cur_missing_name = engine
-                            .playback
-                            .snapshot()
+                        let pb = engine.playback.snapshot();
+                        let q_snap = engine.playback.queue();
+                        let cur_uri = pb.current_track.as_ref().map(|t| t.uri.clone());
+                        let cur_missing_name = pb
                             .current_track
                             .as_ref()
-                            .is_some_and(|t| t.name.trim().is_empty());
-                        let q_missing_name = engine
-                            .playback
-                            .queue()
-                            .upcoming
-                            .iter()
-                            .any(|t| t.name.trim().is_empty());
-                        if !cur_missing_name && !q_missing_name && !jam_enabled {
+                            .is_some_and(|t| {
+                                t.name.trim().is_empty()
+                                    && !hydration_attempted
+                                        .get(&t.uri)
+                                        .is_some_and(|ts| ts.elapsed() < Duration::from_secs(300))
+                            });
+                        let q_missing_name = q_snap.upcoming.iter().any(|t| {
+                            t.name.trim().is_empty()
+                                && !hydration_attempted
+                                    .get(&t.uri)
+                                    .is_some_and(|ts| ts.elapsed() < Duration::from_secs(300))
+                        });
+                        let anchor = format!(
+                            "{}|{}",
+                            cur_uri.as_deref().unwrap_or(""),
+                            q_snap.upcoming.first().map(|t| t.uri.as_str()).unwrap_or("")
+                        );
+                        let need_deep_queue = pb.status == PlaybackStatus::Playing
+                            && !anchor.is_empty()
+                            && last_deep_queue_anchor.as_deref() != Some(anchor.as_str())
+                            && q_snap.upcoming.len() <= 10;
+                        let need_split_brain_probe =
+                            last_split_brain_check.elapsed() >= Duration::from_secs(45);
+
+                        if !cur_missing_name
+                            && !q_missing_name
+                            && !jam_enabled
+                            && !need_deep_queue
+                            && !need_split_brain_probe
+                        {
                             continue;
                         }
-                        if cur_missing_name || jam_enabled {
+
+                        if cur_missing_name || jam_enabled || need_split_brain_probe {
+                            last_split_brain_check = Instant::now();
                             match engine.playback.refresh_connect_state().await {
                                 Ok(()) => {}
                                 Err(PlaybackError::SpotifyApi(ApiError::QuotaExceeded { .. })) => {
-                                    quota_paused_until = Some(Instant::now() + Duration::from_secs(600));
+                                    quota_paused_until =
+                                        Some(Instant::now() + Duration::from_secs(600));
                                     continue;
                                 }
                                 Err(_) => {}
                             }
-                        }
-                        match engine.api.queue().await {
-                            Ok(q) => {
-                                engine
-                                    .playback
-                                    .hydrate_from_connect_queue(q.currently_playing.as_ref(), &q.queue);
-                                if jam_enabled {
-                                    let q_tracks: Vec<TrackRef> =
-                                        q.queue.iter().map(TrackRef::from_api_track).collect();
-                                    let snap_cur = engine
-                                        .playback
-                                        .snapshot()
-                                        .current_track
-                                        .map(|t| t.uri);
-                                    let q_state = engine.playback.queue();
-                                    let upcoming_for_jam = if q_tracks.is_empty() {
-                                        q_state.upcoming.as_slice()
-                                    } else {
-                                        q_tracks.as_slice()
-                                    };
-                                    engine.jam.reconcile_queue(
-                                        snap_cur.as_deref(),
-                                        upcoming_for_jam,
-                                        &q_state.local_queued_uris,
-                                        &q_state.autoplay_uris,
-                                    );
-                                }
+                            if !engine.soloist.status().is_active {
                                 engine.sync_state();
+                                continue;
                             }
-                            Err(ApiError::QuotaExceeded { .. }) => {
-                                quota_paused_until = Some(Instant::now() + Duration::from_secs(600));
+                        }
+
+                        if cur_missing_name || q_missing_name || jam_enabled || need_deep_queue {
+                            if let Some(ref uri) = cur_uri
+                                && cur_missing_name
+                            {
+                                hydration_attempted.insert(uri.clone(), Instant::now());
                             }
-                            Err(_) => {}
+                            for tr in &q_snap.upcoming {
+                                if tr.name.trim().is_empty() {
+                                    hydration_attempted.insert(tr.uri.clone(), Instant::now());
+                                }
+                            }
+                            last_deep_queue_anchor = Some(anchor);
+                            match engine.api.queue().await {
+                                Ok(q) => {
+                                    engine.playback.hydrate_from_connect_queue(
+                                        q.currently_playing.as_ref(),
+                                        &q.queue,
+                                    );
+                                    if jam_enabled {
+                                        let q_tracks: Vec<TrackRef> =
+                                            q.queue.iter().map(TrackRef::from_api_track).collect();
+                                        let snap_cur = engine
+                                            .playback
+                                            .snapshot()
+                                            .current_track
+                                            .map(|t| t.uri);
+                                        let q_state = engine.playback.queue();
+                                        let upcoming_for_jam = if q_tracks.is_empty() {
+                                            q_state.upcoming.as_slice()
+                                        } else {
+                                            q_tracks.as_slice()
+                                        };
+                                        engine.jam.reconcile_queue(
+                                            snap_cur.as_deref(),
+                                            upcoming_for_jam,
+                                            &q_state.local_queued_uris,
+                                            &q_state.autoplay_uris,
+                                        );
+                                    }
+                                    engine.sync_state();
+                                }
+                                Err(ApiError::QuotaExceeded { .. }) => {
+                                    quota_paused_until =
+                                        Some(Instant::now() + Duration::from_secs(600));
+                                }
+                                Err(_) => {}
+                            }
                         }
                         continue;
                     }
+
+                    // RemoteConnect / idle mode: back off paused/idle Connect polling to 30s.
+                    let prev_snap = engine.playback.snapshot();
+                    if prev_snap.status != PlaybackStatus::Playing
+                        && last_paused_connect_poll
+                            .is_some_and(|ts| ts.elapsed() < Duration::from_secs(30))
+                    {
+                        continue;
+                    }
+                    last_paused_connect_poll = Some(Instant::now());
+
                     match engine.playback.refresh_connect_state().await {
                         Ok(()) => {}
                         Err(PlaybackError::SpotifyApi(ApiError::QuotaExceeded { .. })) => {
@@ -1698,17 +1891,25 @@ impl AppEngine {
                     if engine.soloist.status().is_active {
                         continue;
                     }
+                    let snap_after = engine.playback.snapshot();
+                    if snap_after.status != PlaybackStatus::Playing {
+                        continue;
+                    }
+                    last_paused_connect_poll = None;
+
                     match engine.api.queue().await {
                         Ok(q) => {
                             let upcoming: Vec<TrackRef> =
                                 q.queue.iter().map(TrackRef::from_api_track).collect();
-                            let cur_uri = engine.playback.snapshot().current_track.map(|t| t.uri);
+                            let cur_uri = snap_after.current_track.map(|t| t.uri);
                             let active_auto = engine.autoplay.prune_with_upcoming(
                                 cur_uri.as_deref(),
                                 &upcoming,
                                 true,
                             );
-                            engine.playback.set_remote_upcoming(upcoming.clone(), active_auto.clone());
+                            engine
+                                .playback
+                                .set_remote_upcoming(upcoming.clone(), active_auto.clone());
                             let local_uris = engine.playback.queue().local_queued_uris;
                             engine.jam.reconcile_queue(
                                 cur_uri.as_deref(),
@@ -1717,7 +1918,6 @@ impl AppEngine {
                                 &active_auto,
                             );
                             engine.sync_state();
-                            engine.spawn_autoplay_check();
                         }
                         Err(ApiError::QuotaExceeded { .. }) => {
                             quota_paused_until = Some(Instant::now() + Duration::from_secs(600));
@@ -1731,7 +1931,70 @@ impl AppEngine {
         *self.tasks.lock() = handles;
     }
 
+    async fn resolve_recent_playlists(
+        &self,
+        recent_ids: Vec<String>,
+        my_playlists: &[PlaylistSummary],
+        cap: usize,
+    ) -> Vec<PlaylistSummary> {
+        let by_id: HashMap<&str, &PlaylistSummary> = my_playlists
+            .iter()
+            .map(|p| (p.id.as_str(), p))
+            .collect();
+        let mut out = Vec::with_capacity(cap);
+        let mut seen = HashSet::with_capacity(cap);
+        let mut remote_fetches = 0_u8;
+
+        for pid in recent_ids {
+            if !seen.insert(pid.clone()) {
+                continue;
+            }
+            if let Some(local) = by_id.get(pid.as_str()) {
+                out.push((*local).clone());
+            } else if remote_fetches < 4 {
+                remote_fetches += 1;
+                if let Ok(pl) = self.api.playlist(&pid).await {
+                    let summary = PlaylistSummary {
+                        id: pl.id,
+                        uri: pl.uri,
+                        name: pl.name,
+                        description: pl.description.unwrap_or_default(),
+                        owner_name: pl.owner.display_name.unwrap_or(pl.owner.id),
+                        snapshot_id: pl.snapshot_id,
+                        track_count: pl
+                            .items
+                            .as_ref()
+                            .map(|p| p.total)
+                            .unwrap_or(0),
+                        cover_url: pl
+                            .images
+                            .as_ref()
+                            .and_then(|imgs| imgs.first())
+                            .map(|i| i.url.clone())
+                            .unwrap_or_default(),
+                        public: pl.public.unwrap_or(false),
+                    };
+                    out.push(summary);
+                }
+            }
+            if out.len() >= cap {
+                return out;
+            }
+        }
+
+        for pl in my_playlists {
+            if seen.insert(pl.id.clone()) {
+                out.push(pl.clone());
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     fn sync_state(&self) {
+        let _sync = self.sync_lock.lock();
         let auth = self.auth.status();
         let soloist = self.soloist.status();
         let playback = self.playback.snapshot();
@@ -1790,6 +2053,37 @@ impl AppEngine {
             changed
         });
     }
+}
+
+fn collect_recent_playlist_ids(
+    recent_api: Option<&spite_api::CursorPaging<spite_api::PlayHistoryItem>>,
+    store: &Store,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_ctx = |uri: &str| {
+        if let Some(id) = uri.strip_prefix("spotify:playlist:")
+            && !id.trim().is_empty()
+            && seen.insert(id.to_owned())
+        {
+            ids.push(id.to_owned());
+        }
+    };
+    if let Some(cursor) = recent_api {
+        for item in &cursor.items {
+            if let Some(ctx) = item.context.as_ref() {
+                push_ctx(&ctx.uri);
+            }
+        }
+    }
+    if let Ok(local_rows) = store.recent_history(40) {
+        for row in local_rows {
+            if let Some(uri) = row.context_uri.as_deref() {
+                push_ctx(uri);
+            }
+        }
+    }
+    ids
 }
 
 fn propagate_critical_api_err<T>(res: Result<T, ApiError>) -> Result<Option<T>, AppError> {

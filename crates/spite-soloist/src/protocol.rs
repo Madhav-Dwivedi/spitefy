@@ -414,7 +414,7 @@ pub fn parse_event(text: &str) -> Option<SoloistEvent> {
             device_name: value
                 .get("device_name")
                 .and_then(Value::as_str)
-                .unwrap_or(DEFAULT_DEVICE_NAME)
+                .unwrap_or("")
                 .to_owned(),
         }),
         "playback_state" => {
@@ -474,7 +474,7 @@ pub fn parse_event(text: &str) -> Option<SoloistEvent> {
             device_name: value
                 .get("device_name")
                 .and_then(Value::as_str)
-                .unwrap_or(DEFAULT_DEVICE_NAME)
+                .unwrap_or("")
                 .to_owned(),
         }),
         "context_changed" => Some(SoloistEvent::ContextChanged {

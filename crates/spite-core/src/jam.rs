@@ -166,8 +166,8 @@ impl JamCoordinator {
             meta.device_kind.clone()
         };
 
-        let restricted_participant =
-            meta.is_restricted_device || meta.disallows.is_restricted_participant();
+        let restricted_participant = !output_is_soloist
+            && (meta.is_restricted_device || meta.disallows.is_restricted_participant());
         let role = if restricted_participant {
             JamRole::Participant
         } else if inner.companion_enabled && output_is_soloist {
@@ -178,9 +178,9 @@ impl JamCoordinator {
             JamRole::Inactive
         };
 
-        let status_note = if meta.is_restricted_device {
+        let status_note = if !output_is_soloist && meta.is_restricted_device {
             Some("Active Connect device is restricted by Spotify.".to_owned())
-        } else if meta.disallows.is_restricted_participant() {
+        } else if !output_is_soloist && meta.disallows.is_restricted_participant() {
             Some("Host-controlled Connect / Jam session detected.".to_owned())
         } else if inner.companion_enabled && output_is_soloist {
             Some("Playing Jam audio locally via spitefy (Soloist).".to_owned())
@@ -194,6 +194,12 @@ impl JamCoordinator {
             None
         };
 
+        let disallows = if !output_is_soloist && role == JamRole::Participant {
+            meta.disallows.clone()
+        } else {
+            ConnectDisallows::default()
+        };
+
         JamSessionState {
             companion_enabled: inner.companion_enabled,
             safe_queue_mode: inner.safe_queue_mode,
@@ -201,10 +207,10 @@ impl JamCoordinator {
             output_device_name,
             output_device_kind,
             output_is_soloist,
-            is_private_session: meta.is_private_session,
-            is_restricted_device: meta.is_restricted_device,
+            is_private_session: !output_is_soloist && meta.is_private_session,
+            is_restricted_device: !output_is_soloist && meta.is_restricted_device,
             smart_shuffle: meta.smart_shuffle,
-            disallows: meta.disallows.clone(),
+            disallows,
             external_queued_uris: inner.external_uris.clone(),
             local_queued_count: inner.local_queued_count,
             status_note,
@@ -319,6 +325,28 @@ mod tests {
         let snap_auto = jam.snapshot(&pb_remote, &soloist(false), &restricted_meta);
         assert_eq!(snap_auto.role, JamRole::Participant);
         assert!(snap_auto.is_active());
+        assert!(snap_auto.disallows.interrupting_playback);
+
+        // Stale remote disallows NEVER leak onto active Soloist output.
+        let snap_soloist_clean = jam.snapshot(&pb_soloist, &soloist(true), &restricted_meta);
+        assert_eq!(snap_soloist_clean.role, JamRole::Inactive);
+        assert!(!snap_soloist_clean.disallows.any_disallowed());
+
+        // Normal paused remote Connect with pausing=true does NOT trigger Jam lockout.
+        let paused_remote_meta = ConnectSessionMeta {
+            device_id: Some("dev-1".into()),
+            device_name: "MADDY_PC".into(),
+            disallows: ConnectDisallows {
+                pausing: true,
+                toggling_shuffle: true,
+                toggling_repeat_context: true,
+                ..ConnectDisallows::default()
+            },
+            ..ConnectSessionMeta::default()
+        };
+        let snap_paused = jam.snapshot(&pb_remote, &soloist(false), &paused_remote_meta);
+        assert_eq!(snap_paused.role, JamRole::Inactive);
+        assert!(!snap_paused.disallows.any_disallowed());
     }
 
     #[test]

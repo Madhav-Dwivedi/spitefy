@@ -8,7 +8,8 @@ use spite_discovery::{DiscoveryEngine, DiscoveryError, DiscoveryPopularity, Radi
 use spite_soloist::RepeatMode;
 
 use crate::model::{
-    AutoplayState, AutoplayStatus, PlaybackSnapshot, PlaybackStatus, TrackRef, TrackSource,
+    AutoplayState, AutoplayStatus, PlaybackSnapshot, PlaybackStatus, PlaybackTarget, TrackRef,
+    TrackSource,
 };
 use crate::playback::{PlaybackController, PlaybackError};
 
@@ -25,9 +26,11 @@ pub enum AutoplayDecision {
     SkipSuppressed,
     SkipInFlight,
     SkipOffline,
+    SkipNotSoloist,
     SkipNotPlaying,
     SkipRepeatEnabled,
     SkipNonSpotifyTrack,
+    SkipAlbumContext,
     SkipQueueSufficient,
     SkipDebounce,
 }
@@ -38,6 +41,8 @@ pub struct AutoplayTriggerContext {
     pub suppressed: bool,
     pub in_flight: bool,
     pub connected: bool,
+    pub target_is_soloist: bool,
+    pub is_album_context: bool,
     pub status: PlaybackStatus,
     pub repeat: RepeatMode,
     pub has_current_spotify_track: bool,
@@ -61,6 +66,9 @@ pub fn should_trigger_autoplay(ctx: &AutoplayTriggerContext) -> AutoplayDecision
     if !ctx.connected {
         return AutoplayDecision::SkipOffline;
     }
+    if !ctx.target_is_soloist {
+        return AutoplayDecision::SkipNotSoloist;
+    }
     if ctx.status != PlaybackStatus::Playing {
         return AutoplayDecision::SkipNotPlaying;
     }
@@ -69,6 +77,9 @@ pub fn should_trigger_autoplay(ctx: &AutoplayTriggerContext) -> AutoplayDecision
     }
     if !ctx.has_current_spotify_track {
         return AutoplayDecision::SkipNonSpotifyTrack;
+    }
+    if ctx.is_album_context && ctx.upcoming_len > 0 {
+        return AutoplayDecision::SkipAlbumContext;
     }
     if ctx.upcoming_len > 1 {
         return AutoplayDecision::SkipQueueSufficient;
@@ -313,6 +324,11 @@ impl AutoplayCoordinator {
                 suppressed: inner.sleep_suppressed || inner.jam_suppressed,
                 in_flight: inner.in_flight,
                 connected,
+                target_is_soloist: matches!(snapshot.target, PlaybackTarget::Soloist),
+                is_album_context: snapshot
+                    .context_uri
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("spotify:album:")),
                 status: snapshot.status,
                 repeat: snapshot.repeat,
                 has_current_spotify_track: true,
@@ -354,8 +370,8 @@ impl AutoplayCoordinator {
             (excludes, target_count)
         };
 
-        on_state_change();
         let _guard = InFlightGuard { inner: &self.inner };
+        on_state_change();
 
         let primary_artist = seed_track
             .artists
@@ -393,13 +409,12 @@ impl AutoplayCoordinator {
             }
             Err(err) => {
                 let mut inner = self.inner.lock();
-                inner.last_burst = Some(Instant::now());
                 inner.last_error = Some(err.to_string());
                 return false;
             }
         };
 
-        let mut added_any = false;
+        let mut added_count = 0_usize;
         let mut hit_quota = mix.quota_limited;
 
         for track in mix.tracks.into_iter().take(needed) {
@@ -423,7 +438,7 @@ impl AutoplayCoordinator {
 
             match playback.add_autoplay_to_queue(&track.uri).await {
                 Ok(()) => {
-                    added_any = true;
+                    added_count += 1;
                     let uris_for_queue = {
                         let mut inner = self.inner.lock();
                         if !inner.queued_uris.iter().any(|(u, _)| u == &track.uri) {
@@ -453,10 +468,11 @@ impl AutoplayCoordinator {
             }
         }
 
+        let added_any = added_count > 0;
         {
             let mut inner = self.inner.lock();
-            inner.last_burst = Some(Instant::now());
             if added_any {
+                inner.last_burst = Some(Instant::now());
                 inner.last_seed = Some(seed_label);
             }
             if hit_quota {
@@ -483,6 +499,8 @@ mod tests {
             suppressed: false,
             in_flight: false,
             connected: true,
+            target_is_soloist: true,
+            is_album_context: false,
             status: PlaybackStatus::Playing,
             repeat: RepeatMode::Off,
             has_current_spotify_track: true,
@@ -496,6 +514,21 @@ mod tests {
     #[test]
     fn guards_block_invalid_conditions_and_allow_valid_trigger() {
         assert_eq!(should_trigger_autoplay(&valid_ctx()), AutoplayDecision::Trigger);
+
+        let mut c = valid_ctx();
+        c.target_is_soloist = false;
+        assert_eq!(should_trigger_autoplay(&c), AutoplayDecision::SkipNotSoloist);
+
+        let mut c = valid_ctx();
+        c.is_album_context = true;
+        c.upcoming_len = 1;
+        assert_eq!(should_trigger_autoplay(&c), AutoplayDecision::SkipAlbumContext);
+
+        // Last track of album (upcoming_len == 0) is allowed to trigger Autoplay.
+        let mut c = valid_ctx();
+        c.is_album_context = true;
+        c.upcoming_len = 0;
+        assert_eq!(should_trigger_autoplay(&c), AutoplayDecision::Trigger);
 
         let mut c = valid_ctx();
         c.enabled = false;

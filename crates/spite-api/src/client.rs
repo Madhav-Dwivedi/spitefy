@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -125,6 +126,7 @@ pub struct SpotifyApiClient {
     auth: Arc<SpotifyAuth>,
     base_url: String,
     quota_blocked_until: Mutex<Option<Instant>>,
+    rate_limited_until: Mutex<Option<Instant>>,
 }
 
 impl SpotifyApiClient {
@@ -140,6 +142,7 @@ impl SpotifyApiClient {
             auth,
             base_url: API_BASE.to_owned(),
             quota_blocked_until: Mutex::new(None),
+            rate_limited_until: Mutex::new(None),
         })
     }
 
@@ -150,6 +153,7 @@ impl SpotifyApiClient {
             auth,
             base_url,
             quota_blocked_until: Mutex::new(None),
+            rate_limited_until: Mutex::new(None),
         })
     }
 
@@ -287,13 +291,24 @@ impl SpotifyApiClient {
     /// Batch track lookup (`GET /tracks?ids=...`, max 50 IDs/request).
     /// Note: Personal tier counts 1 quota unit per requested item.
     pub async fn tracks(&self, ids: &[&str]) -> Result<Vec<Option<Track>>, ApiError> {
-        let mut out = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(50) {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let unique = dedup_ids(ids);
+        let mut by_id: HashMap<String, Track> = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(50) {
             let joined = chunk.join(",");
             let resp: TracksResponse = self.get_json("/tracks", &[("ids", &joined)]).await?;
-            out.extend(resp.tracks);
+            for track in resp.tracks.into_iter().flatten() {
+                if !track.id.is_empty() {
+                    by_id.insert(track.id.clone(), track);
+                }
+            }
         }
-        Ok(out)
+        Ok(ids
+            .iter()
+            .map(|id| by_id.get(*id).cloned())
+            .collect())
     }
 
     pub async fn album(&self, id: &str) -> Result<Album, ApiError> {
@@ -303,13 +318,24 @@ impl SpotifyApiClient {
     /// Batch album lookup (`GET /albums?ids=...`, max 20 IDs/request).
     /// Note: Personal tier counts 1 quota unit per requested item.
     pub async fn albums(&self, ids: &[&str]) -> Result<Vec<Option<Album>>, ApiError> {
-        let mut out = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(20) {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let unique = dedup_ids(ids);
+        let mut by_id: HashMap<String, Album> = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(20) {
             let joined = chunk.join(",");
             let resp: AlbumsResponse = self.get_json("/albums", &[("ids", &joined)]).await?;
-            out.extend(resp.albums);
+            for album in resp.albums.into_iter().flatten() {
+                if !album.id.is_empty() {
+                    by_id.insert(album.id.clone(), album);
+                }
+            }
         }
-        Ok(out)
+        Ok(ids
+            .iter()
+            .map(|id| by_id.get(*id).cloned())
+            .collect())
     }
 
     pub async fn album_tracks(
@@ -334,13 +360,24 @@ impl SpotifyApiClient {
     /// Batch artist lookup (`GET /artists?ids=...`, max 50 IDs/request).
     /// Note: Personal tier counts 1 quota unit per requested item.
     pub async fn artists(&self, ids: &[&str]) -> Result<Vec<Option<Artist>>, ApiError> {
-        let mut out = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(50) {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let unique = dedup_ids(ids);
+        let mut by_id: HashMap<String, Artist> = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(50) {
             let joined = chunk.join(",");
             let resp: ArtistsResponse = self.get_json("/artists", &[("ids", &joined)]).await?;
-            out.extend(resp.artists);
+            for artist in resp.artists.into_iter().flatten() {
+                if !artist.id.is_empty() {
+                    by_id.insert(artist.id.clone(), artist);
+                }
+            }
         }
-        Ok(out)
+        Ok(ids
+            .iter()
+            .map(|id| by_id.get(*id).cloned())
+            .collect())
     }
 
     pub async fn artist_albums(
@@ -942,16 +979,43 @@ impl SpotifyApiClient {
         body: Option<&B>,
         if_none_match: Option<&str>,
     ) -> Result<reqwest::Response, ApiError> {
-        if let Some(until) = *self.quota_blocked_until.lock() {
-            let now = Instant::now();
-            if until > now {
-                let remaining = (until - now).as_secs().max(1);
-                return Err(ApiError::QuotaExceeded {
-                    retry_after_secs: Some(remaining),
-                    message: "Spotify Personal API quota cooldown active.".to_owned(),
-                });
+        {
+            let mut blocked = self.quota_blocked_until.lock();
+            if let Some(until) = *blocked {
+                let now = Instant::now();
+                if until > now {
+                    let remaining = (until - now).as_secs().max(1);
+                    return Err(ApiError::QuotaExceeded {
+                        retry_after_secs: Some(remaining),
+                        message: "Spotify Personal API quota cooldown active.".to_owned(),
+                    });
+                }
+                *blocked = None;
             }
-            *self.quota_blocked_until.lock() = None;
+        }
+        {
+            let maybe_wait = {
+                let mut limited = self.rate_limited_until.lock();
+                if let Some(until) = *limited {
+                    let now = Instant::now();
+                    if until > now {
+                        Some(until - now)
+                    } else {
+                        *limited = None;
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(wait) = maybe_wait {
+                if wait.as_secs() > MAX_RETRY_AFTER_SECS {
+                    return Err(ApiError::RateLimited {
+                        retry_after_secs: wait.as_secs().max(1),
+                    });
+                }
+                tokio::time::sleep(wait).await;
+            }
         }
 
         let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
@@ -1014,6 +1078,14 @@ impl SpotifyApiClient {
                 }
 
                 let wait_secs = retry_after.unwrap_or(2);
+                let cooldown = Duration::from_secs(wait_secs.max(1));
+                {
+                    let mut limited = self.rate_limited_until.lock();
+                    let next_until = Instant::now() + cooldown;
+                    if limited.is_none_or(|prev| next_until > prev) {
+                        *limited = Some(next_until);
+                    }
+                }
                 if rate_limit_retries < MAX_RATE_LIMIT_RETRIES
                     && wait_secs <= MAX_RETRY_AFTER_SECS
                 {
@@ -1021,7 +1093,7 @@ impl SpotifyApiClient {
                     log::warn!(
                         "Spotify API 429 rate limit on {path}; sleeping {wait_secs}s (attempt {rate_limit_retries})"
                     );
-                    tokio::time::sleep(Duration::from_secs(wait_secs.max(1))).await;
+                    tokio::time::sleep(cooldown).await;
                     continue;
                 }
                 return Err(ApiError::RateLimited {
@@ -1054,6 +1126,17 @@ impl SpotifyApiClient {
             });
         }
     }
+}
+
+fn dedup_ids<'a>(ids: &[&'a str]) -> Vec<&'a str> {
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if !id.is_empty() && seen.insert(id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 fn extract_spotify_error_details(body: &str) -> (Option<String>, Option<String>) {

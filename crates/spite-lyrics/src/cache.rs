@@ -83,15 +83,21 @@ pub fn save_cached(base_dir: &Path, track_key: &str, lyrics: &Lyrics) {
     }
 }
 
-pub fn load_all_offsets(base_dir: &Path) -> HashMap<String, i32> {
+fn read_offsets_file(base_dir: &Path) -> HashMap<String, i32> {
     std::fs::read_to_string(offsets_file(base_dir))
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
 }
 
+pub fn load_all_offsets(base_dir: &Path) -> HashMap<String, i32> {
+    let _guard = OFFSET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    read_offsets_file(base_dir)
+}
+
 pub fn load_offset_override(base_dir: &Path, track_key: &str) -> Option<i32> {
-    load_all_offsets(base_dir).get(track_key).copied()
+    let _guard = OFFSET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    read_offsets_file(base_dir).get(track_key).copied()
 }
 
 pub fn load_offset(base_dir: &Path, track_key: &str) -> i32 {
@@ -100,12 +106,8 @@ pub fn load_offset(base_dir: &Path, track_key: &str) -> i32 {
 
 pub fn save_offset(base_dir: &Path, track_key: &str, offset_ms: i32) {
     let _guard = OFFSET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut offsets = load_all_offsets(base_dir);
-    if offset_ms == 0 {
-        offsets.remove(track_key);
-    } else {
-        offsets.insert(track_key.to_owned(), offset_ms);
-    }
+    let mut offsets = read_offsets_file(base_dir);
+    offsets.insert(track_key.to_owned(), offset_ms);
     if let Ok(json) = serde_json::to_string_pretty(&offsets) {
         write_atomic(&offsets_file(base_dir), json.as_bytes());
     }
@@ -142,6 +144,11 @@ mod tests {
         let loaded = load_cached(&dir, "spotify:track:123").unwrap();
         assert_eq!(loaded.lines[0].text, "Test line");
         assert_eq!(loaded.offset_ms, -250);
+
+        save_offset(&dir, "spotify:track:123", 0);
+        assert_eq!(load_offset_override(&dir, "spotify:track:123"), Some(0));
+        let zeroed = load_cached(&dir, "spotify:track:123").unwrap();
+        assert_eq!(zeroed.offset_ms, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

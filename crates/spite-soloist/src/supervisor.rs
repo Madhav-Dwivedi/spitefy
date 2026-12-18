@@ -711,7 +711,22 @@ impl SoloistManager {
         };
 
         self.stop_locked().await;
-        if let Err(err) = tokio::fs::rename(&staged, &dest).await {
+        let mut rename_err = None;
+        for attempt in 0..5_u32 {
+            match tokio::fs::rename(&staged, &dest).await {
+                Ok(()) => {
+                    rename_err = None;
+                    break;
+                }
+                Err(err) => {
+                    rename_err = Some(err);
+                    if attempt < 4 {
+                        tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt + 1))).await;
+                    }
+                }
+            }
+        }
+        if let Some(err) = rename_err {
             let _ = tokio::fs::remove_file(&staged).await;
             let error = format!("could not install updated Soloist binary: {err}");
             self.update_status(|s| {

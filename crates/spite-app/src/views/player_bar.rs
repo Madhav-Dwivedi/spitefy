@@ -7,7 +7,7 @@ use egui::{
     Align, Color32, CornerRadius, CursorIcon, Layout, Rect, Sense, Stroke, StrokeKind,
     Ui, pos2, vec2,
 };
-use spite_core::PlaybackTarget;
+use spite_core::{JamRole, PlaybackTarget};
 use spite_soloist::RepeatMode;
 
 use crate::bridge::UiRequest;
@@ -38,6 +38,18 @@ pub fn effective_floating(state: &UiState) -> bool {
     }
 }
 
+pub fn floating_capsule_rect(screen: Rect) -> Rect {
+    let ch = &preset::active().chrome;
+    let max_w = ch.bar_max_px.unwrap_or(1140.0);
+    let pad_x = ch.bar_margin[0].max(12.0);
+    let w = (screen.width() - pad_x * 2.0).min(max_w).max(380.0);
+    let h = ch.bar_height.max(66.0);
+    Rect::from_center_size(
+        pos2(screen.center().x, screen.bottom() - ch.bar_margin[1].max(10.0) - h * 0.5),
+        vec2(w, h),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     ui: &mut Ui,
@@ -53,15 +65,13 @@ pub fn draw(
     let floating = effective_floating(state) || on_now_playing;
 
     let outer = ui.available_rect_before_wrap();
+    let cap_h = ch.bar_height.max(66.0);
     let bar_rect = if floating {
-        let max_w = ch.bar_max_px.unwrap_or(1140.0);
-        let pad_x = ch.bar_margin[0].max(12.0);
-        let w = (outer.width() - pad_x * 2.0).min(max_w).max(380.0);
-        let h = ch.bar_height.max(66.0);
-        Rect::from_center_size(
-            pos2(outer.center().x, outer.bottom() - ch.bar_margin[1].max(10.0) - h * 0.5),
-            vec2(w, h),
-        )
+        if (outer.height() - cap_h).abs() <= 1.5 {
+            outer
+        } else {
+            floating_capsule_rect(outer)
+        }
     } else {
         outer
     };
@@ -154,9 +164,15 @@ pub fn draw(
     let has_track = state.app.playback.current_track.is_some();
 
     // Scrubber track placement (Top / Bottom / AboveTransport)
+    let is_jam_participant = state.app.jam.role == JamRole::Participant;
+    let seek_locked = is_jam_participant && state.app.jam.disallows.seeking;
     let prog_track_col = theme::glass(ch.progress_track.max(0.14));
     let prog_fill_col = if !ch.progress_color.is_empty() {
-        preset::paint(&ch.progress_color, accent)
+        if theme::light() && ch.progress_color.eq_ignore_ascii_case("white") {
+            Color32::from_gray(24)
+        } else {
+            preset::paint(&ch.progress_color, accent)
+        }
     } else {
         accent
     };
@@ -170,13 +186,13 @@ pub fn draw(
     if ch.progress_at == ProgressAt::Top {
         let inset = if floating { ch.progress_inset.max(12.0) } else { 0.0 };
         let scrub_y = if floating {
-            bar_rect.top() - 7.0
+            bar_rect.top() - 4.0
         } else {
             bar_rect.top()
         };
         let scrub_rect = Rect::from_min_size(
             pos2(bar_rect.left() + inset, scrub_y),
-            vec2((bar_rect.width() - inset * 2.0).max(40.0), 14.0),
+            vec2((bar_rect.width() - inset * 2.0).max(40.0), 10.0),
         );
         let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(scrub_rect));
         let scrub = widgets::scrubber(
@@ -190,7 +206,7 @@ pub fn draw(
             prog_fill_col,
             prog_fill_col,
             thumb_px,
-            has_track && duration_ms > 0 && !state.app.jam.disallows.seeking,
+            has_track && duration_ms > 0 && !seek_locked,
         );
         paint_hover_time_tip(ui, &scrub);
         if let Some(seek_to) = scrub.committed {
@@ -198,12 +214,14 @@ pub fn draw(
         }
         if !floating {
             content_rect = content_rect.with_min_y(bar_rect.top() + 10.0);
+        } else {
+            content_rect = content_rect.with_min_y(bar_rect.top() + 8.0);
         }
     } else if ch.progress_at == ProgressAt::Bottom {
         let inset = if floating { ch.progress_inset.max(14.0) } else { 12.0 };
         let scrub_rect = Rect::from_min_size(
-            pos2(bar_rect.left() + inset, bar_rect.bottom() - 14.0),
-            vec2((bar_rect.width() - inset * 2.0).max(40.0), 16.0),
+            pos2(bar_rect.left() + inset, bar_rect.bottom() - 11.0),
+            vec2((bar_rect.width() - inset * 2.0).max(40.0), 10.0),
         );
         let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(scrub_rect));
         let scrub = widgets::scrubber(
@@ -217,7 +235,7 @@ pub fn draw(
             prog_fill_col,
             prog_fill_col,
             thumb_px,
-            has_track && duration_ms > 0 && !state.app.jam.disallows.seeking,
+            has_track && duration_ms > 0 && !seek_locked,
         );
         paint_hover_time_tip(ui, &scrub);
         if let Some(seek_to) = scrub.committed {
@@ -545,7 +563,11 @@ fn draw_transport_center(
     thumb_px: f32,
     reqs: &mut Vec<UiRequest>,
 ) {
-    let play_sz = (38.0 * ch.play_scale).clamp(34.0, 48.0);
+    let play_sz = if ch.progress_at == ProgressAt::AboveTransport {
+        (38.0 * ch.play_scale).clamp(30.0, (mid_h - 20.0).clamp(30.0, 48.0))
+    } else {
+        (38.0 * ch.play_scale).clamp(34.0, 48.0)
+    };
     let total_content_h = if ch.progress_at == ProgressAt::AboveTransport {
         18.0 + 2.0 + play_sz
     } else {
@@ -573,9 +595,11 @@ fn draw_transport_center(
         let bar_w = (scrub_w - pos_w - dur_w - 18.0).max(80.0);
         let row_w = pos_w + dur_w + bar_w + 16.0;
         let side_pad = ((mid_w - row_w) * 0.5).max(0.0);
+        let seek_locked =
+            state.app.jam.role == JamRole::Participant && state.app.jam.disallows.seeking;
         widgets::row_centered(ui, 18.0, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if side_pad > 0.5 {
+            if side_pad > 8.0 {
                 ui.add_space(side_pad - 8.0);
             }
             ui.label(fonts::rich_mono(pos_text, 11.0, theme::text_faint()));
@@ -592,7 +616,7 @@ fn draw_transport_center(
                 thumb_px,
                 state.app.playback.current_track.is_some()
                     && duration_ms > 0
-                    && !state.app.jam.disallows.seeking,
+                    && !seek_locked,
             );
             paint_hover_time_tip(ui, &scrub);
             if let Some(seek_to) = scrub.committed {
@@ -614,27 +638,37 @@ fn draw_transport_buttons(
     ch: &preset::Chrome,
     reqs: &mut Vec<UiRequest>,
 ) {
-    let play_sz = (38.0 * ch.play_scale).clamp(34.0, 48.0);
+    let play_sz = if ch.progress_at == ProgressAt::AboveTransport {
+        (38.0 * ch.play_scale).clamp(30.0, 48.0)
+    } else {
+        (38.0 * ch.play_scale).clamp(34.0, 48.0)
+    };
     let gap = 6.0 * ch.transport_gap.clamp(0.7, 1.5);
     let cluster_w = 30.0 + 32.0 + play_sz + 32.0 + 30.0 + gap * 4.0;
     let center_pad = ((ui.available_width() - cluster_w) * 0.5).max(0.0);
     let accent_fg = theme::accent_fg(accent);
+    let jam_participant = state.app.jam.role == JamRole::Participant;
     let dis = &state.app.jam.disallows;
+    let shuf_locked = jam_participant && dis.toggling_shuffle;
+    let prev_locked = jam_participant && dis.skipping_prev;
+    let play_locked = jam_participant && if is_playing { dis.pausing } else { dis.resuming };
+    let next_locked = jam_participant && dis.skipping_next;
+    let rep_locked = jam_participant && dis.toggling_repeat_context && dis.toggling_repeat_track;
 
     widgets::row_centered(ui, play_sz, |ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        if center_pad > 0.5 {
+        if center_pad > gap {
             ui.add_space(center_pad - gap);
         }
         let shuf = state.app.playback.shuffle;
         let shuf_idle = if shuf { accent_fg } else { theme::text_dim() };
-        let shuf_col = if dis.toggling_shuffle {
+        let shuf_col = if shuf_locked {
             theme::with_alpha(shuf_idle, 0.35)
         } else {
             shuf_idle
         };
         let shuf_resp = ui
-            .add_enabled_ui(!dis.toggling_shuffle, |ui| {
+            .add_enabled_ui(!shuf_locked, |ui| {
                 widgets::ghost_icon_btn_colored(
                     ui,
                     icon::SHUFFLE,
@@ -646,19 +680,19 @@ fn draw_transport_buttons(
                 )
             })
             .inner;
-        if dis.toggling_shuffle {
+        if shuf_locked {
             shuf_resp.on_disabled_hover_text("Shuffle locked by Jam host");
         } else if shuf_resp.clicked() {
             reqs.push(UiRequest::SetShuffle(!shuf));
         }
 
-        let prev_col = if dis.skipping_prev {
+        let prev_col = if prev_locked {
             theme::with_alpha(theme::text_dim(), 0.35)
         } else {
             theme::text_dim()
         };
         let prev_resp = ui
-            .add_enabled_ui(!dis.skipping_prev, |ui| {
+            .add_enabled_ui(!prev_locked, |ui| {
                 widgets::ghost_icon_btn_colored(
                     ui,
                     icon::SKIP_BACK,
@@ -670,14 +704,14 @@ fn draw_transport_buttons(
                 )
             })
             .inner;
-        if dis.skipping_prev {
+        if prev_locked {
             prev_resp.on_disabled_hover_text("Previous track locked by Jam host");
         } else if prev_resp.clicked() {
             reqs.push(UiRequest::Prev);
         }
 
         // Play/Pause primary control styled by PlayButton variant
-        let play_blocked = if is_playing { dis.pausing } else { dis.resuming };
+        let play_blocked = play_locked;
         let (play_rect, play_resp) = ui.allocate_exact_size(
             vec2(play_sz, play_sz),
             if play_blocked {
@@ -740,13 +774,13 @@ fn draw_transport_buttons(
             }
         }
 
-        let next_col = if dis.skipping_next {
+        let next_col = if next_locked {
             theme::with_alpha(theme::text_dim(), 0.35)
         } else {
             theme::text_dim()
         };
         let next_resp = ui
-            .add_enabled_ui(!dis.skipping_next, |ui| {
+            .add_enabled_ui(!next_locked, |ui| {
                 widgets::ghost_icon_btn_colored(
                     ui,
                     icon::SKIP_FORWARD,
@@ -758,7 +792,7 @@ fn draw_transport_buttons(
                 )
             })
             .inner;
-        if dis.skipping_next {
+        if next_locked {
             next_resp.on_disabled_hover_text("Next track locked by Jam host");
         } else if next_resp.clicked() {
             reqs.push(UiRequest::Next);
@@ -769,7 +803,7 @@ fn draw_transport_buttons(
             RepeatMode::Track => icon::REPEAT_1,
             _ => icon::REPEAT,
         };
-        let rep_disabled = dis.toggling_repeat_context && dis.toggling_repeat_track;
+        let rep_disabled = rep_locked;
         let rep_idle = if rep == RepeatMode::Off {
             theme::text_dim()
         } else {

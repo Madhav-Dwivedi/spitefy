@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -30,7 +30,8 @@ pub struct CoverCache {
     textures: HashMap<String, egui::TextureHandle>,
     static_textures: HashMap<String, egui::TextureHandle>,
     processed: HashMap<String, ProcessedArt>,
-    order: VecDeque<String>,
+    last_used: HashMap<String, u64>,
+    access_tick: u64,
 }
 
 impl CoverCache {
@@ -53,7 +54,18 @@ impl CoverCache {
             textures: HashMap::new(),
             static_textures: HashMap::new(),
             processed: HashMap::new(),
-            order: VecDeque::new(),
+            last_used: HashMap::new(),
+            access_tick: 0,
+        }
+    }
+
+    fn touch_lru(&mut self, key: &str) {
+        self.access_tick = self.access_tick.wrapping_add(1);
+        let tick = self.access_tick;
+        if let Some(slot) = self.last_used.get_mut(key) {
+            *slot = tick;
+        } else {
+            self.last_used.insert(key.to_owned(), tick);
         }
     }
 
@@ -72,15 +84,19 @@ impl CoverCache {
                         decoded.image,
                         egui::TextureOptions::LINEAR,
                     );
-                    if !self.textures.contains_key(&url) {
-                        self.order.push_back(url.clone());
-                    }
+                    self.touch_lru(&url);
                     self.textures.insert(url.clone(), handle);
                     self.processed.insert(url, decoded.processed);
                     while self.textures.len() > MAX_CACHED_TEXTURES {
-                        if let Some(oldest) = self.order.pop_front() {
+                        let lru_key = self
+                            .textures
+                            .keys()
+                            .min_by_key(|k| self.last_used.get(*k).copied().unwrap_or(0))
+                            .cloned();
+                        if let Some(oldest) = lru_key {
                             self.textures.remove(&oldest);
                             self.processed.remove(&oldest);
+                            self.last_used.remove(&oldest);
                         } else {
                             break;
                         }
@@ -112,6 +128,7 @@ impl CoverCache {
             return None;
         }
         if self.textures.contains_key(trimmed) {
+            self.touch_lru(trimmed);
             return self.textures.get(trimmed);
         }
         if self.is_recently_failed(trimmed) {
@@ -160,6 +177,7 @@ impl CoverCache {
             return None;
         }
         if self.processed.contains_key(trimmed) {
+            self.touch_lru(trimmed);
             return self.processed.get(trimmed);
         }
         if self.is_recently_failed(trimmed) {

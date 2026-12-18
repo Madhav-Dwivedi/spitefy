@@ -5,8 +5,8 @@ use std::f32::consts::TAU;
 use std::time::Duration;
 
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Frame, Image, Layout, Margin, Rect, ScrollArea,
-    Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Image, Layout, Rect, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, pos2, vec2,
 };
 
 use spite_core::PlaybackStatus;
@@ -119,11 +119,12 @@ pub fn paint_page_backdrop(
     }
 }
 
-/// Renders the immersive Now Playing stage across `rect`.
+/// Renders the immersive Now Playing stage across `full_rect`, keeping interactive controls above `bottom_bar_h`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     ui: &mut Ui,
-    rect: Rect,
+    full_rect: Rect,
+    bottom_bar_h: f32,
     state: &mut UiState,
     covers: &mut CoverCache,
     bg: &Background,
@@ -131,6 +132,8 @@ pub fn draw(
     accent: Color32,
     reqs: &mut Vec<UiRequest>,
 ) {
+    let rect = full_rect;
+    let content_rect = full_rect.with_max_y((full_rect.bottom() - bottom_bar_h).max(240.0));
     let p = preset::active();
     let bkg = &p.background;
     let np = &p.now_playing;
@@ -145,8 +148,10 @@ pub fn draw(
         && bkg.speed > 0.0;
     let is_spinning = cov.shape == Shape::Record && (is_playing || cov.spin_when_paused);
     let is_karaoke = state.now_playing_tab == NowPlayingTab::Lyrics && is_playing;
-    if bg.is_crossfading() || is_animated_bg || is_spinning || is_karaoke {
+    if bg.is_crossfading() || is_spinning || is_karaoke || (is_animated_bg && is_playing) {
         ui.ctx().request_repaint();
+    } else if is_animated_bg {
+        ui.ctx().request_repaint_after(Duration::from_millis(80));
     } else if is_playing {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
@@ -231,7 +236,7 @@ pub fn draw(
     let drag_rect = Rect::from_min_size(rect.min, vec2(rect.width(), titlebar::HEIGHT));
     titlebar::drag_area(&stage, drag_rect, "np-stage-drag");
 
-    let inner = rect.shrink2(vec2(28.0, 14.0));
+    let inner = content_rect.shrink2(vec2(28.0, 14.0));
     let mut content = stage.new_child(egui::UiBuilder::new().max_rect(inner));
 
     // 2. Stage Top Bar (Back + Segmented Tabs on left; quick Preset selector + Close clear of window notch)
@@ -582,7 +587,9 @@ fn draw_stage_queue(
         return;
     }
 
-    let items: Vec<spite_core::TrackRef> = if let Some(cq) = state
+    let items: Vec<spite_core::TrackRef> = if !state.app.queue.upcoming.is_empty() {
+        state.app.queue.upcoming.clone()
+    } else if let Some(cq) = state
         .connect_queue
         .as_ref()
         .filter(|q| !q.queue.is_empty())
@@ -592,7 +599,7 @@ fn draw_stage_queue(
             .map(spite_core::TrackRef::from_api_track)
             .collect()
     } else {
-        state.app.queue.upcoming.clone()
+        Vec::new()
     };
 
     if items.is_empty() {
@@ -604,6 +611,12 @@ fn draw_stage_queue(
         return;
     }
 
+    let lookahead_count = state.app.queue.context_lookahead_count;
+    let lookahead_start = if lookahead_count > 0 && lookahead_count < items.len() {
+        Some(items.len() - lookahead_count)
+    } else {
+        None
+    };
     let autoplay_uris = state.app.queue.autoplay_uris.clone();
     ScrollArea::vertical()
         .id_salt("np_stage_queue")
@@ -619,6 +632,15 @@ fn draw_stage_queue(
                 .map(|t| t.uri.clone())
                 .unwrap_or_default();
             for (idx, track) in items.iter().enumerate() {
+                if lookahead_start == Some(idx) {
+                    ui.add_space(10.0);
+                    ui.label(fonts::rich_semibold(
+                        "Next from Playlist / Album",
+                        12.0,
+                        Color32::from_gray(175),
+                    ));
+                    ui.add_space(4.0);
+                }
                 let is_cur = track.uri == cur_uri;
                 let is_auto = autoplay_uris.iter().any(|u| u == &track.uri);
                 let title = if track.name.trim().is_empty() {
@@ -811,47 +833,67 @@ fn stage_segmented<T: Copy + PartialEq>(
     current: T,
 ) -> Option<T> {
     let mut picked = None;
-    Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 14))
-        .corner_radius(CornerRadius::same(18))
-        .inner_margin(Margin::same(3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for &(val, label) in items {
-                    let selected = val == current;
-                    let galley = ui.painter().layout_no_wrap(
-                        label.to_owned(),
-                        fonts::semibold(12.5),
-                        Color32::WHITE,
-                    );
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(galley.size().x + 22.0, 26.0), Sense::click());
-                    if ui.is_rect_visible(rect) {
-                        if selected {
-                            ui.painter().rect_filled(
-                                rect,
-                                CornerRadius::same(14),
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-                            );
-                        } else if resp.hovered() {
-                            ui.painter().rect_filled(
-                                rect,
-                                CornerRadius::same(14),
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                            );
-                        }
-                        ui.painter()
-                            .galley(rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
-                    }
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        picked = Some(val);
-                    }
-                }
-            });
-        });
+    let mut segs = Vec::with_capacity(items.len());
+    let mut total_w = 6.0_f32;
+    for (idx, &(val, label)) in items.iter().enumerate() {
+        let galley = ui.painter().layout_no_wrap(
+            label.to_owned(),
+            fonts::semibold(12.5),
+            Color32::WHITE,
+        );
+        let seg_w = galley.size().x + 22.0;
+        total_w += seg_w;
+        if idx > 0 {
+            total_w += 2.0;
+        }
+        segs.push((val, galley, seg_w));
+    }
+
+    let (pill_rect, _) = ui.allocate_exact_size(vec2(total_w, 32.0), Sense::hover());
+    if ui.is_rect_visible(pill_rect) {
+        ui.painter().rect_filled(
+            pill_rect,
+            CornerRadius::same(16),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+        );
+    }
+
+    let inner_rect = pill_rect.shrink2(vec2(3.0, 3.0));
+    let mut inner_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    inner_ui.spacing_mut().item_spacing.x = 2.0;
+    inner_ui.spacing_mut().interact_size.y = 26.0;
+
+    for (val, galley, seg_w) in segs {
+        let selected = val == current;
+        let (rect, resp) = inner_ui.allocate_exact_size(vec2(seg_w, 26.0), Sense::click());
+        if inner_ui.is_rect_visible(rect) {
+            if selected {
+                inner_ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(13),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                );
+            } else if resp.hovered() {
+                inner_ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(13),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                );
+            }
+            inner_ui
+                .painter()
+                .galley(rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
+        }
+        if resp.hovered() {
+            inner_ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            picked = Some(val);
+        }
+    }
     picked
 }

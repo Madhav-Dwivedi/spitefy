@@ -82,32 +82,24 @@ pub fn truncate_to_width(
     color: Color32,
     max_w: f32,
 ) -> std::sync::Arc<egui::Galley> {
-    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
-    if full.size().x <= max_w || max_w <= 8.0 || text.is_empty() {
-        return full;
+    if max_w <= 8.0 || text.is_empty() {
+        return painter.layout_no_wrap(text.to_owned(), font, color);
     }
-    let chars: Vec<char> = text.chars().collect();
-    let mut lo = 0usize;
-    let mut hi = chars.len();
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let mut candidate: String = chars[..mid].iter().collect();
-        candidate.push('…');
-        let g = painter.layout_no_wrap(candidate, font.clone(), color);
-        if g.size().x <= max_w {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    let out = if lo == 0 {
-        "…".to_owned()
-    } else {
-        let mut s: String = chars[..lo].iter().collect();
-        s.push('…');
-        s
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
     };
-    painter.layout_no_wrap(out, font, color)
+    painter.layout_job(job)
 }
 
 pub fn row_centered<R>(ui: &mut Ui, min_h: f32, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
@@ -125,7 +117,7 @@ pub fn row_wrapped_centered<R>(
     min_h: f32,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    ui.horizontal_wrapped(|ui| {
+    ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
         ui.spacing_mut().interact_size.y = min_h;
         add_contents(ui)
     })
@@ -133,11 +125,21 @@ pub fn row_wrapped_centered<R>(
 }
 
 pub fn text_input(ui: &mut Ui, value: &mut String, width: f32, hint: &str) -> Response {
-    text_input_inner(ui, value, width, hint, false)
+    text_input_inner(ui, value, width, hint, false, false).0
+}
+
+#[allow(dead_code)]
+pub fn text_input_clearable(
+    ui: &mut Ui,
+    value: &mut String,
+    width: f32,
+    hint: &str,
+) -> (Response, bool) {
+    text_input_inner(ui, value, width, hint, false, true)
 }
 
 pub fn text_input_password(ui: &mut Ui, value: &mut String, width: f32, hint: &str) -> Response {
-    text_input_inner(ui, value, width, hint, true)
+    text_input_inner(ui, value, width, hint, true, false).0
 }
 
 fn text_input_inner(
@@ -146,7 +148,8 @@ fn text_input_inner(
     width: f32,
     hint: &str,
     password: bool,
-) -> Response {
+    clearable: bool,
+) -> (Response, bool) {
     let p = preset::active();
     let r_px = p
         .app
@@ -155,44 +158,63 @@ fn text_input_inner(
         .clamp(6.0, 20.0) as u8;
     let fill_a = p.app.input.map_or(0.08, |i| i.fill.max(0.07));
     let w = width.max(60.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
+    let (rect, box_resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
+    let te_id = box_resp.id.with("edit");
+    let focused = ui.ctx().memory(|m| m.has_focus(te_id));
+    let hovered = ui.rect_contains_pointer(rect);
+    let hv = theme::anim_bool(ui.ctx(), box_resp.id.with("h"), hovered || focused, 0.12);
 
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(r_px), theme::glass(fill_a + 0.02 * hv));
+    }
+
+    let mut cleared = false;
+    let show_clear = clearable && !value.is_empty();
+    let clear_reserve = if show_clear { 26.0 } else { 0.0 };
     let inner_rect = rect.shrink2(vec2(12.0, 6.0));
+    let edit_rect = Rect::from_min_max(
+        inner_rect.min,
+        pos2((inner_rect.right() - clear_reserve).max(inner_rect.left() + 40.0), inner_rect.bottom()),
+    );
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(inner_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
     let mut te = egui::TextEdit::singleline(value)
+        .id(te_id)
         .frame(Frame::NONE)
         .hint_text(hint)
         .font(fonts::regular(13.5))
-        .desired_width(inner_rect.width());
+        .desired_width(edit_rect.width());
     if password {
         te = te.password(true);
     }
-    let resp = child.add_sized(inner_rect.size(), te);
+    let resp = child.add_sized(edit_rect.size(), te);
+
+    if show_clear && ghost_icon_btn(&mut child, icon::X, 13.5, 22.0, "Clear search").clicked() {
+        value.clear();
+        cleared = true;
+    }
 
     if ui.is_rect_visible(rect) {
-        let hv = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
-        let focused = resp.has_focus();
-        let stroke_a = if focused {
+        let now_focused = focused || resp.has_focus();
+        let stroke_a = if now_focused {
             0.32
         } else if theme::light() {
             0.16 + 0.08 * hv
         } else {
             0.10 + 0.08 * hv
         };
-        let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(r_px), theme::glass(fill_a + 0.02 * hv));
-        painter.rect_stroke(
+        ui.painter().rect_stroke(
             rect,
             CornerRadius::same(r_px),
             Stroke::new(1.0, theme::glass(stroke_a)),
             StrokeKind::Inside,
         );
     }
-    resp
+    (resp, cleared)
 }
 
 pub fn section_heading(ui: &mut Ui, title: &str, subtitle: Option<&str>) {

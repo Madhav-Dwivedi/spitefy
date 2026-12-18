@@ -70,6 +70,7 @@ impl SpiteApp {
             state.loading_library = true;
             bridge.send(UiRequest::LoadHome(state.top_tracks_range));
             bridge.send(UiRequest::LoadLibrary);
+            bridge.send(UiRequest::LoadPlaylistFolders);
             bridge.send(UiRequest::RefreshDevices);
             bridge.send(UiRequest::RefreshConnectState);
         }
@@ -117,6 +118,7 @@ impl SpiteApp {
                         self.state.loading_library = true;
                         reqs.push(UiRequest::LoadHome(self.state.top_tracks_range));
                         reqs.push(UiRequest::LoadLibrary);
+                        reqs.push(UiRequest::LoadPlaylistFolders);
                         reqs.push(UiRequest::RefreshDevices);
                         if self.state.route == Route::Setup
                             && self.state.app.settings.setup_completed
@@ -143,6 +145,9 @@ impl SpiteApp {
                     {
                         dash.top_tracks = self.state.home.top_tracks.clone();
                     }
+                    if dash.made_for_you.is_empty() && !self.state.home.made_for_you.is_empty() {
+                        dash.made_for_you = self.state.home.made_for_you.clone();
+                    }
                     self.state.home = dash;
                     self.state.home_loaded = true;
                     self.state.loading_home = false;
@@ -155,6 +160,23 @@ impl SpiteApp {
                 UiResponse::HomeMixLoaded(mix) => {
                     self.state.home.home_mix = mix;
                     self.state.home_mix_loading = false;
+                }
+                UiResponse::MadeForYouLoaded(mixes) => {
+                    if let Route::Mix(ref active_id) = self.state.route
+                        && let Some(found) = mixes.iter().find(|m| &m.id == active_id)
+                    {
+                        self.state.active_mix = Some(found.clone());
+                    }
+                    self.state.home.made_for_you = mixes.clone();
+                    self.state.discover.made_for_you = mixes;
+                    self.state.made_for_you_loading = false;
+                }
+                UiResponse::PlaylistFoldersLoaded(folders) => {
+                    self.state.playlist_folders = folders;
+                    self.state.folders_loaded = true;
+                }
+                UiResponse::PlaylistFoldersExported(json) => {
+                    self.state.import_folders_json = json;
                 }
                 UiResponse::DiscoverLoaded(feed) => {
                     self.state.discover = feed;
@@ -422,6 +444,7 @@ impl SpiteApp {
                     self.state.loading_discover = false;
                     self.state.loading_radio = false;
                     self.state.home_mix_loading = false;
+                    self.state.made_for_you_loading = false;
                     self.state.lb_playlist_loading = false;
                     self.state.loading_search = false;
                     self.state.loading_library = false;
@@ -475,6 +498,24 @@ impl SpiteApp {
                     reqs.push(UiRequest::LoadLibrary);
                 }
             }
+            Route::Mix(id) => {
+                let found = self
+                    .state
+                    .home
+                    .made_for_you
+                    .iter()
+                    .chain(self.state.discover.made_for_you.iter())
+                    .find(|m| m.id == *id)
+                    .cloned();
+                if let Some(mix) = found {
+                    self.state.active_mix = Some(mix);
+                } else if !self.state.made_for_you_loading {
+                    self.state.made_for_you_loading = true;
+                    reqs.push(UiRequest::LoadMadeForYou {
+                        force_refresh: false,
+                    });
+                }
+            }
             Route::Search | Route::Settings | Route::Setup => {}
         }
     }
@@ -486,6 +527,7 @@ impl SpiteApp {
                 self.state.cover_accent = None;
                 self.state.last_backdrop_cover.clear();
             }
+            self.state.last_queue_track_uri = None;
             return;
         };
 
@@ -500,6 +542,19 @@ impl SpiteApp {
         }
 
         if !track.uri.is_empty()
+            && self.state.last_queue_track_uri.as_deref() != Some(track.uri.as_str())
+        {
+            self.state.last_queue_track_uri = Some(track.uri.clone());
+            if (self.state.drawer_open && self.state.drawer_tab == DrawerTab::Queue)
+                || (self.state.now_playing_open
+                    && self.state.now_playing_tab == crate::state::NowPlayingTab::Queue)
+            {
+                reqs.push(UiRequest::LoadQueue);
+            }
+        }
+
+        if !track.uri.is_empty()
+            && !track.name.trim().is_empty()
             && !self.state.lyrics_cache.contains_key(&track.uri)
             && !self.state.loading_lyrics.contains(&track.uri)
         {
@@ -926,6 +981,247 @@ impl SpiteApp {
                 self.state.duplicate_add_confirm = None;
             }
         }
+
+        if self.state.create_folder_open {
+            let mut close = false;
+            egui::Area::new(egui::Id::unique("create_folder_scrim"))
+                .order(egui::Order::Middle)
+                .movable(false)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let resp = ui.allocate_rect(screen, egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(screen, 0.0, Color32::from_black_alpha(135));
+                    if resp.clicked() {
+                        close = true;
+                    }
+                });
+
+            let modal_w = (screen.width() - 48.0).clamp(300.0, 400.0);
+            let modal_pos = pos2(
+                screen.center().x - modal_w * 0.5,
+                (screen.center().y - 95.0).max(screen.top() + 56.0),
+            );
+            egui::Area::new(egui::Id::unique("create_folder_modal"))
+                .order(egui::Order::Foreground)
+                .movable(false)
+                .fixed_pos(modal_pos)
+                .show(ctx, |ui| {
+                    widgets::popover_frame(&ctx.global_style())
+                        .inner_margin(Margin::same(18))
+                        .show(ui, |ui| {
+                            let body_w = (modal_w - 38.0).max(240.0);
+                            ui.set_width(body_w);
+                            widgets::row_centered(ui, 30.0, |ui| {
+                                ui.label(fonts::rich_bold("New Playlist Folder", 17.0, theme::text()));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if widgets::ghost_icon_btn(ui, icon::X, 15.0, 26.0, "Close (Esc)")
+                                        .clicked()
+                                    {
+                                        close = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(10.0);
+                            let r = widgets::text_input(
+                                ui,
+                                &mut self.state.new_folder_name,
+                                body_w,
+                                "Folder name",
+                            );
+                            let enter =
+                                r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.add_space(14.0);
+                            widgets::row_centered(ui, 34.0, |ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if (widgets::primary_btn(ui, "Create", accent).clicked() || enter)
+                                        && !self.state.new_folder_name.trim().is_empty()
+                                    {
+                                        reqs.push(UiRequest::CreatePlaylistFolder(
+                                            self.state.new_folder_name.trim().to_owned(),
+                                        ));
+                                        close = true;
+                                    }
+                                    if widgets::secondary_btn(ui, "Cancel").clicked() {
+                                        close = true;
+                                    }
+                                });
+                            });
+                        });
+                });
+            if close {
+                self.state.create_folder_open = false;
+            }
+        }
+
+        if let Some(folder_id) = self.state.rename_folder_id.clone() {
+            let mut close = false;
+            egui::Area::new(egui::Id::unique("rename_folder_scrim"))
+                .order(egui::Order::Middle)
+                .movable(false)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let resp = ui.allocate_rect(screen, egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(screen, 0.0, Color32::from_black_alpha(135));
+                    if resp.clicked() {
+                        close = true;
+                    }
+                });
+
+            let modal_w = (screen.width() - 48.0).clamp(300.0, 400.0);
+            let modal_pos = pos2(
+                screen.center().x - modal_w * 0.5,
+                (screen.center().y - 95.0).max(screen.top() + 56.0),
+            );
+            egui::Area::new(egui::Id::unique("rename_folder_modal"))
+                .order(egui::Order::Foreground)
+                .movable(false)
+                .fixed_pos(modal_pos)
+                .show(ctx, |ui| {
+                    widgets::popover_frame(&ctx.global_style())
+                        .inner_margin(Margin::same(18))
+                        .show(ui, |ui| {
+                            let body_w = (modal_w - 38.0).max(240.0);
+                            ui.set_width(body_w);
+                            widgets::row_centered(ui, 30.0, |ui| {
+                                ui.label(fonts::rich_bold("Rename Folder", 17.0, theme::text()));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if widgets::ghost_icon_btn(ui, icon::X, 15.0, 26.0, "Close (Esc)")
+                                        .clicked()
+                                    {
+                                        close = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(10.0);
+                            let r = widgets::text_input(
+                                ui,
+                                &mut self.state.rename_folder_name,
+                                body_w,
+                                "Folder name",
+                            );
+                            let enter =
+                                r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.add_space(14.0);
+                            widgets::row_centered(ui, 34.0, |ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if (widgets::primary_btn(ui, "Save", accent).clicked() || enter)
+                                        && !self.state.rename_folder_name.trim().is_empty()
+                                    {
+                                        reqs.push(UiRequest::RenamePlaylistFolder {
+                                            id: folder_id,
+                                            name: self.state.rename_folder_name.trim().to_owned(),
+                                        });
+                                        close = true;
+                                    }
+                                    if widgets::secondary_btn(ui, "Cancel").clicked() {
+                                        close = true;
+                                    }
+                                });
+                            });
+                        });
+                });
+            if close {
+                self.state.rename_folder_id = None;
+            }
+        }
+
+        if self.state.import_folders_open {
+            let mut close = false;
+            egui::Area::new(egui::Id::unique("import_folders_scrim"))
+                .order(egui::Order::Middle)
+                .movable(false)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let resp = ui.allocate_rect(screen, egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(screen, 0.0, Color32::from_black_alpha(135));
+                    if resp.clicked() {
+                        close = true;
+                    }
+                });
+
+            let modal_w = (screen.width() - 48.0).clamp(360.0, 540.0);
+            let modal_pos = pos2(
+                screen.center().x - modal_w * 0.5,
+                (screen.center().y - 180.0).max(screen.top() + 56.0),
+            );
+            egui::Area::new(egui::Id::unique("import_folders_modal"))
+                .order(egui::Order::Foreground)
+                .movable(false)
+                .fixed_pos(modal_pos)
+                .show(ctx, |ui| {
+                    widgets::popover_frame(&ctx.global_style())
+                        .inner_margin(Margin::same(18))
+                        .show(ui, |ui| {
+                            let body_w = (modal_w - 38.0).max(300.0);
+                            ui.set_width(body_w);
+                            widgets::row_centered(ui, 30.0, |ui| {
+                                ui.label(fonts::rich_bold(
+                                    "Import / Export Playlist Folders",
+                                    17.0,
+                                    theme::text(),
+                                ));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if widgets::ghost_icon_btn(ui, icon::X, 15.0, 26.0, "Close (Esc)")
+                                        .clicked()
+                                    {
+                                        close = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                            ui.label(fonts::rich_regular(
+                                "Spotify Web API does not expose Desktop folder trees directly. Export spitefy folders as JSON or paste a Spotify rootlist/spitefy folder JSON export below.",
+                                12.0,
+                                theme::text_dim(),
+                            ));
+                            ui.add_space(10.0);
+                            ScrollArea::vertical()
+                                .id_salt("import_folders_scroll")
+                                .max_height(190.0)
+                                .show(ui, |ui| {
+                                    ui.add_sized(
+                                        vec2(body_w - 8.0, 180.0),
+                                        TextEdit::multiline(&mut self.state.import_folders_json)
+                                            .font(fonts::regular(12.0))
+                                            .hint_text("{\"folders\": [{\"name\": \"Workout\", \"playlist_ids\": [...]}]}"),
+                                    );
+                                });
+                            ui.add_space(12.0);
+                            widgets::row_centered(ui, 34.0, |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if widgets::secondary_btn(ui, "Refresh Export").clicked() {
+                                    reqs.push(UiRequest::ExportPlaylistFolders);
+                                }
+                                if widgets::secondary_btn(ui, "Copy").clicked() {
+                                    ctx.copy_text(self.state.import_folders_json.clone());
+                                    self.state.set_toast("Copied folder JSON to clipboard.");
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if widgets::primary_btn(ui, "Import JSON", accent).clicked()
+                                        && !self.state.import_folders_json.trim().is_empty()
+                                    {
+                                        reqs.push(UiRequest::ImportPlaylistFolders(
+                                            self.state.import_folders_json.clone(),
+                                        ));
+                                        close = true;
+                                    }
+                                    if widgets::secondary_btn(ui, "Close").clicked() {
+                                        close = true;
+                                    }
+                                });
+                            });
+                        });
+                });
+            if close {
+                self.state.import_folders_open = false;
+            }
+        }
     }
 }
 
@@ -1076,11 +1372,17 @@ impl eframe::App for SpiteApp {
             } else if self.state.create_playlist_open
                 || self.state.add_to_playlist_uri.is_some()
                 || self.state.edit_playlist_open
+                || self.state.create_folder_open
+                || self.state.rename_folder_id.is_some()
+                || self.state.import_folders_open
             {
                 self.state.create_playlist_open = false;
                 self.state.add_to_playlist_uri = None;
                 self.state.duplicate_add_confirm = None;
                 self.state.edit_playlist_open = false;
+                self.state.create_folder_open = false;
+                self.state.rename_folder_id = None;
+                self.state.import_folders_open = false;
             } else if self.state.now_playing_open {
                 self.state.now_playing_open = false;
             } else if self.state.mini_player {
@@ -1095,6 +1397,9 @@ impl eframe::App for SpiteApp {
             && !self.state.create_playlist_open
             && self.state.add_to_playlist_uri.is_none()
             && !self.state.edit_playlist_open
+            && !self.state.create_folder_open
+            && self.state.rename_folder_id.is_none()
+            && !self.state.import_folders_open
         {
             if !self.state.mini_player && ctx.input(|i| i.key_pressed(egui::Key::L)) {
                 self.state.now_playing_open = !self.state.now_playing_open;
@@ -1168,15 +1473,15 @@ impl eframe::App for SpiteApp {
             draw_toast(&ctx, &mut self.state, accent, 8.0);
             titlebar::resize_edges(&ctx);
         } else if self.state.now_playing_open {
-            // Leave room at bottom for unified player bar
+            // Unified Now Playing stage fills full window; floating player bar hovers over bottom
             let full_rect = ctx.content_rect();
-            let stage_rect = full_rect.with_max_y((full_rect.bottom() - bar_h).max(240.0));
             CentralPanel::default()
                 .frame(Frame::NONE)
                 .show(ui, |ui| {
                     now_playing::draw(
                         ui,
-                        stage_rect,
+                        full_rect,
+                        bar_h,
                         &mut self.state,
                         &mut self.covers,
                         &self.bg,
@@ -1186,17 +1491,24 @@ impl eframe::App for SpiteApp {
                     );
                 });
 
-            let bar_rect =
-                Rect::from_min_max(pos2(full_rect.left(), stage_rect.bottom()), full_rect.max);
-            let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
-            player_bar::draw(
-                &mut bar_ui,
-                &mut self.state,
-                &mut self.covers,
-                accent,
-                true,
-                &mut reqs,
-            );
+            let cap_rect = player_bar::floating_capsule_rect(full_rect);
+            egui::Area::new(egui::Id::unique("np_floating_player_bar"))
+                .order(egui::Order::Middle)
+                .movable(false)
+                .constrain(false)
+                .fixed_pos(cap_rect.min)
+                .show(&ctx, |ui| {
+                    ui.set_min_size(cap_rect.size());
+                    ui.set_max_size(cap_rect.size());
+                    player_bar::draw(
+                        ui,
+                        &mut self.state,
+                        &mut self.covers,
+                        accent,
+                        true,
+                        &mut reqs,
+                    );
+                });
         } else {
             // Paint seamless full-window backdrop first behind transparent panels
             let screen = ctx.content_rect();
@@ -1214,8 +1526,8 @@ impl eframe::App for SpiteApp {
                     }
                 });
 
-            // Bottom player bar
-            if show_shell {
+            // Docked bottom player bar (omitted when floating so sidebar/drawer/pages spill to full height)
+            if show_shell && !floating_bar {
                 Panel::bottom("player_bar")
                     .resizable(false)
                     .show_separator_line(false)
@@ -1233,24 +1545,44 @@ impl eframe::App for SpiteApp {
                     });
             }
 
+            let bottom_pad = if show_shell && floating_bar {
+                bar_h + 14.0
+            } else {
+                18.0
+            };
+
             // Left collapsible/resizable navigation sidebar
             if show_shell {
-                let collapse_k = theme::anim_bool(
+                let anim_collapse = theme::anim_bool(
                     &ctx,
                     "sidebar_collapse_anim",
                     self.state.sidebar_collapsed,
                     0.16,
                 );
+                let collapse_k = if self.state.sidebar_drag_width.is_some() {
+                    if self.state.sidebar_collapsed {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                } else {
+                    anim_collapse
+                };
                 let target_w = sidebar::target_width(&self.state);
+                let width_secs = if self.state.sidebar_drag_width.is_some() {
+                    0.0
+                } else {
+                    0.14
+                };
                 let animated_w = ctx.animate_value_with_time(
                     egui::Id::unique("sidebar_width_anim"),
                     target_w,
-                    0.14,
+                    width_secs,
                 );
                 Panel::left("sidebar")
                     .resizable(false)
                     .show_separator_line(false)
-                    .exact_size(animated_w.clamp(60.0, 360.0))
+                    .exact_size(animated_w.clamp(64.0, 360.0))
                     .frame(Frame::NONE)
                     .show(ui, |ui| {
                         sidebar::draw(
@@ -1264,22 +1596,13 @@ impl eframe::App for SpiteApp {
                     });
             }
 
-            // Right drawer (Queue / Lyrics / Devices)
+            // Right drawer (Queue / Lyrics / Devices / History) — backdrop owned by drawer::draw
             if show_shell && self.state.drawer_open {
-                let glass_fill = if p.app.glass.menu.is_some() && shader::glass_ready() {
-                    theme::panel(0.76)
-                } else {
-                    theme::surface_fill()
-                };
                 Panel::right("right_drawer")
                     .resizable(false)
                     .show_separator_line(false)
                     .exact_size(drawer::DRAWER_W)
-                    .frame(
-                        Frame::NONE
-                            .fill(glass_fill)
-                            .stroke(Stroke::new(1.0, theme::glass(0.08))),
-                    )
+                    .frame(Frame::NONE)
                     .show(ui, |ui| {
                         drawer::draw(
                             ui,
@@ -1287,6 +1610,7 @@ impl eframe::App for SpiteApp {
                             &mut self.covers,
                             &mut self.karaoke_state,
                             accent,
+                            bottom_pad,
                             &mut reqs,
                         );
                     });
@@ -1374,6 +1698,14 @@ impl eframe::App for SpiteApp {
                                         accent,
                                         &mut reqs,
                                     ),
+                                    Route::Mix(id) => draw_mix_placeholder(
+                                        ui,
+                                        id,
+                                        &mut self.state,
+                                        &mut self.covers,
+                                        accent,
+                                        &mut reqs,
+                                    ),
                                     Route::Settings => settings::draw(
                                         ui,
                                         &mut self.state,
@@ -1383,10 +1715,31 @@ impl eframe::App for SpiteApp {
                                         &mut reqs,
                                     ),
                                 });
-                            ui.add_space(18.0);
+                            ui.add_space(bottom_pad);
                         });
                     self.state.page_scrolled = scroll_out.state.clamped_offset().y;
                 });
+
+            if show_shell && floating_bar {
+                let cap_rect = player_bar::floating_capsule_rect(screen);
+                egui::Area::new(egui::Id::unique("floating_player_bar"))
+                    .order(egui::Order::Middle)
+                    .movable(false)
+                    .constrain(false)
+                    .fixed_pos(cap_rect.min)
+                    .show(&ctx, |ui| {
+                        ui.set_min_size(cap_rect.size());
+                        ui.set_max_size(cap_rect.size());
+                        player_bar::draw(
+                            ui,
+                            &mut self.state,
+                            &mut self.covers,
+                            accent,
+                            false,
+                            &mut reqs,
+                        );
+                    });
+            }
         }
 
         if !self.state.mini_player {
@@ -1440,21 +1793,53 @@ impl eframe::App for SpiteApp {
             let forwarded = if safe_queue {
                 match req {
                     UiRequest::PlayUri(uri) => {
-                        self.state.set_toast("Queued track safely for Jam.");
-                        Some(UiRequest::AddToQueue(uri))
-                    }
-                    UiRequest::PlayTrackList { uris, start_index } => {
-                        if let Some(uri) = uris.get(start_index).cloned() {
+                        if uri.starts_with("spotify:track:") {
                             self.state.set_toast("Queued track safely for Jam.");
                             Some(UiRequest::AddToQueue(uri))
                         } else {
+                            self.state
+                                .set_toast("Safe Jam mode blocked interrupting the Jam session.");
+                            None
+                        }
+                    }
+                    UiRequest::PlayTrackList { uris, start_index } => {
+                        if let Some(uri) = uris
+                            .get(start_index)
+                            .filter(|u| u.starts_with("spotify:track:"))
+                            .cloned()
+                        {
+                            self.state.set_toast("Queued track safely for Jam.");
+                            Some(UiRequest::AddToQueue(uri))
+                        } else {
+                            self.state
+                                .set_toast("Safe Jam mode blocked interrupting the Jam session.");
                             None
                         }
                     }
                     UiRequest::PlayContext {
                         fallback_track_uri, ..
                     } => {
-                        if let Some(uri) = fallback_track_uri {
+                        if let Some(uri) =
+                            fallback_track_uri.filter(|u| u.starts_with("spotify:track:"))
+                        {
+                            self.state.set_toast("Queued track safely for Jam.");
+                            Some(UiRequest::AddToQueue(uri))
+                        } else {
+                            self.state
+                                .set_toast("Safe Jam mode blocked interrupting the Jam session.");
+                            None
+                        }
+                    }
+                    UiRequest::PlayContextWithFallback {
+                        fallback_uris,
+                        start_index,
+                        ..
+                    } => {
+                        if let Some(uri) = fallback_uris
+                            .get(start_index)
+                            .filter(|u| u.starts_with("spotify:track:"))
+                            .cloned()
+                        {
                             self.state.set_toast("Queued track safely for Jam.");
                             Some(UiRequest::AddToQueue(uri))
                         } else {
@@ -2461,7 +2846,14 @@ fn draw_top_bar(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Ve
                     }
                     + if state.app.jam.is_active() { 96.0 } else { 0.0 }
                     + if loading_any { 28.0 } else { 0.0 };
-                let avail_for_search = (rect.right() - right_reserve - ui.cursor().left() - 16.0).max(150.0);
+                let home_btn_w = if state.app.settings.centered_search {
+                    38.0
+                } else {
+                    0.0
+                };
+                let avail_for_search =
+                    (rect.right() - right_reserve - ui.cursor().left() - 16.0 - home_btn_w)
+                        .max(150.0);
                 let max_search_w = sl.max_px.clamp(240.0, 460.0);
                 let search_w = if state.app.settings.centered_search {
                     (rect.width() * 0.34).clamp(200.0, max_search_w).min(avail_for_search)
@@ -2469,9 +2861,50 @@ fn draw_top_bar(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Ve
                     (rect.width() * 0.28).clamp(180.0, 340.0).min(avail_for_search)
                 };
                 if state.app.settings.centered_search {
-                    let ideal_pad = (rect.center().x - search_w * 0.5 - ui.cursor().left()).max(8.0);
+                    let ideal_pad =
+                        (rect.center().x - search_w * 0.5 - home_btn_w - ui.cursor().left())
+                            .max(8.0);
                     let max_pad = (avail_for_search - search_w).max(0.0);
                     ui.add_space(ideal_pad.min(max_pad));
+                    let home_active = state.route == Route::Home;
+                    let (h_rect, h_resp) =
+                        ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::click());
+                    let h_hv =
+                        theme::anim_bool(ui.ctx(), h_resp.id.with("h"), h_resp.hovered(), 0.12);
+                    if ui.is_rect_visible(h_rect) {
+                        let p = ui.painter();
+                        let fill = if home_active {
+                            theme::with_alpha(accent, 0.22)
+                        } else {
+                            theme::glass(0.08 + 0.08 * h_hv)
+                        };
+                        p.circle_filled(h_rect.center(), 16.0, fill);
+                        if home_active {
+                            p.circle_stroke(
+                                h_rect.center(),
+                                15.5,
+                                Stroke::new(1.0, theme::with_alpha(accent, 0.45)),
+                            );
+                        }
+                        p.text(
+                            h_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            icon::HOUSE.to_string(),
+                            fonts::icon_font(15.5),
+                            if home_active {
+                                theme::accent_fg(accent)
+                            } else {
+                                theme::lerp_color(theme::text_dim(), theme::text(), h_hv)
+                            },
+                        );
+                    }
+                    if h_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if h_resp.on_hover_text("Home").clicked() {
+                        state.navigate(Route::Home);
+                        route_changed = true;
+                    }
                 } else {
                     ui.add_space(8.0);
                 }
@@ -2779,6 +3212,10 @@ fn draw_search_pill(
             .font(fonts::regular(13.5)),
     );
 
+    if resp.changed() {
+        state.search_input = state.title_search_input.clone();
+    }
+
     if state.focus_search_box {
         resp.request_focus();
         state.focus_search_box = false;
@@ -2798,9 +3235,80 @@ fn draw_search_pill(
         && widgets::ghost_icon_btn(&mut inner_ui, icon::X, 13.0, 22.0, "Clear").clicked()
     {
         state.title_search_input.clear();
+        state.search_input.clear();
+        state.active_search_query.clear();
+        state.loading_search = false;
+        state.search = spite_core::SearchBundle::default();
     }
 
     box_rect
+}
+
+fn draw_mix_placeholder(
+    ui: &mut Ui,
+    id: &str,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let mix = state
+        .active_mix
+        .as_ref()
+        .filter(|m| m.id == id)
+        .cloned()
+        .or_else(|| state.home.made_for_you.iter().find(|m| m.id == id).cloned());
+    let Some(mix) = mix else {
+        ui.label(fonts::rich_regular(
+            if state.made_for_you_loading {
+                "Building personal mix…"
+            } else {
+                "Mix not loaded yet."
+            },
+            14.0,
+            theme::text_dim(),
+        ));
+        return;
+    };
+    ui.label(fonts::rich_bold(&mix.title, 26.0, theme::text()));
+    if !mix.subtitle.is_empty() {
+        ui.label(fonts::rich_regular(&mix.subtitle, 13.5, theme::text_dim()));
+    }
+    ui.add_space(10.0);
+    let uris: Vec<String> = mix.tracks.iter().map(|t| t.uri.clone()).collect();
+    if !uris.is_empty() && widgets::primary_btn(ui, "Play Mix", accent).clicked() {
+        reqs.push(UiRequest::PlayTrackList {
+            uris: uris.clone(),
+            start_index: 0,
+        });
+    }
+    ui.add_space(12.0);
+    let w = ui.available_width().max(260.0);
+    for (idx, tr) in mix.tracks.iter().enumerate() {
+        let row = widgets::track_row(
+            ui,
+            covers,
+            ("mix_tmp", id, idx, &tr.uri),
+            w,
+            Some(idx + 1),
+            &tr.cover_url,
+            &tr.name,
+            &tr.artist_line(),
+            Some(&tr.album_name),
+            tr.duration_ms,
+            false,
+            false,
+            !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id),
+            accent,
+            false,
+        );
+        if row.play {
+            reqs.push(UiRequest::PlayTrackList {
+                uris: uris.clone(),
+                start_index: idx,
+            });
+        }
+    }
 }
 
 fn draw_toast(ctx: &egui::Context, state: &mut UiState, accent: Color32, bar_h: f32) {

@@ -4,13 +4,13 @@ use egui::{Color32, Pos2, Vec2};
 use spite_api::{Album, ConnectQueue, Playlist, TimeRange};
 use spite_core::{
     AlbumSummary, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HistoryEntry, HomeDashboard,
-    LibraryOverview, PlaylistSummary, SearchBundle, TrackRef,
+    LibraryOverview, PersonalMix, PlaylistSummary, SearchBundle, TrackRef,
 };
 use spite_discovery::{
     CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, ResolvedLbPlaylist,
 };
 use spite_lyrics::Lyrics;
-use spite_store::BlocklistEntry;
+use spite_store::{BlocklistEntry, PlaylistFolder};
 
 #[derive(Clone, Debug)]
 pub enum ContextMenuTarget {
@@ -49,6 +49,8 @@ pub enum Route {
     Playlist(String),
     Album(String),
     Artist(String),
+    #[allow(dead_code)]
+    Mix(String),
     Settings,
 }
 
@@ -198,6 +200,8 @@ pub struct UiState {
     pub radio_generation: u64,
     pub radio_auto_play_gen: Option<u64>,
     pub home_mix_loading: bool,
+    pub active_mix: Option<PersonalMix>,
+    pub made_for_you_loading: bool,
     pub lb_selected_playlist: Option<CreatedForPlaylist>,
     pub lb_playlist_resolved: Option<ResolvedLbPlaylist>,
     pub lb_playlist_loading: bool,
@@ -223,11 +227,23 @@ pub struct UiState {
     pub artist_detail: Option<ArtistDetail>,
 
     pub connect_queue: Option<ConnectQueue>,
+    pub last_queue_track_uri: Option<String>,
     pub listening_history: Vec<HistoryEntry>,
     pub history_loaded: bool,
     pub loading_history: bool,
     pub loading_more: bool,
     pub saved_track_ids: HashSet<String>,
+
+    pub playlist_folders: Vec<PlaylistFolder>,
+    pub folders_loaded: bool,
+    pub create_folder_open: bool,
+    pub new_folder_name: String,
+    pub rename_folder_id: Option<String>,
+    pub rename_folder_name: String,
+    pub import_folders_open: bool,
+    pub import_folders_json: String,
+    pub sidebar_drag_playlist_id: Option<String>,
+    pub sidebar_drag_width: Option<f32>,
 
     pub drawer_open: bool,
     pub drawer_tab: DrawerTab,
@@ -347,6 +363,8 @@ impl UiState {
             radio_generation: 0,
             radio_auto_play_gen: None,
             home_mix_loading: false,
+            active_mix: None,
+            made_for_you_loading: false,
             lb_selected_playlist: None,
             lb_playlist_resolved: None,
             lb_playlist_loading: false,
@@ -368,11 +386,22 @@ impl UiState {
             album_saved: false,
             artist_detail: None,
             connect_queue: None,
+            last_queue_track_uri: None,
             listening_history: Vec::new(),
             history_loaded: false,
             loading_history: false,
             loading_more: false,
             saved_track_ids: HashSet::new(),
+            playlist_folders: Vec::new(),
+            folders_loaded: false,
+            create_folder_open: false,
+            new_folder_name: String::new(),
+            rename_folder_id: None,
+            rename_folder_name: String::new(),
+            import_folders_open: false,
+            import_folders_json: String::new(),
+            sidebar_drag_playlist_id: None,
+            sidebar_drag_width: None,
             drawer_open: false,
             drawer_tab: DrawerTab::Queue,
             now_playing_open: false,
@@ -489,6 +518,7 @@ impl UiState {
         self.edit_playlist_open = false;
         self.context_menu = None;
         self.playlist_drag = None;
+        self.sidebar_drag_playlist_id = None;
         self.duplicate_add_confirm = None;
     }
 

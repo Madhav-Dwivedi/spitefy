@@ -10,7 +10,7 @@ use spite_api::{
 use spite_core::{
     AlbumSummary, AppCommand, AppEngine, AppEvent, AppState, ArtistDetail, ArtistSummary,
     DiscoverFeed, HistoryEntry, HomeDashboard, HomeDiscoveryMix, LibraryOverview, PagedList,
-    PlaylistSummary, SearchBundle, TrackRef,
+    PersonalMix, PlaylistSummary, SearchBundle, TrackRef,
 };
 use spite_discovery::{
     CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, RadioSeed, ResolvedLbPlaylist,
@@ -18,7 +18,7 @@ use spite_discovery::{
 use spite_lyrics::Lyrics;
 use spite_lyrics::providers::{TrackQuery, fetch_lyrics};
 use spite_soloist::RepeatMode;
-use spite_store::{AppPaths, BlocklistEntry};
+use spite_store::{AppPaths, BlocklistEntry, PlaylistFolder};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{Mutex as TokioMutex, mpsc::{self as tokio_mpsc, UnboundedSender}};
 
@@ -66,6 +66,12 @@ pub enum UiRequest {
         offset: Option<PlayOffset>,
         fallback_track_uri: Option<String>,
     },
+    PlayContextWithFallback {
+        context_uri: String,
+        offset: Option<PlayOffset>,
+        fallback_uris: Vec<String>,
+        start_index: usize,
+    },
     PlayTrackList {
         uris: Vec<String>,
         start_index: usize,
@@ -89,6 +95,7 @@ pub enum UiRequest {
     LoadHome(TimeRange),
     LoadTopTracks(TimeRange),
     RefreshHomeMix,
+    LoadMadeForYou { force_refresh: bool },
     LoadDiscover { fresh_days: u16 },
     BuildRadio {
         generation: u64,
@@ -130,6 +137,15 @@ pub enum UiRequest {
     LoadArtist(String),
     LoadQueue,
     LoadHistory,
+
+    LoadPlaylistFolders,
+    CreatePlaylistFolder(String),
+    RenamePlaylistFolder { id: String, name: String },
+    SetPlaylistFolderCollapsed { id: String, collapsed: bool },
+    DeletePlaylistFolder(String),
+    MovePlaylistToFolder { playlist_id: String, folder_id: Option<String> },
+    ExportPlaylistFolders,
+    ImportPlaylistFolders(String),
 
     CreatePlaylist {
         name: String,
@@ -184,6 +200,9 @@ pub enum UiResponse {
         tracks: Vec<TrackRef>,
     },
     HomeMixLoaded(Option<HomeDiscoveryMix>),
+    MadeForYouLoaded(Vec<PersonalMix>),
+    PlaylistFoldersLoaded(Vec<PlaylistFolder>),
+    PlaylistFoldersExported(String),
     DiscoverLoaded(DiscoverFeed),
     RadioMixLoaded {
         generation: u64,
@@ -310,7 +329,7 @@ impl Bridge {
             });
         }
 
-        // Dispatch UI requests asynchronously
+        // Dispatch UI requests asynchronously (with strict FIFO serialization for playlist mutations)
         {
             let engine = Arc::clone(&engine);
             let handle = rt.handle().clone();
@@ -319,8 +338,35 @@ impl Bridge {
             let cache_dir = cache_dir.clone();
             let lyrics_http = lyrics_http.clone();
             let mutation_lock = Arc::new(TokioMutex::new(()));
+            let playlist_mut_lock = Arc::new(TokioMutex::new(()));
+            let (pl_tx, mut pl_rx) = tokio_mpsc::unbounded_channel::<UiRequest>();
+            {
+                let eng = Arc::clone(&engine);
+                let tx = res_tx.clone();
+                let ui_ctx = ctx.clone();
+                let cd = cache_dir.clone();
+                let lhttp = lyrics_http.clone();
+                let pmlock = Arc::clone(&playlist_mut_lock);
+                rt.spawn(async move {
+                    while let Some(req) = pl_rx.recv().await {
+                        handle_request(&eng, &lhttp, &cd, &pmlock, req, &tx).await;
+                        ui_ctx.request_repaint();
+                    }
+                });
+            }
             rt.spawn(async move {
                 while let Some(req) = req_rx.recv().await {
+                    if matches!(
+                        req,
+                        UiRequest::CreatePlaylist { .. }
+                            | UiRequest::UpdatePlaylistDetails { .. }
+                            | UiRequest::AddToPlaylist { .. }
+                            | UiRequest::RemoveFromPlaylist { .. }
+                            | UiRequest::ReorderPlaylistItems { .. }
+                    ) {
+                        let _ = pl_tx.send(req);
+                        continue;
+                    }
                     let eng = Arc::clone(&engine);
                     let tx = res_tx.clone();
                     let ui_ctx = ctx.clone();
@@ -630,6 +676,19 @@ async fn handle_request(
                 })
                 .await;
         }
+        UiRequest::PlayContextWithFallback {
+            context_uri,
+            offset,
+            fallback_uris,
+            start_index,
+        } => {
+            if let Err(err) = engine
+                .play_context_with_fallback_uris(&context_uri, offset, &fallback_uris, start_index)
+                .await
+            {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
         UiRequest::PlayTrackList { uris, start_index } => {
             engine
                 .dispatch(AppCommand::PlayTrackList { uris, start_index })
@@ -744,6 +803,19 @@ async fn handle_request(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
+        UiRequest::LoadMadeForYou { force_refresh } => {
+            match engine.load_made_for_you_mixes(force_refresh).await {
+                Ok(mixes) => {
+                    let combined: Vec<TrackRef> =
+                        mixes.iter().flat_map(|m| m.tracks.iter().cloned()).collect();
+                    check_saved_batch(engine, &combined, tx).await;
+                    let _ = tx.send(UiResponse::MadeForYouLoaded(mixes));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
         UiRequest::LoadDiscover { fresh_days } => match engine.load_discover(fresh_days).await {
             Ok(feed) => {
                 let _ = tx.send(UiResponse::DiscoverLoaded(feed));
@@ -1011,114 +1083,241 @@ async fn handle_request(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
-        UiRequest::CreatePlaylist {
-            name,
-            description,
-            public,
-        } => match engine
-            .create_playlist(&name, description.as_deref(), public)
-            .await
-        {
-            Ok(created) => {
-                let _ = tx.send(UiResponse::PlaylistMutated {
-                    playlist_id: created.id,
-                    msg: format!("Created playlist \"{}\".", created.name),
-                });
+        UiRequest::LoadPlaylistFolders => match engine.list_playlist_folders() {
+            Ok(folders) => {
+                let _ = tx.send(UiResponse::PlaylistFoldersLoaded(folders));
             }
             Err(err) => {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
+        UiRequest::CreatePlaylistFolder(name) => {
+            match engine
+                .create_playlist_folder(&name)
+                .and_then(|created| engine.list_playlist_folders().map(|all| (created, all)))
+            {
+                Ok((created, all)) => {
+                    let _ = tx.send(UiResponse::PlaylistFoldersLoaded(all));
+                    let _ = tx.send(UiResponse::Toast(format!(
+                        "Created folder \"{}\".",
+                        created.name
+                    )));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::RenamePlaylistFolder { id, name } => {
+            match engine
+                .rename_playlist_folder(&id, &name)
+                .and_then(|_| engine.list_playlist_folders())
+            {
+                Ok(all) => {
+                    let _ = tx.send(UiResponse::PlaylistFoldersLoaded(all));
+                    let _ = tx.send(UiResponse::Toast("Renamed playlist folder.".to_owned()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::SetPlaylistFolderCollapsed { id, collapsed } => {
+            match engine
+                .set_playlist_folder_collapsed(&id, collapsed)
+                .and_then(|_| engine.list_playlist_folders())
+            {
+                Ok(all) => {
+                    let _ = tx.send(UiResponse::PlaylistFoldersLoaded(all));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::DeletePlaylistFolder(id) => {
+            match engine
+                .delete_playlist_folder(&id)
+                .and_then(|_| engine.list_playlist_folders())
+            {
+                Ok(all) => {
+                    let _ = tx.send(UiResponse::PlaylistFoldersLoaded(all));
+                    let _ = tx.send(UiResponse::Toast("Deleted playlist folder.".to_owned()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::MovePlaylistToFolder {
+            playlist_id,
+            folder_id,
+        } => {
+            let unassign = folder_id.is_none();
+            match engine
+                .move_playlist_to_folder(&playlist_id, folder_id.as_deref())
+                .and_then(|()| engine.list_playlist_folders())
+            {
+                Ok(all) => {
+                    let _ = tx.send(UiResponse::PlaylistFoldersLoaded(all));
+                    let _ = tx.send(UiResponse::Toast(if unassign {
+                        "Removed playlist from folder.".to_owned()
+                    } else {
+                        "Moved playlist into folder.".to_owned()
+                    }));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::ExportPlaylistFolders => match engine.export_playlist_folders_json() {
+            Ok(json) => {
+                let _ = tx.send(UiResponse::PlaylistFoldersExported(json));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::ImportPlaylistFolders(json) => {
+            match engine
+                .import_playlist_folders_json(&json)
+                .and_then(|count| engine.list_playlist_folders().map(|all| (count, all)))
+            {
+                Ok((count, all)) => {
+                    let _ = tx.send(UiResponse::PlaylistFoldersLoaded(all));
+                    let _ = tx.send(UiResponse::Toast(format!(
+                        "Imported {count} playlist folder(s)."
+                    )));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::CreatePlaylist {
+            name,
+            description,
+            public,
+        } => {
+            let _guard = mutation_lock.lock().await;
+            match engine
+                .create_playlist(&name, description.as_deref(), public)
+                .await
+            {
+                Ok(created) => {
+                    let _ = tx.send(UiResponse::PlaylistMutated {
+                        playlist_id: created.id,
+                        msg: format!("Created playlist \"{}\".", created.name),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
         UiRequest::UpdatePlaylistDetails {
             id,
             name,
             description,
             public,
-        } => match engine
-            .update_playlist_details(&id, name.as_deref(), description.as_deref(), public)
-            .await
-        {
-            Ok(()) => {
-                let _ = tx.send(UiResponse::PlaylistMutated {
-                    playlist_id: id,
-                    msg: "Updated playlist details.".to_owned(),
-                });
+        } => {
+            let _guard = mutation_lock.lock().await;
+            match engine
+                .update_playlist_details(&id, name.as_deref(), description.as_deref(), public)
+                .await
+            {
+                Ok(()) => {
+                    let _ = tx.send(UiResponse::PlaylistMutated {
+                        playlist_id: id,
+                        msg: "Updated playlist details.".to_owned(),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
             }
-            Err(err) => {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
-            }
-        },
+        }
         UiRequest::AddToPlaylist {
             playlist_id,
             track_uri,
-        } => match engine
-            .add_to_playlist(&playlist_id, &[track_uri.as_str()])
-            .await
-        {
-            Ok(_) => {
-                let _ = tx.send(UiResponse::PlaylistMutated {
-                    playlist_id,
-                    msg: "Added track to playlist.".to_owned(),
-                });
+        } => {
+            let _guard = mutation_lock.lock().await;
+            match engine
+                .add_to_playlist(&playlist_id, &[track_uri.as_str()])
+                .await
+            {
+                Ok(_) => {
+                    let _ = tx.send(UiResponse::PlaylistMutated {
+                        playlist_id,
+                        msg: "Added track to playlist.".to_owned(),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
             }
-            Err(err) => {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
-            }
-        },
+        }
         UiRequest::RemoveFromPlaylist {
             playlist_id,
             track_uri,
             snapshot_id,
-        } => match engine
-            .remove_from_playlist(&playlist_id, &[track_uri.as_str()], snapshot_id.as_deref())
-            .await
-        {
-            Ok(_) => {
-                let _ = tx.send(UiResponse::PlaylistMutated {
-                    playlist_id,
-                    msg: "Removed track from playlist.".to_owned(),
-                });
+        } => {
+            let _guard = mutation_lock.lock().await;
+            match engine
+                .remove_from_playlist(&playlist_id, &[track_uri.as_str()], snapshot_id.as_deref())
+                .await
+            {
+                Ok(_) => {
+                    let _ = tx.send(UiResponse::PlaylistMutated {
+                        playlist_id,
+                        msg: "Removed track from playlist.".to_owned(),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
             }
-            Err(err) => {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
-            }
-        },
+        }
         UiRequest::ReorderPlaylistItems {
             playlist_id,
             range_start,
             insert_before,
             range_length,
             snapshot_id,
-        } => match engine
-            .reorder_playlist_items(
-                &playlist_id,
-                range_start,
-                insert_before,
-                range_length,
-                snapshot_id.as_deref(),
-            )
-            .await
-        {
-            Ok(_) => {
-                let _ = tx.send(UiResponse::PlaylistMutated {
-                    playlist_id,
-                    msg: "Reordered playlist tracks.".to_owned(),
-                });
-            }
-            Err(err) => {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
-                if let Ok(pl) = engine.load_playlist(&playlist_id).await {
-                    let following = engine
-                        .check_following_playlist(&playlist_id)
-                        .await
-                        .unwrap_or(false);
-                    let _ = tx.send(UiResponse::PlaylistLoaded {
-                        playlist: Box::new(pl),
-                        following,
+        } => {
+            let _guard = mutation_lock.lock().await;
+            match engine
+                .reorder_playlist_items(
+                    &playlist_id,
+                    range_start,
+                    insert_before,
+                    range_length,
+                    snapshot_id.as_deref(),
+                )
+                .await
+            {
+                Ok(_) => {
+                    let _ = tx.send(UiResponse::PlaylistMutated {
+                        playlist_id,
+                        msg: "Reordered playlist tracks.".to_owned(),
                     });
                 }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                    if let Ok(pl) = engine.load_playlist(&playlist_id).await {
+                        let following = engine
+                            .check_following_playlist(&playlist_id)
+                            .await
+                            .unwrap_or(false);
+                        let _ = tx.send(UiResponse::PlaylistLoaded {
+                            playlist: Box::new(pl),
+                            following,
+                        });
+                    }
+                }
             }
-        },
+        }
         UiRequest::ToggleSaveTrack(id) => match engine.toggle_save_track(&id).await {
             Ok(saved) => {
                 let _ = tx.send(UiResponse::TrackSaveToggled { id, saved });

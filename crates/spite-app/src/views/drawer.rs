@@ -8,7 +8,8 @@ use spite_core::{AutoplayStatus, JamRole, PlaybackStatus, TrackRef};
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
 use crate::fonts::{self, icon};
-use crate::preset;
+use crate::preset::{self, SidebarStyle};
+use crate::shader;
 use crate::state::{ContextMenuTarget, DrawerTab, Route, UiState};
 use crate::theme;
 
@@ -24,12 +25,62 @@ pub fn draw(
     covers: &mut CoverCache,
     karaoke_state: &mut KaraokeState,
     accent: Color32,
+    bottom_pad: f32,
     reqs: &mut Vec<UiRequest>,
 ) {
     let app = &preset::active().app;
     let q_look = &app.queue_look;
 
     let inner = ui.available_rect_before_wrap();
+    match app.sidebar {
+        SidebarStyle::Solid => {
+            ui.painter().rect_filled(inner, 0.0, theme::surface_fill());
+        }
+        SidebarStyle::Glass | SidebarStyle::Floating => {
+            let r_px = if app.sidebar == SidebarStyle::Floating {
+                f32::from(theme::panel_radius())
+            } else {
+                0.0
+            };
+            let r = if app.sidebar == SidebarStyle::Floating {
+                CornerRadius::same(theme::panel_radius())
+            } else {
+                CornerRadius::ZERO
+            };
+            if let Some(glass) = app.glass.menu.or(app.glass.bar)
+                && shader::glass_ready()
+            {
+                shader::frost(
+                    ui.painter(),
+                    inner,
+                    shader::Frost {
+                        look: glass,
+                        radius: r_px,
+                        opacity: 1.0,
+                        fade: 0.0,
+                    },
+                );
+            }
+            let alpha = if theme::light() {
+                app.sidebar_alpha.clamp(0.38, 0.72)
+            } else {
+                app.sidebar_alpha.clamp(0.0, 0.72)
+            };
+            if alpha > 0.01 {
+                ui.painter().rect_filled(inner, r, theme::panel(alpha));
+            }
+        }
+        SidebarStyle::Transparent => {}
+    }
+
+    if app.sidebar_border > 0.0 {
+        ui.painter().vline(
+            inner.left(),
+            inner.top() + 8.0..=inner.bottom() - 8.0,
+            Stroke::new(1.0, theme::glass(app.sidebar_border)),
+        );
+    }
+
     Frame::NONE
         .inner_margin(Margin {
             left: 14,
@@ -79,7 +130,9 @@ pub fn draw(
             ui.add_space(10.0);
 
             match state.drawer_tab {
-                DrawerTab::Queue => draw_queue(ui, state, covers, accent, q_look, reqs),
+                DrawerTab::Queue => {
+                    draw_queue(ui, state, covers, accent, q_look, bottom_pad, reqs);
+                }
                 DrawerTab::Lyrics => {
                     karaoke::draw(
                         ui,
@@ -92,18 +145,22 @@ pub fn draw(
                         reqs,
                     );
                 }
-                DrawerTab::Devices => draw_devices(ui, state, accent, reqs),
-                DrawerTab::History => draw_history(ui, state, covers, accent, reqs),
+                DrawerTab::Devices => draw_devices(ui, state, accent, bottom_pad, reqs),
+                DrawerTab::History => {
+                    draw_history(ui, state, covers, accent, bottom_pad, reqs);
+                }
             }
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_queue(
     ui: &mut Ui,
     state: &mut UiState,
     covers: &mut CoverCache,
     accent: Color32,
     q_look: &preset::QueueLook,
+    bottom_pad: f32,
     reqs: &mut Vec<UiRequest>,
 ) {
     widgets::row_centered(ui, 34.0, |ui| {
@@ -226,10 +283,30 @@ fn draw_queue(
             });
         ui.add_space(6.0);
     }
-    ui.label(fonts::rich_semibold("Up Next", 13.0, theme::text_dim()));
+    let items: Vec<TrackRef> = if !state.app.queue.upcoming.is_empty() {
+        state.app.queue.upcoming.clone()
+    } else if let Some(cq) = state
+        .connect_queue
+        .as_ref()
+        .filter(|q| !q.queue.is_empty())
+    {
+        cq.queue.iter().map(TrackRef::from_api_track).collect()
+    } else {
+        Vec::new()
+    };
+
+    ui.label(fonts::rich_semibold(
+        if items.is_empty() {
+            "Up Next".to_owned()
+        } else {
+            format!("Up Next ({})", items.len())
+        },
+        13.0,
+        theme::text_dim(),
+    ));
     ui.add_space(6.0);
 
-    if state.loading_queue {
+    if state.loading_queue && items.is_empty() {
         widgets::row_centered(ui, 24.0, |ui| {
             let r = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover()).0;
             widgets::paint_loader(ui, r.center(), 7.0, accent);
@@ -243,16 +320,6 @@ fn draw_queue(
         return;
     }
 
-    let items: Vec<TrackRef> = if let Some(cq) = state
-        .connect_queue
-        .as_ref()
-        .filter(|q| !q.queue.is_empty())
-    {
-        cq.queue.iter().map(TrackRef::from_api_track).collect()
-    } else {
-        state.app.queue.upcoming.clone()
-    };
-
     if items.is_empty() {
         ui.label(fonts::rich_regular(
             "Queue is empty. Play tracks or add them via the 3-dot menu.",
@@ -261,6 +328,13 @@ fn draw_queue(
         ));
         return;
     }
+
+    let lookahead_count = state.app.queue.context_lookahead_count;
+    let lookahead_start = if lookahead_count > 0 && lookahead_count <= items.len() {
+        Some(items.len() - lookahead_count)
+    } else {
+        None
+    };
 
     let autoplay_uris = state.app.queue.autoplay_uris.clone();
     let external_uris = state.app.jam.external_queued_uris.clone();
@@ -272,6 +346,17 @@ fn draw_queue(
         .show(ui, |ui| {
             let w = ui.available_width().max(180.0);
             for (idx, tr) in items.iter().enumerate() {
+                if lookahead_start == Some(idx) {
+                    if idx > 0 {
+                        ui.add_space(6.0);
+                    }
+                    ui.label(fonts::rich_semibold(
+                        "Next from Playlist / Album",
+                        12.0,
+                        theme::text_faint(),
+                    ));
+                    ui.add_space(4.0);
+                }
                 let badge = if autoplay_uris.iter().any(|u| u == &tr.uri) {
                     Some(("Autoplay", accent))
                 } else if external_uris.iter().any(|u| u == &tr.uri) {
@@ -354,6 +439,9 @@ fn draw_queue(
                     );
                 }
             }
+            if bottom_pad > 0.0 {
+                ui.add_space(bottom_pad);
+            }
         });
 }
 
@@ -384,7 +472,13 @@ fn autoplay_status_badge(ap: &spite_core::AutoplayState, accent: Color32) -> (St
     }
 }
 
-fn draw_devices(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Vec<UiRequest>) {
+fn draw_devices(
+    ui: &mut Ui,
+    state: &mut UiState,
+    accent: Color32,
+    bottom_pad: f32,
+    reqs: &mut Vec<UiRequest>,
+) {
     widgets::row_centered(ui, 34.0, |ui| {
         ui.label(fonts::rich_semibold(
             "Playback Routing",
@@ -727,6 +821,9 @@ fn draw_devices(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Ve
                     ui.add_space(6.0);
                 }
             }
+            if bottom_pad > 0.0 {
+                ui.add_space(bottom_pad);
+            }
         });
 }
 
@@ -735,6 +832,7 @@ fn draw_history(
     state: &mut UiState,
     covers: &mut CoverCache,
     accent: Color32,
+    bottom_pad: f32,
     reqs: &mut Vec<UiRequest>,
 ) {
     widgets::row_centered(ui, 34.0, |ui| {
@@ -840,6 +938,9 @@ fn draw_history(
                         },
                     );
                 }
+            }
+            if bottom_pad > 0.0 {
+                ui.add_space(bottom_pad);
             }
         });
 }

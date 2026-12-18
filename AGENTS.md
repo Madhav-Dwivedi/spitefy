@@ -1,4 +1,4 @@
-# AGENTS.md — `spite-fy` v2 Development Guidelines
+# AGENTS.md — `spitefy` v2 Development Guidelines
 
 ## Confirmed Spotify Web API Tier & Source of Truth
 - **App Tier:** **Personal** (confirmed in the Spotify Developer Dashboard).
@@ -9,12 +9,12 @@
 - **Strictly use only endpoints documented in the Personal OpenAPI spec.** Do not guess deprecated or Business-tier endpoints. (For example: playlist contents live at `items` / `item` rather than deprecated `tracks` / `track`; library/follow/playlist-follow mutations use `/me/library` and `/me/library/contains`; playlist creation uses `POST /me/playlists`; `GET /artists/{id}/albums` `limit` max is `10`; `GET /search` `limit` max is `10`.)
 
 ## Mandatory Spotify Personal-Tier Guidelines
-When building or modifying Spotify Web API integration in `spite-fy`:
+When building or modifying Spotify Web API integration in `spitefy`:
 - **Tier & Allowlist:** Personal apps are for personal, non-commercial use. Only the app owner and up to 5 users added on the app's Dashboard User Management page can use the app; anyone else receives `403`, even after signing in successfully.
 - **Premium Requirements:** The app owner must have Spotify Premium or every API request returns `403`. Users who sign in do not need Premium, except to control playback (`/me/player/*` and Spotify Soloist).
 - **Authorization Flow:** Always use **Authorization Code with PKCE** for desktop/client apps. Never embed or expose a Client Secret in client-side code. Use Client Credentials only if unauthenticated public-only data is ever needed.
 - **Redirect URIs:** Must use HTTPS or an explicit loopback IP URI (`http://127.0.0.1:5589/callback` in `spite-api`). Never use `localhost` or wildcards. Users register `http://127.0.0.1:5589/callback` under **Redirect URIs** in https://developer.spotify.com/dashboard.
-- **Least-Privilege Scopes:** Request only the scopes documented in the Personal OpenAPI spec that `spite-fy` actually calls.
+- **Least-Privilege Scopes:** Request only the scopes documented in the Personal OpenAPI spec that `spitefy` actually calls.
 - **Secrets & `.env`:** `.env` (for `SPOTIFY_CLIENT_ID`) is gitignored and local-only. Never commit `.env` or echo secrets/tokens into logs, tests, or source files.
 - **Token Management:** Persist grants securely in the OS credential store (Windows Credential Manager / macOS Keychain), refresh transparently before expiry and on `401`, and clear/prompt re-authorization when refresh fails (`invalid_grant`).
 - **429 Quotas & Rate Limits:** Inspect `error.reason` in the response JSON:

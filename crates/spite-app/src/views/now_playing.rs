@@ -9,6 +9,8 @@ use egui::{
     Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 
+use spite_core::PlaybackStatus;
+
 use crate::art;
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
@@ -452,9 +454,14 @@ fn draw_cover_and_meta(
             let art_px = np.artist_px.clamp(12.5, 19.0);
             let heart_w = if track.id.is_empty() { 0.0 } else { 40.0 };
             let text_w = (ctrl_w - heart_w - 4.0).max(120.0);
+            let title_text = if track.name.trim().is_empty() {
+                "Loading track…"
+            } else {
+                track.name.as_str()
+            };
             let t_gal = widgets::truncate_to_width(
                 ui.painter(),
-                &track.name,
+                title_text,
                 title_font,
                 title_col,
                 text_w,
@@ -548,7 +555,17 @@ fn draw_stage_queue(
     accent: Color32,
     reqs: &mut Vec<UiRequest>,
 ) {
-    ui.label(fonts::rich_semibold("Up Next", 16.0, Color32::WHITE));
+    widgets::row_centered(ui, 26.0, |ui| {
+        ui.label(fonts::rich_semibold("Up Next", 16.0, Color32::WHITE));
+        if state.app.autoplay.enabled && state.app.autoplay.queued_count > 0 {
+            ui.add_space(6.0);
+            theme::status_pill(
+                ui,
+                &format!("Autoplay · {} queued", state.app.autoplay.queued_count),
+                accent,
+            );
+        }
+    });
     ui.add_space(10.0);
 
     if state.loading_queue {
@@ -565,11 +582,18 @@ fn draw_stage_queue(
         return;
     }
 
-    let items: Vec<_> = state
+    let items: Vec<spite_core::TrackRef> = if let Some(cq) = state
         .connect_queue
         .as_ref()
-        .map(|q| q.queue.clone())
-        .unwrap_or_default();
+        .filter(|q| !q.queue.is_empty())
+    {
+        cq.queue
+            .iter()
+            .map(spite_core::TrackRef::from_api_track)
+            .collect()
+    } else {
+        state.app.queue.upcoming.clone()
+    };
 
     if items.is_empty() {
         ui.label(fonts::rich_regular(
@@ -580,37 +604,83 @@ fn draw_stage_queue(
         return;
     }
 
+    let autoplay_uris = state.app.queue.autoplay_uris.clone();
     ScrollArea::vertical()
         .id_salt("np_stage_queue")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let w = ui.available_width().max(220.0);
+            let is_playing = state.app.playback.status == PlaybackStatus::Playing;
+            let cur_uri = state
+                .app
+                .playback
+                .current_track
+                .as_ref()
+                .map(|t| t.uri.clone())
+                .unwrap_or_default();
             for (idx, track) in items.iter().enumerate() {
-                let cover_url = track
-                    .album
-                    .images
-                    .first()
-                    .map(|i| i.url.as_str())
-                    .unwrap_or("");
-                let artists: Vec<&str> = track.artists.iter().map(|a| a.name.as_str()).collect();
-                let row = widgets::track_row(
-                    ui,
-                    covers,
-                    ("np_q", idx, &track.uri),
-                    w,
-                    Some(idx),
-                    cover_url,
-                    &track.name,
-                    &artists.join(", "),
-                    Some(&track.album.name),
-                    track.duration_ms,
-                    false,
-                    state.saved_track_ids.contains(&track.id),
-                    accent,
-                    true,
-                );
+                let is_cur = track.uri == cur_uri;
+                let is_auto = autoplay_uris.iter().any(|u| u == &track.uri);
+                let title = if track.name.trim().is_empty() {
+                    "Loading track…"
+                } else {
+                    track.name.as_str()
+                };
+                let row = if is_auto {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let r = widgets::track_row(
+                            ui,
+                            covers,
+                            ("np_q", idx, &track.uri),
+                            (w - 76.0).max(160.0),
+                            Some(idx),
+                            &track.cover_url,
+                            title,
+                            &track.artist_line(),
+                            (!track.album_name.is_empty()).then_some(track.album_name.as_str()),
+                            track.duration_ms,
+                            is_cur,
+                            is_playing,
+                            !track.id.is_empty() && state.saved_track_ids.contains(&track.id),
+                            accent,
+                            true,
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            theme::status_pill(ui, "Autoplay", accent);
+                        });
+                        r
+                    })
+                    .inner
+                } else {
+                    widgets::track_row(
+                        ui,
+                        covers,
+                        ("np_q", idx, &track.uri),
+                        w,
+                        Some(idx),
+                        &track.cover_url,
+                        title,
+                        &track.artist_line(),
+                        (!track.album_name.is_empty()).then_some(track.album_name.as_str()),
+                        track.duration_ms,
+                        is_cur,
+                        is_playing,
+                        !track.id.is_empty() && state.saved_track_ids.contains(&track.id),
+                        accent,
+                        true,
+                    )
+                };
                 if row.play {
-                    reqs.push(UiRequest::PlayUri(track.uri.clone()));
+                    if is_cur {
+                        if is_playing {
+                            reqs.push(UiRequest::Pause);
+                        } else {
+                            reqs.push(UiRequest::Play);
+                        }
+                    } else {
+                        reqs.push(UiRequest::PlayUri(track.uri.clone()));
+                    }
                 } else if row.toggle_save && !track.id.is_empty() {
                     reqs.push(UiRequest::ToggleSaveTrack(track.id.clone()));
                 } else if row.menu {
@@ -622,7 +692,7 @@ fn draw_stage_queue(
                         ui.ctx(),
                         pos,
                         ContextMenuTarget::Track {
-                            track: spite_core::TrackRef::from_api_track(track),
+                            track: track.clone(),
                             playlist_ctx: None,
                         },
                     );

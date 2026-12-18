@@ -1,11 +1,12 @@
 //! Library view with responsive card grids, Liked Songs table, and playlist pinning.
 
 use egui::{Color32, Ui, vec2};
+use spite_core::PlaybackStatus;
 
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
 use crate::fonts;
-use crate::state::{ContextMenuTarget, LibraryTab, Route, UiState};
+use crate::state::{ContextMenuTarget, LibraryTab, Route, TrackSort, UiState};
 use crate::theme;
 use crate::views::{arrive, home, widgets};
 
@@ -81,6 +82,7 @@ pub fn draw(
         .as_ref()
         .map(|t| t.uri.clone())
         .unwrap_or_default();
+    let is_playing = state.app.playback.status == PlaybackStatus::Playing;
     let filter = if state.page_filter_open {
         state.page_filter_query.trim().to_owned()
     } else {
@@ -104,11 +106,11 @@ pub fn draw(
                 home::empty_panel(ui, &format!("No playlists match \"{filter}\"."));
                 return;
             }
-            let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 168.0, 14.0);
+            let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 150.0, 12.0);
             for (row_idx, chunk) in pls.chunks(cols).enumerate() {
                 let _ = arrive::step(ui, entered, now, row_idx);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     for pl in chunk {
                         let pinned = state.is_pinned(&pl.id);
                         let sub = if pinned {
@@ -147,7 +149,24 @@ pub fn draw(
                         }
                     }
                 });
-                ui.add_space(14.0);
+                ui.add_space(12.0);
+            }
+            if state.library.playlists.len() < state.library.playlists_total as usize {
+                let lbl = if state.loading_more {
+                    "Loading more playlists…".to_owned()
+                } else {
+                    format!(
+                        "Load more ({} / {})",
+                        state.library.playlists.len(),
+                        state.library.playlists_total
+                    )
+                };
+                if widgets::secondary_btn(ui, &lbl).clicked() && !state.loading_more {
+                    state.loading_more = true;
+                    reqs.push(UiRequest::LoadPlaylistsMore {
+                        offset: state.library.playlists.len() as u32,
+                    });
+                }
             }
         }
         LibraryTab::SavedTracks => {
@@ -155,7 +174,7 @@ pub fn draw(
                 home::empty_panel(ui, "No liked songs found.");
                 return;
             }
-            let tracks: Vec<_> = state
+            let mut tracks: Vec<_> = state
                 .library
                 .saved_tracks
                 .iter()
@@ -168,8 +187,22 @@ pub fn draw(
                 home::empty_panel(ui, &format!("No liked songs match \"{filter}\"."));
                 return;
             }
+            widgets::track_sort_chips(ui, &mut state.liked_sort, accent);
+            ui.add_space(6.0);
+            if state.liked_sort != TrackSort::Default {
+                widgets::sort_tracks(&mut tracks, state.liked_sort, |t| {
+                    (
+                        &t.name,
+                        t.artists.first().map(String::as_str).unwrap_or(""),
+                        &t.album_name,
+                        t.duration_ms,
+                    )
+                });
+            }
+            let uris: Vec<String> = tracks.iter().map(|t| t.uri.clone()).collect();
             let width = ui.available_width();
             for (idx, tr) in tracks.iter().enumerate() {
+                let is_cur = tr.uri == current_uri;
                 let row = widgets::track_row(
                     ui,
                     covers,
@@ -181,13 +214,25 @@ pub fn draw(
                     &tr.artist_line(),
                     (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
                     tr.duration_ms,
-                    tr.uri == current_uri,
+                    is_cur,
+                    is_playing,
                     state.saved_track_ids.contains(&tr.id),
                     accent,
                     true,
                 );
                 if row.play {
-                    reqs.push(UiRequest::PlayUri(tr.uri.clone()));
+                    if is_cur {
+                        if is_playing {
+                            reqs.push(UiRequest::Pause);
+                        } else {
+                            reqs.push(UiRequest::Play);
+                        }
+                    } else {
+                        reqs.push(UiRequest::PlayTrackList {
+                            uris: uris.clone(),
+                            start_index: idx,
+                        });
+                    }
                 } else if row.toggle_save && !tr.id.is_empty() {
                     reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
                 } else if row.artist_clicked
@@ -215,6 +260,24 @@ pub fn draw(
                     );
                 }
             }
+            if state.library.saved_tracks.len() < state.library.saved_tracks_total as usize {
+                ui.add_space(10.0);
+                let lbl = if state.loading_more {
+                    "Loading more liked songs…".to_owned()
+                } else {
+                    format!(
+                        "Load more ({} / {})",
+                        state.library.saved_tracks.len(),
+                        state.library.saved_tracks_total
+                    )
+                };
+                if widgets::secondary_btn(ui, &lbl).clicked() && !state.loading_more {
+                    state.loading_more = true;
+                    reqs.push(UiRequest::LoadSavedTracksMore {
+                        offset: state.library.saved_tracks.len() as u32,
+                    });
+                }
+            }
         }
         LibraryTab::SavedAlbums => {
             if state.library.saved_albums.is_empty() {
@@ -232,10 +295,10 @@ pub fn draw(
                 home::empty_panel(ui, &format!("No saved albums match \"{filter}\"."));
                 return;
             }
-            let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 168.0, 14.0);
+            let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 150.0, 12.0);
             for chunk in albums.chunks(cols) {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     for alb in chunk {
                         let card = widgets::media_card(
                             ui,
@@ -268,7 +331,24 @@ pub fn draw(
                         }
                     }
                 });
-                ui.add_space(14.0);
+                ui.add_space(12.0);
+            }
+            if state.library.saved_albums.len() < state.library.saved_albums_total as usize {
+                let lbl = if state.loading_more {
+                    "Loading more albums…".to_owned()
+                } else {
+                    format!(
+                        "Load more ({} / {})",
+                        state.library.saved_albums.len(),
+                        state.library.saved_albums_total
+                    )
+                };
+                if widgets::secondary_btn(ui, &lbl).clicked() && !state.loading_more {
+                    state.loading_more = true;
+                    reqs.push(UiRequest::LoadSavedAlbumsMore {
+                        offset: state.library.saved_albums.len() as u32,
+                    });
+                }
             }
         }
         LibraryTab::FollowedArtists => {
@@ -287,10 +367,10 @@ pub fn draw(
                 home::empty_panel(ui, &format!("No followed artists match \"{filter}\"."));
                 return;
             }
-            let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 156.0, 14.0);
+            let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 138.0, 12.0);
             for chunk in artists.chunks(cols) {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     for artist in chunk {
                         let card = widgets::media_card(
                             ui,
@@ -323,7 +403,18 @@ pub fn draw(
                         }
                     }
                 });
-                ui.add_space(14.0);
+                ui.add_space(12.0);
+            }
+            if let Some(after) = state.library.artists_next_after.clone() {
+                let lbl = if state.loading_more {
+                    "Loading more artists…".to_owned()
+                } else {
+                    "Load more artists".to_owned()
+                };
+                if widgets::secondary_btn(ui, &lbl).clicked() && !state.loading_more {
+                    state.loading_more = true;
+                    reqs.push(UiRequest::LoadFollowedArtistsMore { after });
+                }
             }
         }
     }

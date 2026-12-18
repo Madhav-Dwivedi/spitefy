@@ -6,8 +6,8 @@ use std::sync::OnceLock;
 use egui::Color32;
 use serde::Deserialize;
 
-/// Id of spite-fy's own default look, used when a saved theme is unset or missing.
-pub const DEFAULT_ID: &str = "spite-fy";
+/// Id of spitefy's own default look, used when a saved theme is unset or missing.
+pub const DEFAULT_ID: &str = "spitefy";
 
 // ------------------------------------------------------------------ background
 
@@ -1526,8 +1526,8 @@ pub struct QueueLook {
 impl Default for RowLook {
     fn default() -> Self {
         Self {
-            height: 56.0,
-            thumb_px: 40.0,
+            height: 48.0,
+            thumb_px: 36.0,
             radius: 8.0,
             hover: 0.07,
             current: 0.07,
@@ -1541,7 +1541,7 @@ impl Default for RowLook {
             thumb_radius: None,
             image_zoom: 0.0,
             image_dim: 0.5,
-            pad: 10.0,
+            pad: 8.0,
             byline_alpha: 1.0,
             hover_lift: 0.0,
         }
@@ -1859,7 +1859,7 @@ pub fn all() -> &'static [Preset] {
 #[allow(dead_code)]
 pub fn get(id: &str) -> &'static Preset {
     let canonical = match id.trim() {
-        "" | "default" | "obsidian" => DEFAULT_ID,
+        "" | "default" | "obsidian" | "spite-fy" => DEFAULT_ID,
         other => other,
     };
     all().iter().find(|p| p.id == canonical).unwrap_or(&all()[0])
@@ -1869,7 +1869,7 @@ static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::
 
 pub fn set_active(id: &str) {
     let canonical = match id.trim() {
-        "" | "default" | "obsidian" => DEFAULT_ID,
+        "" | "default" | "obsidian" | "spite-fy" => DEFAULT_ID,
         other => other,
     };
     let i = all().iter().position(|p| p.id == canonical).unwrap_or(0);
@@ -1924,7 +1924,7 @@ mod tests {
     fn themes_have_covers() {
         for p in all()
             .iter()
-            .filter(|p| p.source != "ytm-rs" && p.source != "spite-fy")
+            .filter(|p| p.source != "ytm-rs" && p.source != "spitefy")
         {
             assert!(cover(&p.id).is_some(), "{} has no cover", p.id);
         }

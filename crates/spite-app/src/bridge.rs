@@ -3,16 +3,22 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
 
-use spite_api::{Album, ConnectDevice, ConnectQueue, Playlist, TimeRange};
-use spite_core::{
-    AppCommand, AppEngine, AppEvent, AppState, ArtistDetail, DiscoverFeed, HomeDashboard,
-    LibraryOverview, SearchBundle, TrackRef,
+use spite_api::{
+    Album, ConnectDevice, ConnectQueue, Paging, PlayOffset, Playlist, PlaylistTrackItem,
+    SearchType, TimeRange,
 };
-use spite_discovery::ArtistRadioResult;
+use spite_core::{
+    AlbumSummary, AppCommand, AppEngine, AppEvent, AppState, ArtistDetail, ArtistSummary,
+    DiscoverFeed, HistoryEntry, HomeDashboard, HomeDiscoveryMix, LibraryOverview, PagedList,
+    PlaylistSummary, SearchBundle, TrackRef,
+};
+use spite_discovery::{
+    CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, RadioSeed, ResolvedLbPlaylist,
+};
 use spite_lyrics::Lyrics;
 use spite_lyrics::providers::{TrackQuery, fetch_lyrics};
 use spite_soloist::RepeatMode;
-use spite_store::AppPaths;
+use spite_store::{AppPaths, BlocklistEntry};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{Mutex as TokioMutex, mpsc::{self as tokio_mpsc, UnboundedSender}};
 
@@ -31,6 +37,10 @@ pub enum UiRequest {
     InstallOrUpdateSoloist,
     SaveCacheLimit(u64),
     SaveListenBrainzUser(String),
+    SaveLastFmApiKey(String),
+    SetAutoplayEnabled(bool),
+    SetAutoplaySuppressed(bool),
+    SetDiscoveryPopularity(DiscoveryPopularity),
     SetTheme(String),
     SetFloatingPlayerBar(bool),
     SetDynamicAccent(bool),
@@ -50,6 +60,16 @@ pub enum UiRequest {
 
     Play,
     PlayUri(String),
+    PlayUriForce(String),
+    PlayContext {
+        context_uri: String,
+        offset: Option<PlayOffset>,
+        fallback_track_uri: Option<String>,
+    },
+    PlayTrackList {
+        uris: Vec<String>,
+        start_index: usize,
+    },
     Pause,
     Next,
     Prev,
@@ -58,20 +78,58 @@ pub enum UiRequest {
     SetShuffle(bool),
     SetRepeat(RepeatMode),
     AddToQueue(String),
+    SetJamCompanion(bool),
+    SetJamSafeQueue(bool),
+    DeactivateSoloist,
+    OpenJamInviteUrl(String),
     TransferDevice { device_id: String, play: bool },
     RefreshDevices,
     RefreshConnectState,
 
-    LoadHome,
+    LoadHome(TimeRange),
     LoadTopTracks(TimeRange),
+    RefreshHomeMix,
     LoadDiscover { fresh_days: u16 },
-    LoadArtistRadio(String),
+    BuildRadio {
+        generation: u64,
+        seed: RadioSeed,
+        popularity: DiscoveryPopularity,
+        limit: usize,
+    },
+    SaveRadioAsPlaylist {
+        name: String,
+        description: Option<String>,
+        uris: Vec<String>,
+    },
+    LoadListenBrainzPlaylist(CreatedForPlaylist),
+    LoadBlocklist,
+    BlockTrack {
+        uri_or_id: String,
+        name: String,
+    },
+    BlockArtist(String),
+    UnblockEntry {
+        kind: String,
+        target_key: String,
+    },
+    ClearBlocklist,
     Search(String),
+    SearchMore {
+        query: String,
+        kind: SearchType,
+        offset: u32,
+    },
     LoadLibrary,
     LoadPlaylist(String),
+    LoadPlaylistMore { id: String, offset: u32 },
+    LoadSavedTracksMore { offset: u32 },
+    LoadSavedAlbumsMore { offset: u32 },
+    LoadPlaylistsMore { offset: u32 },
+    LoadFollowedArtistsMore { after: String },
     LoadAlbum(String),
     LoadArtist(String),
     LoadQueue,
+    LoadHistory,
 
     CreatePlaylist {
         name: String,
@@ -103,6 +161,8 @@ pub enum UiRequest {
     ToggleSaveTrack(String),
     ToggleSaveAlbum(String),
     ToggleFollowArtist(String),
+    ToggleFollowPlaylist(String),
+    OpenExternalUrl(String),
 
     FetchLyrics(TrackQuery),
     SaveLyricsOffset {
@@ -115,19 +175,55 @@ pub enum UiResponse {
     StateChanged(Box<AppState>),
     Event(Box<AppEvent>),
     AuthUrlOpened,
-    HomeLoaded(HomeDashboard),
-    TopTracksLoaded(Vec<TrackRef>),
+    HomeLoaded {
+        top_range: TimeRange,
+        dash: HomeDashboard,
+    },
+    TopTracksLoaded {
+        range: TimeRange,
+        tracks: Vec<TrackRef>,
+    },
+    HomeMixLoaded(Option<HomeDiscoveryMix>),
     DiscoverLoaded(DiscoverFeed),
-    ArtistRadioLoaded(ArtistRadioResult),
-    SearchLoaded(SearchBundle),
+    RadioMixLoaded {
+        generation: u64,
+        mix: RadioMixResult,
+    },
+    ListenBrainzPlaylistLoaded(ResolvedLbPlaylist),
+    BlocklistLoaded(Vec<BlocklistEntry>),
+    SearchLoaded {
+        query: String,
+        bundle: SearchBundle,
+    },
+    SearchMoreLoaded {
+        query: String,
+        kind: SearchType,
+        bundle: SearchBundle,
+    },
     LibraryLoaded(LibraryOverview),
-    PlaylistLoaded(Box<Playlist>),
+    PlaylistLoaded {
+        playlist: Box<Playlist>,
+        following: bool,
+    },
+    PlaylistMoreLoaded {
+        id: String,
+        page: Paging<PlaylistTrackItem>,
+    },
+    SavedTracksMoreLoaded(PagedList<TrackRef>),
+    SavedAlbumsMoreLoaded(PagedList<AlbumSummary>),
+    PlaylistsMoreLoaded(PagedList<PlaylistSummary>),
+    FollowedArtistsMoreLoaded {
+        items: Vec<ArtistSummary>,
+        next_after: Option<String>,
+    },
     AlbumLoaded { album: Box<Album>, saved: bool },
     ArtistLoaded(Box<ArtistDetail>),
     QueueLoaded(Box<ConnectQueue>),
+    HistoryLoaded(Vec<HistoryEntry>),
     DevicesLoaded(Vec<ConnectDevice>),
     SavedTrackIdsChecked { ids: Vec<String>, saved: Vec<bool> },
     PlaylistMutated { playlist_id: String, msg: String },
+    PlaylistFollowToggled { id: String, following: bool },
     TrackSaveToggled { id: String, saved: bool },
     AlbumSaveToggled { id: String, saved: bool },
     ArtistFollowToggled { id: String, following: bool },
@@ -162,7 +258,7 @@ impl Bridge {
         let cache_dir = paths.cache_dir.clone();
         let themes_dir = paths.themes_dir.clone();
         let lyrics_http = reqwest::Client::builder()
-            .user_agent("spite-fy/0.2.0")
+            .user_agent("spitefy/0.2.0")
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(15))
             .build()
@@ -385,6 +481,37 @@ async fn handle_request(
                 }
             }
         }
+        UiRequest::SaveLastFmApiKey(key) => {
+            let _guard = mutation_lock.lock().await;
+            let cleared = key.trim().is_empty();
+            match engine.save_lastfm_api_key(&key).await {
+                Ok(()) => {
+                    let _ = tx.send(UiResponse::Toast(if cleared {
+                        "Last.fm API key cleared.".to_owned()
+                    } else {
+                        "Last.fm API key saved.".to_owned()
+                    }));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::SetAutoplayEnabled(enabled) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_autoplay_enabled(enabled).await {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetAutoplaySuppressed(suppressed) => {
+            engine.set_autoplay_suppressed(suppressed);
+        }
+        UiRequest::SetDiscoveryPopularity(popularity) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_discovery_popularity(popularity).await {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
         UiRequest::SetTheme(theme_id) => {
             let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.save_settings(|s| s.theme_id = theme_id) {
@@ -489,6 +616,25 @@ async fn handle_request(
         }
         UiRequest::Play => engine.dispatch(AppCommand::Play).await,
         UiRequest::PlayUri(uri) => engine.dispatch(AppCommand::PlayUri(uri)).await,
+        UiRequest::PlayUriForce(uri) => engine.dispatch(AppCommand::PlayUri(uri)).await,
+        UiRequest::PlayContext {
+            context_uri,
+            offset,
+            fallback_track_uri,
+        } => {
+            engine
+                .dispatch(AppCommand::PlayContext {
+                    context_uri,
+                    offset,
+                    fallback_track_uri,
+                })
+                .await;
+        }
+        UiRequest::PlayTrackList { uris, start_index } => {
+            engine
+                .dispatch(AppCommand::PlayTrackList { uris, start_index })
+                .await;
+        }
         UiRequest::Pause => engine.dispatch(AppCommand::Pause).await,
         UiRequest::Next => engine.dispatch(AppCommand::Next).await,
         UiRequest::Prev => engine.dispatch(AppCommand::Prev).await,
@@ -496,12 +642,52 @@ async fn handle_request(
         UiRequest::SetVolume(vol) => engine.dispatch(AppCommand::SetVolume(vol)).await,
         UiRequest::SetShuffle(s) => engine.dispatch(AppCommand::SetShuffle(s)).await,
         UiRequest::SetRepeat(r) => engine.dispatch(AppCommand::SetRepeat(r)).await,
-        UiRequest::AddToQueue(uri) => match engine.playback().add_to_queue(&uri).await {
+        UiRequest::AddToQueue(uri) => match engine.add_to_queue(&uri).await {
             Ok(()) => {
                 let _ = tx.send(UiResponse::Toast("Added to queue.".to_owned()));
             }
             Err(err) => {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::SetJamCompanion(on) => {
+            engine.set_jam_companion(on);
+            let _ = tx.send(UiResponse::Toast(if on {
+                "Jam Companion enabled — Autoplay paused.".to_owned()
+            } else {
+                "Jam Companion ended.".to_owned()
+            }));
+            if on && engine.auth().status().connected {
+                let _ = engine.playback().refresh_connect_state().await;
+                let _ = engine.devices().await;
+            }
+        }
+        UiRequest::SetJamSafeQueue(on) => {
+            engine.set_jam_safe_queue(on);
+        }
+        UiRequest::DeactivateSoloist => match engine.deactivate_soloist().await {
+            Ok(()) => {
+                let _ = tx.send(UiResponse::Toast(
+                    "Released local spitefy speaker.".to_owned(),
+                ));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::OpenJamInviteUrl(raw) => match spite_core::validate_jam_invite_url(&raw) {
+            Ok(url) => {
+                open_browser(&url);
+                if !engine.state().jam.companion_enabled {
+                    engine.set_jam_companion(true);
+                }
+                let _ = tx.send(UiResponse::Toast(
+                    "Opened Spotify Jam link — pick 'spitefy' in Spotify Connect to play audio here."
+                        .to_owned(),
+                ));
+            }
+            Err(msg) => {
+                let _ = tx.send(UiResponse::Error(msg));
             }
         },
         UiRequest::TransferDevice { device_id, play } => {
@@ -522,19 +708,37 @@ async fn handle_request(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
-        UiRequest::LoadHome => match engine.load_home().await {
+        UiRequest::LoadHome(top_range) => match engine.load_home(top_range).await {
             Ok(dash) => {
-                check_saved_batch(engine, &dash.top_tracks, tx).await;
-                let _ = tx.send(UiResponse::HomeLoaded(dash));
+                let combined: Vec<TrackRef> = dash
+                    .recently_played
+                    .iter()
+                    .chain(dash.top_tracks.iter())
+                    .chain(dash.home_mix.iter().flat_map(|m| m.tracks.iter()))
+                    .cloned()
+                    .collect();
+                check_saved_batch(engine, &combined, tx).await;
+                let _ = tx.send(UiResponse::HomeLoaded { top_range, dash });
             }
             Err(err) => {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
-        UiRequest::LoadTopTracks(range) => match engine.load_top_tracks(range, 12).await {
+        UiRequest::LoadTopTracks(range) => match engine.load_top_tracks(range, 24).await {
             Ok(tracks) => {
                 check_saved_batch(engine, &tracks, tx).await;
-                let _ = tx.send(UiResponse::TopTracksLoaded(tracks));
+                let _ = tx.send(UiResponse::TopTracksLoaded { range, tracks });
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::RefreshHomeMix => match engine.load_home_discovery_mix(true).await {
+            Ok(mix) => {
+                if let Some(ref m) = mix {
+                    check_saved_batch(engine, &m.tracks, tx).await;
+                }
+                let _ = tx.send(UiResponse::HomeMixLoaded(mix));
             }
             Err(err) => {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
@@ -548,20 +752,130 @@ async fn handle_request(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
-        UiRequest::LoadArtistRadio(artist) => {
-            match engine.discovery().artist_radio(&artist, 12).await {
-                Ok(radio) => {
-                    let _ = tx.send(UiResponse::ArtistRadioLoaded(radio));
+        UiRequest::BuildRadio {
+            generation,
+            seed,
+            popularity,
+            limit,
+        } => match engine.build_radio(seed, popularity, limit).await {
+            Ok(mix) => {
+                let refs: Vec<TrackRef> = mix.tracks.iter().map(TrackRef::from_api_track).collect();
+                check_saved_batch(engine, &refs, tx).await;
+                let _ = tx.send(UiResponse::RadioMixLoaded { generation, mix });
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::SaveRadioAsPlaylist {
+            name,
+            description,
+            uris,
+        } => match engine
+            .save_radio_as_playlist(&name, description.as_deref(), &uris)
+            .await
+        {
+            Ok(pl) => {
+                let _ = tx.send(UiResponse::PlaylistMutated {
+                    playlist_id: pl.id,
+                    msg: format!("Saved radio mix as \"{}\".", pl.name),
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::LoadListenBrainzPlaylist(pl) => {
+            match engine.load_listenbrainz_playlist_tracks(&pl.identifier, 20).await {
+                Ok(resolved) => {
+                    let refs: Vec<TrackRef> = resolved
+                        .tracks
+                        .iter()
+                        .map(TrackRef::from_api_track)
+                        .collect();
+                    check_saved_batch(engine, &refs, tx).await;
+                    let _ = tx.send(UiResponse::ListenBrainzPlaylistLoaded(resolved));
                 }
                 Err(err) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
                 }
             }
         }
+        UiRequest::LoadBlocklist => match engine.list_blocklist() {
+            Ok(entries) => {
+                let _ = tx.send(UiResponse::BlocklistLoaded(entries));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::BlockTrack { uri_or_id, name } => {
+            match engine.block_track(&uri_or_id, &name).and_then(|()| engine.list_blocklist()) {
+                Ok(entries) => {
+                    let _ = tx.send(UiResponse::BlocklistLoaded(entries));
+                    let _ = tx.send(UiResponse::Toast(format!("Won't recommend \"{name}\".")));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::BlockArtist(name) => {
+            match engine.block_artist(&name).and_then(|()| engine.list_blocklist()) {
+                Ok(entries) => {
+                    let _ = tx.send(UiResponse::BlocklistLoaded(entries));
+                    let _ = tx.send(UiResponse::Toast(format!("Won't recommend {name}.")));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::UnblockEntry { kind, target_key } => {
+            match engine
+                .unblock_entry(&kind, &target_key)
+                .and_then(|()| engine.list_blocklist())
+            {
+                Ok(entries) => {
+                    let _ = tx.send(UiResponse::BlocklistLoaded(entries));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::ClearBlocklist => match engine.clear_blocklist() {
+            Ok(()) => {
+                let _ = tx.send(UiResponse::BlocklistLoaded(Vec::new()));
+                let _ = tx.send(UiResponse::Toast("Cleared discovery blocklist.".to_owned()));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
         UiRequest::Search(query) => match engine.search(&query, 10).await {
             Ok(bundle) => {
                 check_saved_batch(engine, &bundle.tracks, tx).await;
-                let _ = tx.send(UiResponse::SearchLoaded(bundle));
+                let _ = tx.send(UiResponse::SearchLoaded { query, bundle });
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::SearchMore {
+            query,
+            kind,
+            offset,
+        } => match engine.search_page(&query, kind, 10, offset).await {
+            Ok(bundle) => {
+                if !bundle.tracks.is_empty() {
+                    check_saved_batch(engine, &bundle.tracks, tx).await;
+                }
+                let _ = tx.send(UiResponse::SearchMoreLoaded {
+                    query,
+                    kind,
+                    bundle,
+                });
             }
             Err(err) => {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
@@ -584,12 +898,74 @@ async fn handle_request(
                     .map(TrackRef::from_api_track)
                     .collect();
                 check_saved_batch(engine, &refs, tx).await;
-                let _ = tx.send(UiResponse::PlaylistLoaded(Box::new(pl)));
+                let following = engine.check_following_playlist(&id).await.unwrap_or(false);
+                let _ = tx.send(UiResponse::PlaylistLoaded {
+                    playlist: Box::new(pl),
+                    following,
+                });
             }
             Err(err) => {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
+        UiRequest::LoadPlaylistMore { id, offset } => {
+            match engine.load_playlist_page(&id, 50, offset).await {
+                Ok(page) => {
+                    let refs: Vec<TrackRef> = page
+                        .items
+                        .iter()
+                        .filter_map(|i| i.track())
+                        .map(TrackRef::from_api_track)
+                        .collect();
+                    check_saved_batch(engine, &refs, tx).await;
+                    let _ = tx.send(UiResponse::PlaylistMoreLoaded { id, page });
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::LoadSavedTracksMore { offset } => {
+            match engine.load_saved_tracks_page(30, offset).await {
+                Ok(page) => {
+                    check_saved_batch(engine, &page.items, tx).await;
+                    let _ = tx.send(UiResponse::SavedTracksMoreLoaded(page));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::LoadSavedAlbumsMore { offset } => {
+            match engine.load_saved_albums_page(30, offset).await {
+                Ok(page) => {
+                    let _ = tx.send(UiResponse::SavedAlbumsMoreLoaded(page));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::LoadPlaylistsMore { offset } => {
+            match engine.load_playlists_page(30, offset).await {
+                Ok(page) => {
+                    let _ = tx.send(UiResponse::PlaylistsMoreLoaded(page));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::LoadFollowedArtistsMore { after } => {
+            match engine.load_followed_artists_page(Some(&after), 30).await {
+                Ok((items, next_after)) => {
+                    let _ = tx.send(UiResponse::FollowedArtistsMoreLoaded { items, next_after });
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
         UiRequest::LoadAlbum(id) => match engine.load_album(&id).await {
             Ok(album) => {
                 let saved = engine
@@ -620,6 +996,16 @@ async fn handle_request(
         UiRequest::LoadQueue => match engine.load_queue().await {
             Ok(q) => {
                 let _ = tx.send(UiResponse::QueueLoaded(Box::new(q)));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::LoadHistory => match engine.load_listening_history(50).await {
+            Ok(entries) => {
+                let refs: Vec<TrackRef> = entries.iter().map(|e| e.track.clone()).collect();
+                check_saved_batch(engine, &refs, tx).await;
+                let _ = tx.send(UiResponse::HistoryLoaded(entries));
             }
             Err(err) => {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
@@ -722,7 +1108,14 @@ async fn handle_request(
             Err(err) => {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
                 if let Ok(pl) = engine.load_playlist(&playlist_id).await {
-                    let _ = tx.send(UiResponse::PlaylistLoaded(Box::new(pl)));
+                    let following = engine
+                        .check_following_playlist(&playlist_id)
+                        .await
+                        .unwrap_or(false);
+                    let _ = tx.send(UiResponse::PlaylistLoaded {
+                        playlist: Box::new(pl),
+                        following,
+                    });
                 }
             }
         },
@@ -750,6 +1143,23 @@ async fn handle_request(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
+        UiRequest::ToggleFollowPlaylist(id) => match engine.toggle_follow_playlist(&id).await {
+            Ok(following) => {
+                let _ = tx.send(UiResponse::PlaylistFollowToggled { id, following });
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::OpenExternalUrl(url) => {
+            if url.starts_with("https://open.spotify.com/") {
+                open_browser(&url);
+            } else {
+                let _ = tx.send(UiResponse::Error(
+                    "Refused to open non-Spotify external URL.".to_owned(),
+                ));
+            }
+        }
         UiRequest::FetchLyrics(query) => {
             let track_key = query.track_key.clone();
             let result = fetch_lyrics(lyrics_http, cache_dir, &query).await;
@@ -769,10 +1179,11 @@ async fn check_saved_batch(
     tracks: &[TrackRef],
     tx: &mpsc::Sender<UiResponse>,
 ) {
+    let mut seen = std::collections::HashSet::new();
     let ids: Vec<String> = tracks
         .iter()
         .map(|t| t.id.trim().to_owned())
-        .filter(|id| !id.is_empty())
+        .filter(|id| !id.is_empty() && seen.insert(id.clone()))
         .take(40)
         .collect();
     if ids.is_empty() {

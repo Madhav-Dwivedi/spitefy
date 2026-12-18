@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -63,6 +63,14 @@ pub struct DiscoveryMapping {
     pub resolved_at: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlocklistEntry {
+    pub kind: String,
+    pub target_key: String,
+    pub display_name: String,
+    pub created_at: i64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreStats {
     pub api_cache_rows: u64,
@@ -70,6 +78,8 @@ pub struct StoreStats {
     pub play_history_rows: u64,
     pub artist_releases_rows: u64,
     pub discovery_mappings: u64,
+    #[serde(default)]
+    pub blocklist_entries: u64,
 }
 
 fn now_epoch_secs() -> i64 {
@@ -319,6 +329,20 @@ impl Store {
         Ok(())
     }
 
+    pub fn prune_play_history(&self, keep: usize) -> Result<usize, StoreError> {
+        let guard = self.conn.lock();
+        let removed = guard.execute(
+            "DELETE FROM play_history
+             WHERE id NOT IN (
+                 SELECT id FROM play_history
+                 ORDER BY played_at DESC, id DESC
+                 LIMIT ?1
+             )",
+            params![keep as i64],
+        )?;
+        Ok(removed)
+    }
+
     pub fn recent_history(&self, limit: usize) -> Result<Vec<HistoryRecord>, StoreError> {
         let guard = self.conn.lock();
         let mut stmt = guard.prepare(
@@ -459,6 +483,91 @@ impl Store {
     }
 
     // -----------------------------------------------------------------------
+    // Cached Playlist Pool & Discovery Blocklist
+    // -----------------------------------------------------------------------
+
+    pub fn cached_playlist_tracks_sample(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+        let guard = self.conn.lock();
+        let mut stmt = guard.prepare(
+            "SELECT DISTINCT track_json FROM playlist_tracks LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit.max(1) as i64], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_blocklist_entry(
+        &self,
+        kind: &str,
+        target_key: &str,
+        display_name: &str,
+    ) -> Result<(), StoreError> {
+        let Some((norm_kind, norm_key)) = normalize_blocklist_key(kind, target_key) else {
+            return Ok(());
+        };
+        let label = display_name.trim();
+        let display = if label.is_empty() {
+            norm_key.as_str()
+        } else {
+            label
+        };
+        let guard = self.conn.lock();
+        let now = now_epoch_secs();
+        guard.execute(
+            "INSERT INTO discovery_blocklist (kind, target_key, display_name, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(kind, target_key) DO UPDATE SET
+               display_name = excluded.display_name,
+               created_at = excluded.created_at",
+            params![norm_kind, norm_key, display, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_blocklist_entry(
+        &self,
+        kind: &str,
+        target_key: &str,
+    ) -> Result<bool, StoreError> {
+        let Some((norm_kind, norm_key)) = normalize_blocklist_key(kind, target_key) else {
+            return Ok(false);
+        };
+        let guard = self.conn.lock();
+        let removed = guard.execute(
+            "DELETE FROM discovery_blocklist WHERE kind = ?1 AND target_key = ?2",
+            params![norm_kind, norm_key],
+        )?;
+        Ok(removed > 0)
+    }
+
+    pub fn list_blocklist(&self) -> Result<Vec<BlocklistEntry>, StoreError> {
+        let guard = self.conn.lock();
+        let mut stmt = guard.prepare(
+            "SELECT kind, target_key, display_name, created_at
+             FROM discovery_blocklist
+             ORDER BY created_at DESC, target_key ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(BlocklistEntry {
+                    kind: r.get(0)?,
+                    target_key: r.get(1)?,
+                    display_name: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn clear_blocklist(&self) -> Result<usize, StoreError> {
+        let guard = self.conn.lock();
+        let removed = guard.execute("DELETE FROM discovery_blocklist", [])?;
+        Ok(removed)
+    }
+
+    // -----------------------------------------------------------------------
     // Diagnostics
     // -----------------------------------------------------------------------
 
@@ -475,7 +584,20 @@ impl Store {
             play_history_rows: count("play_history")?,
             artist_releases_rows: count("artist_releases")?,
             discovery_mappings: count("discovery_uri_map")?,
+            blocklist_entries: count("discovery_blocklist")?,
         })
+    }
+}
+
+fn normalize_blocklist_key(kind: &str, target_key: &str) -> Option<(&'static str, String)> {
+    let trimmed = target_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "track" => Some(("track", trimmed.to_owned())),
+        "artist" => Some(("artist", trimmed.to_lowercase())),
+        _ => None,
     }
 }
 
@@ -483,6 +605,7 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;
          PRAGMA foreign_keys = ON;",
     )?;
     let current_version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -537,6 +660,20 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), StoreError> {
                  payload_json TEXT,
                  resolved_at INTEGER NOT NULL
              );",
+        )?;
+        conn.pragma_update(None, "user_version", 1_u32)?;
+    }
+    if current_version < 2 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS discovery_blocklist (
+                 kind TEXT NOT NULL CHECK (kind IN ('track', 'artist')),
+                 target_key TEXT NOT NULL,
+                 display_name TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (kind, target_key)
+             );
+             CREATE INDEX IF NOT EXISTS idx_discovery_blocklist_created
+                 ON discovery_blocklist (created_at DESC);",
         )?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -604,6 +741,16 @@ mod tests {
         assert_eq!(hist.len(), 2);
         assert_eq!(hist[0].uri, "spotify:track:b");
         assert_eq!(hist[1].uri, "spotify:track:a");
+
+        store
+            .record_play_at("spotify:track:c", r#"{"name":"C"}"#, None, 300)
+            .unwrap();
+        let removed = store.prune_play_history(2).unwrap();
+        assert_eq!(removed, 1);
+        let pruned = store.recent_history(10).unwrap();
+        assert_eq!(pruned.len(), 2);
+        assert_eq!(pruned[0].uri, "spotify:track:c");
+        assert_eq!(pruned[1].uri, "spotify:track:b");
     }
 
     #[test]
@@ -630,5 +777,41 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(neg.spotify_uri.is_none());
+    }
+
+    #[test]
+    fn blocklist_crud_and_playlist_track_sample_work() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .add_blocklist_entry("artist", "Linkin Park", "Linkin Park")
+            .unwrap();
+        store
+            .add_blocklist_entry("track", "spotify:track:999", "Skipped Track — Artist")
+            .unwrap();
+
+        let entries = store.list_blocklist().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(store.stats().unwrap().blocklist_entries, 2);
+
+        // Artist keys are normalized to lowercase when removing too.
+        assert!(store.remove_blocklist_entry("artist", "  LINKIN PARK  ").unwrap());
+        assert_eq!(store.list_blocklist().unwrap().len(), 1);
+        assert_eq!(store.clear_blocklist().unwrap(), 1);
+        assert!(store.list_blocklist().unwrap().is_empty());
+
+        store
+            .replace_playlist_snapshot(
+                "pl1",
+                "s1",
+                "{}",
+                &[
+                    r#"{"uri":"spotify:track:1"}"#.into(),
+                    r#"{"uri":"spotify:track:1"}"#.into(),
+                    r#"{"uri":"spotify:track:2"}"#.into(),
+                ],
+            )
+            .unwrap();
+        let sample = store.cached_playlist_tracks_sample(10).unwrap();
+        assert_eq!(sample.len(), 2);
     }
 }

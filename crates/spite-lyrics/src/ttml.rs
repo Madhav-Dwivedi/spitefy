@@ -134,6 +134,11 @@ pub fn parse_ttml(xml: &str, provider: LyricsProvider) -> Option<Lyrics> {
         let mut words = Vec::new();
         let mut plain = String::new();
         collect_spans(node, false, &mut words, &mut plain);
+        if let Some(last) = words.last_mut() {
+            while last.text.ends_with(' ') {
+                last.text.pop();
+            }
+        }
 
         let text = plain.split_whitespace().collect::<Vec<_>>().join(" ");
         if text.is_empty() {
@@ -142,7 +147,7 @@ pub fn parse_ttml(xml: &str, provider: LyricsProvider) -> Option<Lyrics> {
 
         if !words.is_empty() {
             has_timed_words = true;
-            if words
+            if words[..words.len().saturating_sub(1)]
                 .iter()
                 .any(|w| !w.text.ends_with(' ') && !w.text.ends_with('\n'))
             {
@@ -227,5 +232,37 @@ mod tests {
         assert_eq!(parsed.lines.len(), 2);
         assert_eq!(parsed.lines[0].start_ms, 1_500);
         assert_eq!(parsed.lines[1].start_ms, 4_500);
+    }
+
+    #[test]
+    fn word_synced_ttml_without_trailing_space_stays_word_kind() {
+        let xml = r#"
+<tt xmlns="http://www.w3.org/ns/ttml">
+  <body>
+    <div>
+      <p begin="00:01.000" end="00:03.000">
+        <span begin="00:01.000" end="00:01.800">Hello</span>
+        <span begin="00:02.000" end="00:03.000">world</span>
+      </p>
+    </div>
+  </body>
+</tt>"#;
+        let parsed = parse_ttml(xml, LyricsProvider::Unison).unwrap();
+        assert_eq!(parsed.sync_kind, SyncKind::Word);
+        assert_eq!(parsed.lines[0].words.len(), 2);
+        assert_eq!(parsed.lines[0].words[0].text, "Hello ");
+        assert_eq!(parsed.lines[0].words[1].text, "world");
+
+        let tight = r#"
+<tt xmlns="http://www.w3.org/ns/ttml">
+  <body>
+    <div>
+      <p begin="00:01.000" end="00:03.000"><span begin="00:01.000" end="00:01.800">Hello</span> <span begin="00:02.000" end="00:03.000">world</span></p>
+    </div>
+  </body>
+</tt>"#;
+        let parsed_tight = parse_ttml(tight, LyricsProvider::Unison).unwrap();
+        assert_eq!(parsed_tight.sync_kind, SyncKind::Word);
+        assert_eq!(parsed_tight.lines[0].words[1].text, "world");
     }
 }

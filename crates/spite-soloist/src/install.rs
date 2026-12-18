@@ -7,7 +7,8 @@ use tokio::io::AsyncWriteExt;
 
 use crate::process::{configure_hidden, configure_hidden_std};
 
-const VAULT_SERVICE: &str = "spite-fy";
+const VAULT_SERVICE: &str = "spitefy";
+const LEGACY_VAULT_SERVICE: &str = "spite-fy";
 const VAULT_USER: &str = "soloist-api-key";
 
 /// Official Spotify Soloist archive specification for the current platform.
@@ -44,13 +45,22 @@ pub const fn platform_build() -> Option<PlatformBuild> {
 }
 
 fn vault() -> Result<keyring::Entry, String> {
+    vault_for(VAULT_SERVICE)
+}
+
+fn legacy_vault() -> Result<keyring::Entry, String> {
+    vault_for(LEGACY_VAULT_SERVICE)
+}
+
+fn vault_for(service: &str) -> Result<keyring::Entry, String> {
     #[cfg(any(windows, target_os = "macos"))]
     {
-        keyring::Entry::new(VAULT_SERVICE, VAULT_USER)
+        keyring::Entry::new(service, VAULT_USER)
             .map_err(|_| "native credential store unavailable".to_owned())
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
+        let _ = service;
         Err("native credential store unavailable on this platform".to_owned())
     }
 }
@@ -58,7 +68,14 @@ fn vault() -> Result<keyring::Entry, String> {
 pub(crate) fn load_api_key_sync() -> Result<Option<String>, String> {
     match vault()?.get_password() {
         Ok(key) if !key.trim().is_empty() => Ok(Some(key)),
-        Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
+        Ok(_) | Err(keyring::Error::NoEntry) => match legacy_vault()?.get_password() {
+            Ok(key) if !key.trim().is_empty() => {
+                let _ = vault().and_then(|v| v.set_password(&key).map_err(|_| String::new()));
+                Ok(Some(key))
+            }
+            Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err("could not read the stored Soloist API key".to_owned()),
+        },
         Err(_) => Err("could not read the stored Soloist API key".to_owned()),
     }
 }
@@ -70,6 +87,9 @@ pub(crate) fn save_api_key_sync(key: &str) -> Result<(), String> {
 }
 
 pub(crate) fn erase_api_key_sync() -> Result<(), String> {
+    if let Ok(legacy) = legacy_vault() {
+        let _ = legacy.delete_credential();
+    }
     match vault()?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(_) => Err("could not remove the stored Soloist API key".to_owned()),

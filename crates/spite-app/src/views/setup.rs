@@ -23,7 +23,7 @@ pub fn draw(
     widgets::row_centered(ui, 34.0, |ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         theme::draw_spotify_mark(ui, 28.0);
-        ui.label(fonts::rich_bold("Welcome to spite-fy", 26.0, theme::text()));
+        ui.label(fonts::rich_bold("Welcome to spitefy", 26.0, theme::text()));
     });
     ui.add_space(6.0);
     ui.label(fonts::rich_regular(
@@ -295,11 +295,11 @@ pub fn draw(
         ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
         let can_continue = state.app.auth.connected;
         ui.add_enabled_ui(can_continue, |ui| {
-            if widgets::primary_btn(ui, "Continue to spite-fy", accent).clicked() {
+            if widgets::primary_btn(ui, "Continue to spitefy", accent).clicked() {
                 reqs.push(UiRequest::CompleteSetup);
                 state.loading_home = true;
                 state.navigate(Route::Home);
-                reqs.push(UiRequest::LoadHome);
+                reqs.push(UiRequest::LoadHome(state.top_tracks_range));
             }
         });
         if !can_continue {

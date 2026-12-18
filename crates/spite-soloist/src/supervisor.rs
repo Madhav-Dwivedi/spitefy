@@ -270,7 +270,7 @@ impl SoloistManager {
         let (status_tx, _) = watch::channel(initial);
         let (events_tx, _) = broadcast::channel(128);
         let http = reqwest::Client::builder()
-            .user_agent("spite-fy/0.2.0")
+            .user_agent("spitefy/0.2.0")
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120))
             .build()
@@ -503,6 +503,18 @@ impl SoloistManager {
     ) -> Result<SoloistStatus, SoloistError> {
         let _op = self.op_lock.lock().await;
         let key = validate_api_key(raw_key)?;
+        let installed = self.paths.binary.is_file();
+        let enabled = self.status().enabled;
+        if !enabled && installed {
+            apply_api_key_to_data_dir(
+                &self.paths.binary,
+                &self.paths.data_dir,
+                &self.paths.key_marker_path(),
+                &key,
+            )
+            .await
+            .map_err(SoloistError::Failed)?;
+        }
         let key_for_vault = key.clone();
         vault_blocking("Soloist credential store task failed", move || {
             save_api_key_sync(&key_for_vault)
@@ -510,9 +522,9 @@ impl SoloistManager {
         .await
         .map_err(SoloistError::Failed)?;
 
-        let _ = tokio::fs::remove_file(self.paths.key_marker_path()).await;
-        let installed = self.paths.binary.is_file();
-        let enabled = self.status().enabled;
+        if enabled {
+            let _ = tokio::fs::remove_file(self.paths.key_marker_path()).await;
+        }
         self.update_status(|s| {
             s.has_api_key = true;
             s.installed = installed;
@@ -528,15 +540,6 @@ impl SoloistManager {
         if enabled {
             self.stop_locked().await;
             self.start_supervisor_locked().await;
-        } else if installed {
-            apply_api_key_to_data_dir(
-                &self.paths.binary,
-                &self.paths.data_dir,
-                &self.paths.key_marker_path(),
-                &key,
-            )
-            .await
-            .map_err(SoloistError::Failed)?;
         }
         Ok(self.status())
     }
@@ -673,12 +676,15 @@ impl SoloistManager {
             }
         };
 
-        self.stop_locked().await;
         let dest = self.paths.binary.clone();
+        let staged = dest.with_extension("staged");
         let binary_name = build.binary_name;
+        let staged_for_extract = staged.clone();
         let extracted = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            extract_binary_from_archive(&bytes, binary_name, &dest)?;
-            Ok(probe_version_sync(&dest).unwrap_or_default())
+            let _ = std::fs::remove_file(&staged_for_extract);
+            extract_binary_from_archive(&bytes, binary_name, &staged_for_extract)?;
+            let version = probe_version_sync(&staged_for_extract).unwrap_or_default();
+            Ok(version)
         })
         .await
         .map_err(|e| SoloistError::Failed(format!("Soloist extraction task failed: {e}")))?;
@@ -686,15 +692,36 @@ impl SoloistManager {
         let version = match extracted {
             Ok(v) => v,
             Err(error) => {
-                self.update_status(|s| {
-                    s.state = SoloistState::Error;
-                    s.logged_in = false;
-                    s.is_active = false;
-                    s.error = error.clone();
-                });
+                let _ = tokio::fs::remove_file(&staged).await;
+                if already_installed {
+                    self.update_status(|s| {
+                        s.state = previous.state;
+                        s.error = error.clone();
+                    });
+                } else {
+                    self.update_status(|s| {
+                        s.state = SoloistState::Error;
+                        s.logged_in = false;
+                        s.is_active = false;
+                        s.error = error.clone();
+                    });
+                }
                 return Err(SoloistError::Failed(error));
             }
         };
+
+        self.stop_locked().await;
+        if let Err(err) = tokio::fs::rename(&staged, &dest).await {
+            let _ = tokio::fs::remove_file(&staged).await;
+            let error = format!("could not install updated Soloist binary: {err}");
+            self.update_status(|s| {
+                s.state = SoloistState::Error;
+                s.logged_in = false;
+                s.is_active = false;
+                s.error = error.clone();
+            });
+            return Err(SoloistError::Failed(error));
+        }
         if let Some(tag) = release_tag.as_deref() {
             let _ = tokio::fs::write(self.paths.release_tag_path(), tag).await;
         }
@@ -1253,7 +1280,7 @@ impl SoloistManager {
     }
 
     async fn wait_for_child_exit(&self) -> Option<Option<i32>> {
-        let deadline = Instant::now() + Duration::from_millis(300);
+        let deadline = Instant::now() + Duration::from_millis(2000);
         loop {
             if let Some(code) = self.reap_child_if_exited() {
                 return Some(code);

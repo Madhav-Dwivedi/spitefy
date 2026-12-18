@@ -31,6 +31,10 @@ enum PaletteAction {
     ToggleShuffle,
     CycleRepeat,
     OpenDrawer(DrawerTab),
+    ToggleJamCompanion,
+    ToggleJamSafeQueue,
+    ActivateSoloist,
+    DeactivateSoloist,
     PlayUri(String),
     OpenPlaylist(String),
     OpenAlbum(String),
@@ -443,6 +447,35 @@ fn build_palette_entries(state: &UiState) -> Vec<PaletteEntry> {
             "Drawer",
             PaletteAction::OpenDrawer(DrawerTab::Devices),
         ),
+        (
+            icon::HISTORY,
+            "Open History Drawer",
+            "Inspect locally cached listening history",
+            "Drawer",
+            PaletteAction::OpenDrawer(DrawerTab::History),
+        ),
+        (
+            icon::USERS,
+            "Toggle Jam Companion Mode",
+            if state.app.jam.companion_enabled {
+                "Currently On · Autoplay paused"
+            } else {
+                "Currently Off · Enable for shared Jam sessions"
+            },
+            "Jam",
+            PaletteAction::ToggleJamCompanion,
+        ),
+        (
+            icon::LIST_PLUS,
+            "Toggle Jam Safe Queue Mode",
+            if state.app.jam.safe_queue_mode {
+                "Currently On · Track clicks queue safely"
+            } else {
+                "Currently Off · Track clicks play immediately"
+            },
+            "Jam",
+            PaletteAction::ToggleJamSafeQueue,
+        ),
     ];
 
     for (glyph, title, subtitle, badge, action) in nav_and_actions {
@@ -452,6 +485,31 @@ fn build_palette_entries(state: &UiState) -> Vec<PaletteEntry> {
                 title: title.to_owned(),
                 subtitle: subtitle.to_owned(),
                 badge,
+                action,
+            });
+        }
+    }
+
+    if state.app.soloist.state == spite_soloist::SoloistState::Ready {
+        let (title, sub, action) = if state.app.soloist.is_active {
+            (
+                "Release Local Soloist Speaker",
+                "Stop anchoring playback on local spitefy device",
+                PaletteAction::DeactivateSoloist,
+            )
+        } else {
+            (
+                "Switch Audio to spitefy (Soloist)",
+                "Transfer Spotify playback to local spitefy speaker",
+                PaletteAction::ActivateSoloist,
+            )
+        };
+        if widgets::matches_filter(&q, &[title, sub, "devices", "soloist", "jam"]) {
+            out.push(PaletteEntry {
+                glyph: icon::MONITOR_SPEAKER,
+                title: title.to_owned(),
+                subtitle: sub.to_owned(),
+                badge: "Devices",
                 action,
             });
         }
@@ -552,6 +610,7 @@ fn execute_palette_action(
             state.now_playing_open = false;
             state.search_input = query.clone();
             state.title_search_input = query.clone();
+            state.active_search_query = query.clone();
             state.loading_search = true;
             state.navigate(Route::Search);
             reqs.push(UiRequest::Search(query));
@@ -561,7 +620,7 @@ fn execute_palette_action(
             match &route {
                 Route::Home if !state.home_loaded => {
                     state.loading_home = true;
-                    reqs.push(UiRequest::LoadHome);
+                    reqs.push(UiRequest::LoadHome(state.top_tracks_range));
                 }
                 Route::Discover if !state.discover_loaded => {
                     state.loading_discover = true;
@@ -618,7 +677,28 @@ fn execute_palette_action(
                 reqs.push(UiRequest::LoadQueue);
             } else if tab == DrawerTab::Devices {
                 reqs.push(UiRequest::RefreshDevices);
+            } else if tab == DrawerTab::History {
+                state.loading_history = true;
+                reqs.push(UiRequest::LoadHistory);
             }
+        }
+        PaletteAction::ToggleJamCompanion => {
+            reqs.push(UiRequest::SetJamCompanion(!state.app.jam.companion_enabled));
+        }
+        PaletteAction::ToggleJamSafeQueue => {
+            let next = !state.app.jam.safe_queue_mode;
+            reqs.push(UiRequest::SetJamSafeQueue(next));
+            state.set_toast(if next {
+                "Jam Safe Queue enabled — track clicks queue instead of interrupting."
+            } else {
+                "Jam Safe Queue disabled."
+            });
+        }
+        PaletteAction::ActivateSoloist => {
+            reqs.push(UiRequest::ActivateSoloist);
+        }
+        PaletteAction::DeactivateSoloist => {
+            reqs.push(UiRequest::DeactivateSoloist);
         }
         PaletteAction::PlayUri(uri) => {
             reqs.push(UiRequest::PlayUri(uri));

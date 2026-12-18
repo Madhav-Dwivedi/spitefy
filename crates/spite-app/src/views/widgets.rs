@@ -297,9 +297,9 @@ pub fn media_card(
     let app = &preset::active().app;
     let look = &app.card_look;
     let radius = theme::card_radius();
-    let pad = 6.0;
+    let pad = 5.0;
     let art_dim = (width - pad * 2.0).max(64.0);
-    let card_h = pad + art_dim + 8.0 + 20.0 + if subtitle.is_empty() { 4.0 } else { 18.0 } + 6.0;
+    let card_h = pad + art_dim + 6.0 + 18.0 + if subtitle.is_empty() { 2.0 } else { 16.0 } + 4.0;
 
     let id = ui.make_persistent_id(&id_salt);
     let (alloc_rect, resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
@@ -506,19 +506,19 @@ pub fn media_card(
             text_w,
         );
         let title_h = title_galley.size().y;
-        let title_pos = pos2(text_left, art_rect.bottom() + 8.0);
+        let title_pos = pos2(text_left, art_rect.bottom() + 6.0);
         let mut text_clip = p.clone();
         text_clip.set_clip_rect(p.clip_rect().intersect(Rect::from_min_size(
-            pos2(text_left, art_rect.bottom() + 4.0),
+            pos2(text_left, art_rect.bottom() + 3.0),
             vec2(text_w, (rect.bottom() - art_rect.bottom()).max(20.0)),
         )));
         text_clip.galley(title_pos, title_galley, title_col);
 
         if !subtitle.is_empty() {
             let sub_col = theme::with_alpha(theme::text_dim(), look.subtitle_alpha);
-            let sub_galley = truncate_to_width(p, subtitle, fonts::regular(12.5), sub_col, text_w);
+            let sub_galley = truncate_to_width(p, subtitle, fonts::regular(12.0), sub_col, text_w);
             text_clip.galley(
-                pos2(text_left, title_pos.y + title_h + 3.0),
+                pos2(text_left, title_pos.y + title_h + 2.0),
                 sub_galley,
                 sub_col,
             );
@@ -568,7 +568,7 @@ pub fn horizontal_shelf(
             }
         });
     });
-    ui.add_space(10.0);
+    ui.add_space(6.0);
 
     let mut area = ScrollArea::horizontal()
         .id_salt(salt.with("area"))
@@ -578,15 +578,140 @@ pub fn horizontal_shelf(
     }
 
     let scroll = area.show(ui, |ui| {
-        ui.set_min_height(height + 14.0);
-        ui.add_space(8.0);
+        ui.set_min_height(height + 10.0);
+        ui.add_space(5.0);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.spacing_mut().item_spacing.x = 12.0;
             add_contents(ui);
         });
     });
 
     let clamped = scroll.state.clamped_offset().x.max(0.0);
+    ui.data_mut(|d| d.insert_temp(offset_id, clamped));
+}
+
+/// Computes `(visible_cols, col_width)` for `ytm-rs`-style multi-column compact song grids.
+pub fn song_grid_col_metrics(available_w: f32, gap: f32) -> (usize, f32) {
+    let avail = available_w.max(240.0);
+    let visible_cols = (((avail + gap) / (290.0 + gap)).floor() as usize).clamp(1, 4);
+    let col_w = ((avail - gap * (visible_cols.saturating_sub(1) as f32)) / visible_cols as f32)
+        .max(220.0);
+    (visible_cols, col_w)
+}
+
+/// `ytm-rs`-style horizontal-paging song grid with `rows_per_col` compact rows per column.
+#[allow(clippy::too_many_arguments)]
+pub fn song_grid_shelf(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    title: &str,
+    subtitle: Option<&str>,
+    rows_per_col: usize,
+    total_items: usize,
+    header_extra: impl FnOnce(&mut Ui),
+    mut add_col: impl FnMut(&mut Ui, usize, f32),
+) {
+    let salt = Id::unique(id);
+    let offset_id = salt.with("scroll_x");
+    let gap = 14.0;
+    let avail = ui.available_width().max(240.0);
+    let (visible_cols, col_w) = song_grid_col_metrics(avail, gap);
+    let rows_per_col = rows_per_col.max(1);
+    let total_cols = total_items.div_ceil(rows_per_col);
+    let step = col_w + gap;
+    let max_scroll = ((total_cols as f32 * step - gap) - avail).max(0.0);
+    let last_x = ui
+        .data(|d| d.get_temp::<f32>(offset_id).unwrap_or(0.0))
+        .clamp(0.0, max_scroll);
+    let mut pending_x: Option<f32> = None;
+
+    let mut header_extra = Some(header_extra);
+    ui.horizontal(|ui| {
+        ui.set_min_height(36.0);
+        let arrow_reserve = if total_cols > visible_cols { 64.0 } else { 0.0 };
+        let left_w = (avail - arrow_reserve).max(160.0);
+        ui.allocate_ui_with_layout(
+            vec2(left_w, 36.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                section_heading(ui, title, subtitle);
+                if avail >= 560.0
+                    && let Some(extra) = header_extra.take()
+                {
+                    extra(ui);
+                }
+            },
+        );
+        if total_cols > visible_cols {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let can_left = last_x > 1.0;
+                let can_right = last_x < max_scroll - 1.0;
+                let right_col = if can_right { theme::text_dim() } else { theme::text_faint() };
+                let left_col = if can_left { theme::text_dim() } else { theme::text_faint() };
+                let btn_right = ghost_icon_btn_colored(
+                    ui,
+                    icon::CHEVRON_RIGHT,
+                    15.0,
+                    26.0,
+                    right_col,
+                    theme::text(),
+                    "Scroll right",
+                );
+                let btn_left = ghost_icon_btn_colored(
+                    ui,
+                    icon::CHEVRON_LEFT,
+                    15.0,
+                    26.0,
+                    left_col,
+                    theme::text(),
+                    "Scroll left",
+                );
+                if btn_right.clicked() && can_right {
+                    pending_x = Some((last_x + visible_cols as f32 * step).clamp(0.0, max_scroll));
+                }
+                if btn_left.clicked() && can_left {
+                    pending_x = Some((last_x - visible_cols as f32 * step).clamp(0.0, max_scroll));
+                }
+            });
+        }
+    });
+    if let Some(extra) = header_extra {
+        row_wrapped_centered(ui, 30.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            extra(ui);
+        });
+    }
+    ui.add_space(6.0);
+
+    let row_h = (preset::active().app.row_look.height - 4.0).clamp(42.0, 46.0);
+    let row_gap = 2.0;
+    let grid_h = rows_per_col as f32 * row_h + (rows_per_col.saturating_sub(1) as f32) * row_gap;
+
+    let mut area = ScrollArea::horizontal()
+        .id_salt(salt.with("area"))
+        .max_width(avail)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+    if let Some(target) = pending_x {
+        area = area.horizontal_scroll_offset(target);
+    }
+
+    let scroll = area.show(ui, |ui| {
+        ui.set_min_height(grid_h);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for col_idx in 0..total_cols {
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+                    ui.spacing_mut().item_spacing.y = row_gap;
+                    add_col(ui, col_idx, col_w);
+                });
+            }
+        });
+    });
+
+    let clamped = scroll.state.clamped_offset().x.clamp(0.0, max_scroll);
     ui.data_mut(|d| d.insert_temp(offset_id, clamped));
 }
 
@@ -604,6 +729,7 @@ pub fn track_row(
     album: Option<&str>,
     duration_ms: u32,
     is_current: bool,
+    is_playing: bool,
     is_saved: bool,
     accent: Color32,
     show_like: bool,
@@ -620,6 +746,7 @@ pub fn track_row(
         album,
         duration_ms,
         is_current,
+        is_playing,
         is_saved,
         accent,
         show_like,
@@ -641,6 +768,7 @@ pub fn track_row_reorderable(
     album: Option<&str>,
     duration_ms: u32,
     is_current: bool,
+    is_playing: bool,
     is_saved: bool,
     accent: Color32,
     show_like: bool,
@@ -657,6 +785,7 @@ pub fn track_row_reorderable(
         album,
         duration_ms,
         is_current,
+        is_playing,
         is_saved,
         accent,
         show_like,
@@ -677,6 +806,7 @@ fn track_row_inner(
     album: Option<&str>,
     duration_ms: u32,
     is_current: bool,
+    is_playing: bool,
     is_saved: bool,
     accent: Color32,
     show_like: bool,
@@ -684,7 +814,7 @@ fn track_row_inner(
 ) -> RowResponse {
     let app = &preset::active().app;
     let look = &app.row_look;
-    let h_px = look.height.max(46.0);
+    let h_px = look.height.max(42.0);
     let thumb_px = look.thumb_px.clamp(32.0, h_px - 8.0);
     let id = ui.make_persistent_id(&id_salt);
     let sense = if reorderable {
@@ -746,6 +876,7 @@ fn track_row_inner(
 
         let accent_fg = theme::accent_fg(accent);
         let mut x = rect.left() + look.pad;
+        let show_pause = is_current && is_playing;
         if let Some(idx) = index {
             let num_rect = Rect::from_center_size(
                 pos2(x + 12.0, rect.center().y),
@@ -755,7 +886,7 @@ fn track_row_inner(
                 p.text(
                     num_rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    if is_current { icon::PAUSE } else { icon::PLAY }.to_string(),
+                    if show_pause { icon::PAUSE } else { icon::PLAY }.to_string(),
                     fonts::icon_font(13.5),
                     if is_current { accent_fg } else { theme::text() },
                 );
@@ -790,7 +921,7 @@ fn track_row_inner(
             Color32::WHITE,
         );
         if (hovered || is_current) && index.is_none() {
-            let play_glyph = if is_current { icon::PAUSE } else { icon::PLAY };
+            let play_glyph = if show_pause { icon::PAUSE } else { icon::PLAY };
             p.text(
                 thumb_rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -903,18 +1034,16 @@ fn track_row_inner(
             vec2(artist_galley.size().x.min(main_w), artist_h.max(15.0)),
         );
         let artist_resp = ui.interact(artist_rect, id.with("artist"), Sense::click());
-        if artist_resp.hovered() {
+        let (draw_artist_gal, draw_artist_col) = if artist_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        main_clip.galley(
-            artist_rect.min,
-            artist_galley,
-            if artist_resp.hovered() {
-                theme::text()
-            } else {
-                byline_col
-            },
-        );
+            (
+                truncate_to_width(p, artist, fonts::regular(12.5), theme::text(), main_w),
+                theme::text(),
+            )
+        } else {
+            (artist_galley, byline_col)
+        };
+        main_clip.galley(artist_rect.min, draw_artist_gal, draw_artist_col);
         if artist_resp.clicked() {
             out.artist_clicked = true;
         }
@@ -936,23 +1065,21 @@ fn track_row_inner(
                 vec2(alb_galley.size().x.min(album_w), alb_h.max(18.0)),
             );
             let alb_resp = ui.interact(alb_rect, id.with("album"), Sense::click());
-            if alb_resp.hovered() {
+            let (draw_alb_gal, draw_alb_col) = if alb_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
+                (
+                    truncate_to_width(p, alb, fonts::regular(12.5), theme::text(), album_w),
+                    theme::text(),
+                )
+            } else {
+                (alb_galley, theme::text_dim())
+            };
             let mut alb_clip = p.clone();
             alb_clip.set_clip_rect(p.clip_rect().intersect(Rect::from_min_size(
                 pos2(alb_x, rect.top() + 2.0),
                 vec2(album_w, rect.height() - 4.0),
             )));
-            alb_clip.galley(
-                alb_rect.min,
-                alb_galley,
-                if alb_resp.hovered() {
-                    theme::text()
-                } else {
-                    theme::text_dim()
-                },
-            );
+            alb_clip.galley(alb_rect.min, draw_alb_gal, draw_alb_col);
             if alb_resp.clicked() {
                 out.album_clicked = true;
             }
@@ -963,6 +1090,224 @@ fn track_row_inner(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     if resp.clicked() && !out.menu && !out.toggle_save && !out.artist_clicked && !out.album_clicked {
+        out.play = true;
+    }
+    if resp.secondary_clicked() {
+        out.menu = true;
+        out.menu_pos = resp
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+            .or(Some(rect.center()));
+    }
+    out
+}
+
+/// Compact `ytm-rs`-style borderless track row for dense multi-column song grids.
+/// Omits index number and duration, shows heart only when saved or hovered, and dims
+/// the `36px` cover with a play/pause glyph on hover/active playback.
+#[allow(clippy::too_many_arguments)]
+pub fn compact_track_row(
+    ui: &mut Ui,
+    covers: &mut CoverCache,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    width: f32,
+    thumb_url: &str,
+    title: &str,
+    artist: &str,
+    is_current: bool,
+    is_playing: bool,
+    is_saved: bool,
+    accent: Color32,
+) -> RowResponse {
+    let app = &preset::active().app;
+    let look = &app.row_look;
+    let h_px = (look.height - 4.0).clamp(42.0, 46.0);
+    let thumb_px = 36.0;
+    let pad = 6.0;
+    let id = ui.make_persistent_id(&id_salt);
+    let (alloc_rect, resp) = ui.allocate_exact_size(vec2(width, h_px), Sense::click());
+    let hovered = resp.hovered() || ui.rect_contains_pointer(alloc_rect);
+    let h = theme::anim_bool(ui.ctx(), id.with("h"), hovered, 0.12);
+    let rect = alloc_rect.translate(vec2(0.0, -look.hover_lift * h));
+
+    let mut out = RowResponse {
+        hovered,
+        rect: alloc_rect,
+        ..Default::default()
+    };
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let row_r = CornerRadius::same(look.radius.clamp(0.0, 20.0) as u8);
+        let accent_fg = theme::accent_fg(accent);
+
+        if is_current {
+            let cur_col = if !look.current_color.is_empty() {
+                preset::paint(&look.current_color, accent)
+            } else {
+                theme::glass(look.current)
+            };
+            p.rect_filled(rect, row_r, cur_col);
+            if look.current_bar > 0.0 {
+                let bar = Rect::from_min_size(
+                    pos2(rect.left() + 2.0, rect.top() + 7.0),
+                    vec2(look.current_bar, rect.height() - 14.0),
+                );
+                p.rect_filled(bar, CornerRadius::same(2), accent_fg);
+            }
+        } else if h > 0.01 {
+            p.rect_filled(rect, row_r, theme::glass(look.hover * h * theme::hover_k()));
+        }
+
+        if look.hover_border > 0.0 && h > 0.01 {
+            p.rect_stroke(
+                rect,
+                row_r,
+                Stroke::new(1.0, theme::glass(look.hover_border * h)),
+                StrokeKind::Inside,
+            );
+        }
+        if look.separator > 0.0 {
+            p.hline(
+                rect.left() + pad..=rect.right() - pad,
+                rect.bottom(),
+                Stroke::new(1.0, theme::glass(look.separator)),
+            );
+        }
+
+        let thumb_rect = Rect::from_center_size(
+            pos2(rect.left() + pad + thumb_px * 0.5, rect.center().y),
+            vec2(thumb_px, thumb_px),
+        );
+        let tr = look.thumb_radius.unwrap_or(theme::thumb_radius()).min(6.0);
+        paint_cover(
+            ui,
+            covers,
+            thumb_url,
+            thumb_rect,
+            tr,
+            false,
+            if is_current || hovered { 1.0 } else { h },
+            look.image_zoom,
+            if is_current || hovered {
+                look.image_dim.max(0.35)
+            } else {
+                0.0
+            },
+            Color32::WHITE,
+        );
+        if hovered || is_current {
+            let play_glyph = if is_current && is_playing {
+                icon::PAUSE
+            } else {
+                icon::PLAY
+            };
+            p.text(
+                thumb_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                play_glyph.to_string(),
+                fonts::icon_font(14.5),
+                Color32::WHITE,
+            );
+        }
+
+        let mut right_x = rect.right() - pad;
+        if !look.hover_menu || h > 0.05 {
+            let menu_r = Rect::from_center_size(
+                pos2(right_x - 12.0, rect.center().y),
+                vec2(24.0, 24.0),
+            );
+            let m_resp = ui.interact(menu_r, id.with("menu"), Sense::click());
+            if m_resp.hovered() {
+                p.circle_filled(menu_r.center(), 11.5, theme::glass(0.10));
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            p.text(
+                menu_r.center(),
+                egui::Align2::CENTER_CENTER,
+                icon::ELLIPSIS_VERTICAL.to_string(),
+                fonts::icon_font(14.0),
+                theme::text_dim(),
+            );
+            if m_resp.clicked() {
+                out.menu = true;
+                out.menu_pos = Some(menu_r.center());
+            }
+        }
+        right_x -= 28.0;
+
+        if is_saved || hovered {
+            let heart_r = Rect::from_center_size(
+                pos2(right_x - 12.0, rect.center().y),
+                vec2(24.0, 24.0),
+            );
+            let l_resp = ui.interact(heart_r, id.with("like"), Sense::click());
+            if l_resp.hovered() {
+                p.circle_filled(heart_r.center(), 11.5, theme::glass(0.10));
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let heart_col = if is_saved {
+                accent_fg
+            } else {
+                theme::text_dim()
+            };
+            p.text(
+                heart_r.center(),
+                egui::Align2::CENTER_CENTER,
+                icon::HEART.to_string(),
+                fonts::icon_font(13.5),
+                heart_col,
+            );
+            if l_resp.clicked() {
+                out.toggle_save = true;
+            }
+            right_x -= 26.0;
+        }
+
+        let text_left = thumb_rect.right() + 10.0;
+        let main_w = (right_x - text_left - 6.0).max(60.0);
+        let title_col = if is_current { accent_fg } else { theme::text() };
+        let title_galley =
+            truncate_to_width(p, title, fonts::semibold(13.5), title_col, main_w);
+        let byline_col = theme::with_alpha(theme::text_dim(), look.byline_alpha);
+        let artist_galley =
+            truncate_to_width(p, artist, fonts::regular(12.0), byline_col, main_w);
+        let title_h = title_galley.size().y;
+        let artist_h = artist_galley.size().y;
+        let gap = 1.5;
+        let block_top = rect.center().y - (title_h + gap + artist_h) * 0.5;
+
+        let mut main_clip = p.clone();
+        main_clip.set_clip_rect(p.clip_rect().intersect(Rect::from_min_size(
+            pos2(text_left, rect.top() + 2.0),
+            vec2(main_w, rect.height() - 4.0),
+        )));
+        main_clip.galley(pos2(text_left, block_top), title_galley, title_col);
+
+        let artist_rect = Rect::from_min_size(
+            pos2(text_left, block_top + title_h + gap),
+            vec2(artist_galley.size().x.min(main_w), artist_h.max(14.0)),
+        );
+        let artist_resp = ui.interact(artist_rect, id.with("artist"), Sense::click());
+        let (draw_artist_gal, draw_artist_col) = if artist_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            (
+                truncate_to_width(p, artist, fonts::regular(12.0), theme::text(), main_w),
+                theme::text(),
+            )
+        } else {
+            (artist_galley, byline_col)
+        };
+        main_clip.galley(artist_rect.min, draw_artist_gal, draw_artist_col);
+        if artist_resp.clicked() {
+            out.artist_clicked = true;
+        }
+    }
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if resp.clicked() && !out.menu && !out.toggle_save && !out.artist_clicked {
         out.play = true;
     }
     if resp.secondary_clicked() {
@@ -1179,9 +1524,21 @@ pub fn link_label(ui: &mut Ui, text: &str, color: Color32, size: f32) -> Respons
     };
     let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(0.0, 2.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        let draw_col = if resp.hovered() { theme::text() } else { color };
-        ui.painter().galley(rect.min, galley, draw_col);
-        if resp.hovered() {
+        let hovered = resp.hovered();
+        let (draw_gal, draw_col) = if hovered {
+            let hc = theme::text();
+            let hg = if max_w > 24.0 && max_w.is_finite() {
+                truncate_to_width(ui.painter(), text, fonts::regular(size), hc, max_w)
+            } else {
+                ui.painter()
+                    .layout_no_wrap(text.to_owned(), fonts::regular(size), hc)
+            };
+            (hg, hc)
+        } else {
+            (galley, color)
+        };
+        ui.painter().galley(rect.min, draw_gal, draw_col);
+        if hovered {
             ui.painter().hline(
                 rect.left()..=rect.right(),
                 rect.bottom() - 1.0,
@@ -1193,6 +1550,49 @@ pub fn link_label(ui: &mut Ui, text: &str, color: Color32, size: f32) -> Respons
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     resp
+}
+
+pub fn sort_tracks<T>(
+    items: &mut [T],
+    sort: crate::state::TrackSort,
+    key_fn: impl Fn(&T) -> (&str, &str, &str, u32),
+) {
+    use crate::state::TrackSort;
+    match sort {
+        TrackSort::Default => {}
+        TrackSort::Title => items.sort_by(|a, b| {
+            key_fn(a)
+                .0
+                .to_lowercase()
+                .cmp(&key_fn(b).0.to_lowercase())
+        }),
+        TrackSort::Artist => items.sort_by(|a, b| {
+            key_fn(a)
+                .1
+                .to_lowercase()
+                .cmp(&key_fn(b).1.to_lowercase())
+        }),
+        TrackSort::Album => items.sort_by(|a, b| {
+            key_fn(a)
+                .2
+                .to_lowercase()
+                .cmp(&key_fn(b).2.to_lowercase())
+        }),
+        TrackSort::Duration => items.sort_by_key(|t| key_fn(t).3),
+    }
+}
+
+pub fn track_sort_chips(ui: &mut Ui, sort: &mut crate::state::TrackSort, accent: Color32) {
+    use crate::state::TrackSort;
+    row_wrapped_centered(ui, 30.0, |ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        ui.label(fonts::rich_regular("Sort:", 12.0, theme::text_dim()));
+        for s in TrackSort::ALL {
+            if chip(ui, s.label(), *sort == s, accent).clicked() {
+                *sort = s;
+            }
+        }
+    });
 }
 
 pub fn ellipsis(s: &str, max_chars: usize) -> String {
@@ -1368,7 +1768,7 @@ pub fn popover_frame(ui_style: &egui::Style) -> Frame {
 
 #[cfg(test)]
 mod tests {
-    use super::matches_filter;
+    use super::{matches_filter, song_grid_col_metrics};
 
     #[test]
     fn matches_filter_handles_empty_and_case_insensitive() {
@@ -1377,5 +1777,24 @@ mod tests {
         assert!(matches_filter("drift", &["Midnight Drift", "Lana Del Rey"]));
         assert!(matches_filter("LANA", &["Midnight Drift", "Lana Del Rey"]));
         assert!(!matches_filter("daft", &["Midnight Drift", "Lana Del Rey"]));
+    }
+
+    #[test]
+    fn song_grid_col_metrics_scales_across_widths() {
+        let (cols_1280, w_1280) = song_grid_col_metrics(996.0, 14.0);
+        assert_eq!(cols_1280, 3);
+        assert!((w_1280 - 322.666).abs() < 1.0);
+
+        let (cols_1600, w_1600) = song_grid_col_metrics(1320.0, 14.0);
+        assert_eq!(cols_1600, 4);
+        assert!((w_1600 - 319.5).abs() < 1.0);
+
+        let (cols_medium, w_medium) = song_grid_col_metrics(680.0, 14.0);
+        assert_eq!(cols_medium, 2);
+        assert!((w_medium - 333.0).abs() < 1.0);
+
+        let (cols_narrow, w_narrow) = song_grid_col_metrics(450.0, 14.0);
+        assert_eq!(cols_narrow, 1);
+        assert!((w_narrow - 450.0).abs() < 1.0);
     }
 }

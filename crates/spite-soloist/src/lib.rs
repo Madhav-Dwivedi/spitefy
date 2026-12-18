@@ -1,7 +1,7 @@
 //! Managed Spotify Soloist daemon lifecycle, OS keyring API key storage,
 //! Windows Job Object supervision, and local WebSocket JSON protocol client.
 //!
-//! `spite-fy` never bundles or redistributes Spotify Soloist binaries. When
+//! `spitefy` never bundles or redistributes Spotify Soloist binaries. When
 //! enabled, Soloist is downloaded directly from Spotify's official CDN into
 //! the app's data directory and configured via `setup-api-key` over stdin.
 

@@ -37,7 +37,7 @@ impl CoverCache {
     pub fn new(rt: Handle) -> Self {
         let (tx, rx) = mpsc::channel();
         let http = reqwest::Client::builder()
-            .user_agent("spite-fy/0.2.0")
+            .user_agent("spitefy/0.2.0")
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(15))
             .build()

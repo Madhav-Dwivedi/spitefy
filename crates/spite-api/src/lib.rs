@@ -5,7 +5,7 @@ pub mod auth;
 pub mod client;
 pub mod models;
 
-pub use auth::{AuthStart, AuthStatus, REDIRECT_URI, SpotifyAuth, validate_client_id};
+pub use auth::{AuthStart, AuthStatus, REDIRECT_URI, SpotifyAuth, TokenError, validate_client_id};
 pub use client::{
     ApiError, ConditionalResponse, SearchType, SpotifyApiClient, TimeRange,
     clamp_artist_albums_limit, clamp_search_limit, parse_retry_after, to_spotify_uri,

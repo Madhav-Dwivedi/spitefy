@@ -3829,6 +3829,7 @@ dependencies = [
  "log",
  "spite-api",
  "spite-core",
+ "spite-discovery",
  "spite-soloist",
  "spite-store",
  "tokio",
@@ -3848,6 +3849,7 @@ dependencies = [
  "spite-store",
  "thiserror 2.0.21",
  "tokio",
+ "url",
 ]
 
 [[package]]

@@ -2,11 +2,18 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use crate::Lyrics;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static OFFSET_LOCK: Mutex<()> = Mutex::new(());
 
 fn lyrics_dir(base_dir: &Path) -> PathBuf {
     base_dir.join("lyrics")
@@ -37,22 +44,36 @@ fn write_atomic(path: &Path, bytes: &[u8]) {
     {
         return;
     }
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, bytes).is_err() {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+    let write_ok = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if write_ok.is_err() {
+        let _ = std::fs::remove_file(&tmp);
         return;
     }
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(path);
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+
+    for attempt in 0..5_u32 {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return;
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(10 * u64::from(attempt + 1)));
         }
     }
+    let _ = std::fs::remove_file(&tmp);
 }
 
 pub fn load_cached(base_dir: &Path, track_key: &str) -> Option<Lyrics> {
     let raw = std::fs::read_to_string(cache_file(base_dir, track_key)).ok()?;
     let mut lyrics: Lyrics = serde_json::from_str(&raw).ok()?;
-    lyrics.offset_ms = load_offset(base_dir, track_key);
+    if let Some(override_ms) = load_offset_override(base_dir, track_key) {
+        lyrics.offset_ms = override_ms;
+    }
     Some(lyrics)
 }
 
@@ -69,11 +90,16 @@ pub fn load_all_offsets(base_dir: &Path) -> HashMap<String, i32> {
         .unwrap_or_default()
 }
 
+pub fn load_offset_override(base_dir: &Path, track_key: &str) -> Option<i32> {
+    load_all_offsets(base_dir).get(track_key).copied()
+}
+
 pub fn load_offset(base_dir: &Path, track_key: &str) -> i32 {
-    load_all_offsets(base_dir).get(track_key).copied().unwrap_or(0)
+    load_offset_override(base_dir, track_key).unwrap_or(0)
 }
 
 pub fn save_offset(base_dir: &Path, track_key: &str, offset_ms: i32) {
+    let _guard = OFFSET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut offsets = load_all_offsets(base_dir);
     if offset_ms == 0 {
         offsets.remove(track_key);
@@ -104,9 +130,14 @@ mod tests {
                 words: Vec::new(),
                 agent: None,
             }],
-            offset_ms: 0,
+            offset_ms: 350,
         };
         save_cached(&dir, "spotify:track:123", &sample);
+        // Preserves embedded LRC offset when user hasn't set an override.
+        assert_eq!(load_offset_override(&dir, "spotify:track:123"), None);
+        let initial = load_cached(&dir, "spotify:track:123").unwrap();
+        assert_eq!(initial.offset_ms, 350);
+
         save_offset(&dir, "spotify:track:123", -250);
         let loaded = load_cached(&dir, "spotify:track:123").unwrap();
         assert_eq!(loaded.lines[0].text, "Test line");

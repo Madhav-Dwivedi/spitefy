@@ -4,13 +4,15 @@ use egui::{
     Color32, CornerRadius, CursorIcon, Id, Margin, Order, Rect, Sense, Stroke, Ui, pos2, vec2,
 };
 
+use spite_discovery::RadioSeed;
+
 use crate::bridge::UiRequest;
 use crate::fonts::{self, icon};
 use crate::preset;
 use crate::shader;
 use crate::state::{ContextMenuTarget, Route, UiState};
 use crate::theme;
-use crate::views::widgets;
+use crate::views::{discover, widgets};
 
 const MENU_W: f32 = 228.0;
 
@@ -27,11 +29,11 @@ pub fn draw(
     let screen = ctx.content_rect();
     let est_h = match &menu.target {
         ContextMenuTarget::Track { playlist_ctx, .. } => {
-            if playlist_ctx.is_some() { 316.0 } else { 268.0 }
+            if playlist_ctx.is_some() { 456.0 } else { 408.0 }
         }
-        ContextMenuTarget::Playlist(_) => 156.0,
-        ContextMenuTarget::Album(_) => 156.0,
-        ContextMenuTarget::Artist(_) => 192.0,
+        ContextMenuTarget::Playlist(_) => 188.0,
+        ContextMenuTarget::Album(_) => 188.0,
+        ContextMenuTarget::Artist(_) => 260.0,
     };
 
     let min_pos = screen.min + vec2(8.0, 8.0);
@@ -93,15 +95,46 @@ pub fn draw(
                         track,
                         playlist_ctx,
                     } => {
-                        if menu_item(ui, row_w, icon::PLAY, "Play Now", false, accent).clicked() {
-                            reqs.push(UiRequest::PlayUri(track.uri.clone()));
-                            close = true;
-                        }
-                        if menu_item(ui, row_w, icon::LIST_PLUS, "Add to Queue", false, accent)
+                        if state.is_jam_safe_queue() {
+                            if menu_item(
+                                ui,
+                                row_w,
+                                icon::LIST_PLUS,
+                                "Add to Jam Queue",
+                                false,
+                                accent,
+                            )
                             .clicked()
-                        {
-                            reqs.push(UiRequest::AddToQueue(track.uri.clone()));
-                            close = true;
+                            {
+                                reqs.push(UiRequest::AddToQueue(track.uri.clone()));
+                                close = true;
+                            }
+                            if menu_item(
+                                ui,
+                                row_w,
+                                icon::PLAY,
+                                "Play Now (Interrupt Jam)",
+                                true,
+                                accent,
+                            )
+                            .clicked()
+                            {
+                                reqs.push(UiRequest::PlayUriForce(track.uri.clone()));
+                                close = true;
+                            }
+                        } else {
+                            if menu_item(ui, row_w, icon::PLAY, "Play Now", false, accent)
+                                .clicked()
+                            {
+                                reqs.push(UiRequest::PlayUri(track.uri.clone()));
+                                close = true;
+                            }
+                            if menu_item(ui, row_w, icon::LIST_PLUS, "Add to Queue", false, accent)
+                                .clicked()
+                            {
+                                reqs.push(UiRequest::AddToQueue(track.uri.clone()));
+                                close = true;
+                            }
                         }
                         if !track.id.is_empty() {
                             let saved = state.saved_track_ids.contains(&track.id);
@@ -119,6 +152,79 @@ pub fn draw(
                             .clicked()
                         {
                             state.add_to_playlist_uri = Some(track.uri.clone());
+                            close = true;
+                        }
+                        if menu_item(ui, row_w, icon::RADIO, "Start Song Radio", false, accent)
+                            .clicked()
+                        {
+                            let artist = track.artists.first().cloned().unwrap_or_default();
+                            discover::start_radio(
+                                state,
+                                RadioSeed::Track {
+                                    name: track.name.clone(),
+                                    artist,
+                                },
+                                true,
+                                reqs,
+                            );
+                            close = true;
+                        }
+                        if let Some(first_artist) =
+                            track.artists.first().filter(|a| !a.trim().is_empty())
+                            && menu_item(
+                                ui,
+                                row_w,
+                                icon::RADIO,
+                                "Start Artist Radio",
+                                false,
+                                accent,
+                            )
+                            .clicked()
+                        {
+                            discover::start_radio(
+                                state,
+                                RadioSeed::Artist {
+                                    name: first_artist.clone(),
+                                },
+                                false,
+                                reqs,
+                            );
+                            close = true;
+                        }
+                        if menu_item(
+                            ui,
+                            row_w,
+                            icon::THUMBS_DOWN,
+                            "Don't Recommend Track",
+                            true,
+                            accent,
+                        )
+                        .clicked()
+                        {
+                            let target = if !track.id.is_empty() {
+                                track.id.clone()
+                            } else {
+                                track.uri.clone()
+                            };
+                            reqs.push(UiRequest::BlockTrack {
+                                uri_or_id: target,
+                                name: track.name.clone(),
+                            });
+                            close = true;
+                        }
+                        if let Some(first_artist) =
+                            track.artists.first().filter(|a| !a.trim().is_empty())
+                            && menu_item(
+                                ui,
+                                row_w,
+                                icon::THUMBS_DOWN,
+                                "Don't Recommend Artist",
+                                true,
+                                accent,
+                            )
+                            .clicked()
+                        {
+                            reqs.push(UiRequest::BlockArtist(first_artist.clone()));
                             close = true;
                         }
 
@@ -162,6 +268,16 @@ pub fn draw(
                             state.loading_detail = true;
                             state.navigate(Route::Album(track.album_id.clone()));
                             reqs.push(UiRequest::LoadAlbum(track.album_id.clone()));
+                            close = true;
+                        }
+                        if !track.id.is_empty()
+                            && menu_item(ui, row_w, icon::EXPAND, "Open in Spotify", false, accent)
+                                .clicked()
+                        {
+                            reqs.push(UiRequest::OpenExternalUrl(format!(
+                                "https://open.spotify.com/track/{}",
+                                track.id
+                            )));
                             close = true;
                         }
                         if menu_item(ui, row_w, icon::LINK, "Copy Spotify Link", false, accent)
@@ -214,6 +330,15 @@ pub fn draw(
                             close = true;
                         }
                         menu_divider(ui, row_w);
+                        if menu_item(ui, row_w, icon::EXPAND, "Open in Spotify", false, accent)
+                            .clicked()
+                        {
+                            reqs.push(UiRequest::OpenExternalUrl(format!(
+                                "https://open.spotify.com/playlist/{}",
+                                pl.id
+                            )));
+                            close = true;
+                        }
                         if menu_item(ui, row_w, icon::LINK, "Copy Spotify Link", false, accent)
                             .clicked()
                         {
@@ -244,6 +369,15 @@ pub fn draw(
                             close = true;
                         }
                         menu_divider(ui, row_w);
+                        if menu_item(ui, row_w, icon::EXPAND, "Open in Spotify", false, accent)
+                            .clicked()
+                        {
+                            reqs.push(UiRequest::OpenExternalUrl(format!(
+                                "https://open.spotify.com/album/{}",
+                                alb.id
+                            )));
+                            close = true;
+                        }
                         if menu_item(ui, row_w, icon::LINK, "Copy Spotify Link", false, accent)
                             .clicked()
                         {
@@ -270,11 +404,27 @@ pub fn draw(
                         if menu_item(ui, row_w, icon::RADIO, "Start Artist Radio", false, accent)
                             .clicked()
                         {
-                            state.now_playing_open = false;
-                            state.radio_seed_input = art.name.clone();
-                            state.loading_radio = true;
-                            state.navigate(Route::Discover);
-                            reqs.push(UiRequest::LoadArtistRadio(art.name.clone()));
+                            discover::start_radio(
+                                state,
+                                RadioSeed::Artist {
+                                    name: art.name.clone(),
+                                },
+                                false,
+                                reqs,
+                            );
+                            close = true;
+                        }
+                        if menu_item(
+                            ui,
+                            row_w,
+                            icon::THUMBS_DOWN,
+                            "Don't Recommend Artist",
+                            true,
+                            accent,
+                        )
+                        .clicked()
+                        {
+                            reqs.push(UiRequest::BlockArtist(art.name.clone()));
                             close = true;
                         }
                         if menu_item(
@@ -291,6 +441,15 @@ pub fn draw(
                             close = true;
                         }
                         menu_divider(ui, row_w);
+                        if menu_item(ui, row_w, icon::EXPAND, "Open in Spotify", false, accent)
+                            .clicked()
+                        {
+                            reqs.push(UiRequest::OpenExternalUrl(format!(
+                                "https://open.spotify.com/artist/{}",
+                                art.id
+                            )));
+                            close = true;
+                        }
                         if menu_item(ui, row_w, icon::LINK, "Copy Spotify Link", false, accent)
                             .clicked()
                         {

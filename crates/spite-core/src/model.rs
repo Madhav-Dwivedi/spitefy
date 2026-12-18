@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use spite_api::{
     AuthStatus, ConnectDevice, SimpleAlbum, SimplePlaylist, Track as ApiTrack,
 };
-use spite_discovery::{GenreShelf, ResolvedAlbum};
+use spite_discovery::{CreatedForPlaylist, GenreShelf, RadioSource, ResolvedAlbum};
 use spite_soloist::{
     RepeatMode, SoloistEntity, SoloistPosition, SoloistStatus, spotify_uri_id,
 };
@@ -222,6 +222,73 @@ pub struct PlaybackSnapshot {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueSnapshot {
     pub upcoming: Vec<TrackRef>,
+    #[serde(default)]
+    pub autoplay_uris: Vec<String>,
+    #[serde(default)]
+    pub local_queued_uris: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoplayStatus {
+    #[default]
+    Disabled,
+    Idle,
+    Buffering,
+    Suppressed,
+    JamPaused,
+    QuotaLimited,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JamRole {
+    #[default]
+    Inactive,
+    HostOutput,
+    Participant,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JamSessionState {
+    pub companion_enabled: bool,
+    pub safe_queue_mode: bool,
+    pub role: JamRole,
+    pub output_device_name: String,
+    pub output_device_kind: String,
+    pub output_is_soloist: bool,
+    pub is_private_session: bool,
+    pub is_restricted_device: bool,
+    pub smart_shuffle: bool,
+    pub disallows: spite_api::ConnectDisallows,
+    #[serde(default)]
+    pub external_queued_uris: Vec<String>,
+    pub local_queued_count: u32,
+    pub status_note: Option<String>,
+}
+
+impl JamSessionState {
+    pub fn is_active(&self) -> bool {
+        self.companion_enabled || self.role != JamRole::Inactive
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoplayState {
+    pub enabled: bool,
+    pub status: AutoplayStatus,
+    pub queued_count: usize,
+    pub last_seed: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeDiscoveryMix {
+    pub seed_artist: String,
+    pub source: RadioSource,
+    pub tracks: Vec<TrackRef>,
+    pub cached_only: bool,
+    pub quota_limited: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +298,29 @@ pub struct SearchBundle {
     pub albums: Vec<AlbumSummary>,
     pub artists: Vec<ArtistSummary>,
     pub playlists: Vec<PlaylistSummary>,
+    #[serde(default)]
+    pub tracks_total: u32,
+    #[serde(default)]
+    pub albums_total: u32,
+    #[serde(default)]
+    pub artists_total: u32,
+    #[serde(default)]
+    pub playlists_total: u32,
+    #[serde(default)]
+    pub tracks_next_offset: Option<u32>,
+    #[serde(default)]
+    pub albums_next_offset: Option<u32>,
+    #[serde(default)]
+    pub artists_next_offset: Option<u32>,
+    #[serde(default)]
+    pub playlists_next_offset: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub track: TrackRef,
+    pub context_uri: Option<String>,
+    pub played_at: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +330,8 @@ pub struct HomeDashboard {
     pub top_artists: Vec<ArtistSummary>,
     pub quick_playlists: Vec<PlaylistSummary>,
     pub saved_albums: Vec<AlbumSummary>,
+    #[serde(default)]
+    pub home_mix: Option<HomeDiscoveryMix>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +339,8 @@ pub struct DiscoverFeed {
     pub release_radar: Vec<AlbumSummary>,
     pub fresh_releases: Vec<ResolvedAlbum>,
     pub genre_shelves: Vec<GenreShelf>,
+    #[serde(default)]
+    pub created_for_playlists: Vec<CreatedForPlaylist>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -258,4 +352,8 @@ pub struct AppState {
     pub devices: Vec<ConnectDevice>,
     pub settings: AppSettings,
     pub store_stats: StoreStats,
+    #[serde(default)]
+    pub autoplay: AutoplayState,
+    #[serde(default)]
+    pub jam: JamSessionState,
 }

@@ -1,24 +1,31 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use spite_api::{
-    ApiError, AuthStart, ConnectDevice, Playlist, SearchType, SpotifyApiClient, SpotifyAuth,
-    TimeRange,
+    ApiError, AuthStart, ConnectDevice, Paging, PlayOffset, Playlist, PlaylistTrackItem,
+    SearchType, SpotifyApiClient, SpotifyAuth, TimeRange,
 };
-use spite_discovery::{DiscoveryEngine, DiscoveryError};
+use spite_discovery::{
+    DiscoveryEngine, DiscoveryError, DiscoveryPopularity, RadioMixResult, RadioOptions, RadioSeed,
+    ResolvedLbPlaylist,
+};
 use spite_soloist::{
     RepeatMode, SoloistCommand, SoloistConfig, SoloistError, SoloistEvent, SoloistManager,
     SoloistState,
 };
-use spite_store::{AppPaths, AppSettings, Store, StoreError};
+use spite_store::{AppPaths, AppSettings, BlocklistEntry, Store, StoreError};
 use thiserror::Error;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::task::JoinHandle;
 
+use crate::autoplay::AutoplayCoordinator;
+use crate::jam::JamCoordinator;
 use crate::model::{
-    AlbumSummary, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HomeDashboard,
-    PlaybackSnapshot, PlaybackStatus, PlaylistSummary, SearchBundle, TrackRef,
+    AlbumSummary, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HistoryEntry, HomeDashboard,
+    HomeDiscoveryMix, JamSessionState, PlaybackSnapshot, PlaybackStatus, PlaylistSummary,
+    SearchBundle, TrackRef, TrackSource,
 };
 use crate::playback::{LocalPlaybackBackend, PlaybackController, PlaybackError};
 
@@ -38,12 +45,27 @@ pub enum AppError {
     Message(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagedList<T> {
+    pub items: Vec<T>,
+    pub total: u32,
+    pub next_offset: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryOverview {
     pub playlists: Vec<PlaylistSummary>,
     pub saved_albums: Vec<AlbumSummary>,
     pub saved_tracks: Vec<TrackRef>,
     pub followed_artists: Vec<ArtistSummary>,
+    #[serde(default)]
+    pub playlists_total: u32,
+    #[serde(default)]
+    pub saved_albums_total: u32,
+    #[serde(default)]
+    pub saved_tracks_total: u32,
+    #[serde(default)]
+    pub artists_next_after: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +80,15 @@ pub enum AppCommand {
     RestartSoloist,
     Play,
     PlayUri(String),
+    PlayContext {
+        context_uri: String,
+        offset: Option<PlayOffset>,
+        fallback_track_uri: Option<String>,
+    },
+    PlayTrackList {
+        uris: Vec<String>,
+        start_index: usize,
+    },
     Pause,
     Next,
     Prev,
@@ -66,6 +97,7 @@ pub enum AppCommand {
     SetShuffle(bool),
     SetRepeat(RepeatMode),
     AddToQueue(String),
+    DeactivateSoloist,
     TransferDevice { device_id: String, play: bool },
 }
 
@@ -90,9 +122,13 @@ pub struct AppEngine {
     soloist: Arc<SoloistManager>,
     discovery: Arc<DiscoveryEngine>,
     playback: Arc<PlaybackController>,
+    autoplay: Arc<AutoplayCoordinator>,
+    jam: Arc<JamCoordinator>,
+    home_mix_lock: AsyncMutex<()>,
     state_tx: watch::Sender<AppState>,
     events_tx: broadcast::Sender<AppEvent>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    last_stats_refresh: Mutex<Instant>,
 }
 
 impl AppEngine {
@@ -106,6 +142,8 @@ impl AppEngine {
             return Err(AppError::Store(StoreError::Io(err)));
         }
         let store = Store::open(&paths.db_path)?;
+        let _ = store.purge_expired_cache();
+        let _ = store.prune_play_history(5000);
         let settings = AppSettings::load_or_default(&paths.settings_path);
         let auth = SpotifyAuth::new(settings.spotify_client_id.clone());
         let api = SpotifyApiClient::new(Arc::clone(&auth));
@@ -123,15 +161,22 @@ impl AppEngine {
             Arc::clone(&store),
             local_backend,
         );
+        let autoplay = Arc::new(AutoplayCoordinator::new(settings.autoplay_enabled));
+        let jam = Arc::new(JamCoordinator::new());
 
+        let pb_snap = playback.snapshot();
+        let sol_snap = soloist.status();
+        let initial_jam = jam.snapshot(&pb_snap, &sol_snap, &playback.connect_meta());
         let initial_state = AppState {
             auth: auth.status(),
-            soloist: soloist.status(),
-            playback: playback.snapshot(),
+            soloist: sol_snap,
+            playback: pb_snap,
             queue: playback.queue(),
             devices: Vec::new(),
             settings: settings.clone(),
             store_stats: store.stats().unwrap_or_default(),
+            autoplay: autoplay.state(),
+            jam: initial_jam,
         };
         let (state_tx, _) = watch::channel(initial_state);
         let (events_tx, _) = broadcast::channel(128);
@@ -145,9 +190,13 @@ impl AppEngine {
             soloist,
             discovery,
             playback,
+            autoplay,
+            jam,
+            home_mix_lock: AsyncMutex::new(()),
             state_tx,
             events_tx,
             tasks: Mutex::new(Vec::new()),
+            last_stats_refresh: Mutex::new(Instant::now()),
         });
         engine.spawn_watchers();
         Ok(engine)
@@ -281,7 +330,28 @@ impl AppEngine {
                 Ok(())
             }
             AppCommand::Play => self.playback.play().await.map_err(AppError::from),
-            AppCommand::PlayUri(uri) => self.playback.play_uri(&uri).await.map_err(AppError::from),
+            AppCommand::PlayUri(uri) => {
+                self.on_manual_play_reset();
+                self.playback.play_uri(&uri).await.map_err(AppError::from)
+            }
+            AppCommand::PlayContext {
+                context_uri,
+                offset,
+                fallback_track_uri,
+            } => {
+                self.on_manual_play_reset();
+                self.playback
+                    .play_context(&context_uri, offset, fallback_track_uri.as_deref())
+                    .await
+                    .map_err(AppError::from)
+            }
+            AppCommand::PlayTrackList { uris, start_index } => {
+                self.on_manual_play_reset();
+                self.playback
+                    .play_track_list(&uris, start_index)
+                    .await
+                    .map_err(AppError::from)
+            }
             AppCommand::Pause => self.playback.pause().await.map_err(AppError::from),
             AppCommand::Next => self.playback.next().await.map_err(AppError::from),
             AppCommand::Prev => self.playback.prev().await.map_err(AppError::from),
@@ -291,7 +361,8 @@ impl AppEngine {
                 self.playback.set_shuffle(enabled).await.map_err(AppError::from)
             }
             AppCommand::SetRepeat(mode) => self.playback.set_repeat(mode).await.map_err(AppError::from),
-            AppCommand::AddToQueue(uri) => self.playback.add_to_queue(&uri).await.map_err(AppError::from),
+            AppCommand::AddToQueue(uri) => self.add_to_queue(&uri).await,
+            AppCommand::DeactivateSoloist => self.deactivate_soloist().await,
             AppCommand::TransferDevice { device_id, play } => {
                 self.transfer_device(&device_id, play).await
             }
@@ -324,6 +395,27 @@ impl AppEngine {
                 0,
             )
             .await?;
+        let tracks_total = res.tracks.as_ref().map_or(0, |p| p.total);
+        let albums_total = res.albums.as_ref().map_or(0, |p| p.total);
+        let artists_total = res.artists.as_ref().map_or(0, |p| p.total);
+        let playlists_total = res.playlists.as_ref().map_or(0, |p| p.total);
+        let tracks_next_offset = res
+            .tracks
+            .as_ref()
+            .and_then(|p| paging_next_offset(p.offset, p.items.len(), p.total, p.next.is_some()));
+        let albums_next_offset = res
+            .albums
+            .as_ref()
+            .and_then(|p| paging_next_offset(p.offset, p.items.len(), p.total, p.next.is_some()));
+        let artists_next_offset = res
+            .artists
+            .as_ref()
+            .and_then(|p| paging_next_offset(p.offset, p.items.len(), p.total, p.next.is_some()));
+        let playlists_next_offset = res
+            .playlists
+            .as_ref()
+            .and_then(|p| paging_next_offset(p.offset, p.items.len(), p.total, p.next.is_some()));
+
         Ok(SearchBundle {
             query: trimmed.to_owned(),
             tracks: res
@@ -359,39 +451,62 @@ impl AppEngine {
                         .collect()
                 })
                 .unwrap_or_default(),
+            tracks_total,
+            albums_total,
+            artists_total,
+            playlists_total,
+            tracks_next_offset,
+            albums_next_offset,
+            artists_next_offset,
+            playlists_next_offset,
         })
     }
 
-    pub async fn load_home(&self) -> Result<HomeDashboard, AppError> {
-        let (recent_res, top_tracks_res, top_artists_res, playlists_res, albums_res) = tokio::join!(
-            self.api.recently_played(12),
-            self.api.top_tracks(TimeRange::ShortTerm, 12, 0),
-            self.api.top_artists(TimeRange::ShortTerm, 10, 0),
-            self.api.my_playlists(10, 0),
-            self.api.saved_albums(10, 0),
-        );
+    pub async fn search_page(
+        &self,
+        query: &str,
+        kind: SearchType,
+        limit: u32,
+        offset: u32,
+    ) -> Result<SearchBundle, AppError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(SearchBundle::default());
+        }
+        let res = self.api.search(trimmed, &[kind], limit, offset).await?;
+        let tracks_total = res.tracks.as_ref().map_or(0, |p| p.total);
+        let albums_total = res.albums.as_ref().map_or(0, |p| p.total);
+        let artists_total = res.artists.as_ref().map_or(0, |p| p.total);
+        let playlists_total = res.playlists.as_ref().map_or(0, |p| p.total);
+        let tracks_next_offset = res
+            .tracks
+            .as_ref()
+            .and_then(|p| paging_next_offset(p.offset, p.items.len(), p.total, p.next.is_some()));
+        let albums_next_offset = res
+            .albums
+            .as_ref()
+            .and_then(|p| paging_next_offset(p.offset, p.items.len(), p.total, p.next.is_some()));
+        let artists_next_offset = res
+            .artists
+            .as_ref()
+            .and_then(|p| paging_next_offset(p.offset, p.items.len(), p.total, p.next.is_some()));
+        let playlists_next_offset = res
+            .playlists
+            .as_ref()
+            .and_then(|p| paging_next_offset(p.offset, p.items.len(), p.total, p.next.is_some()));
 
-        let recently_played = match recent_res {
-            Ok(cursor) => cursor
-                .items
-                .iter()
-                .map(|item| TrackRef::from_api_track(&item.track))
-                .collect(),
-            Err(_) => self
-                .store
-                .recent_history(12)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|row| serde_json::from_str::<TrackRef>(&row.track_json).ok())
-                .collect(),
-        };
-
-        Ok(HomeDashboard {
-            recently_played,
-            top_tracks: top_tracks_res
+        Ok(SearchBundle {
+            query: trimmed.to_owned(),
+            tracks: res
+                .tracks
                 .map(|p| p.items.iter().map(TrackRef::from_api_track).collect())
                 .unwrap_or_default(),
-            top_artists: top_artists_res
+            albums: res
+                .albums
+                .map(|p| p.items.iter().map(AlbumSummary::from).collect())
+                .unwrap_or_default(),
+            artists: res
+                .artists
                 .map(|p| {
                     p.items
                         .into_iter()
@@ -405,48 +520,144 @@ impl AppEngine {
                         .collect()
                 })
                 .unwrap_or_default(),
-            quick_playlists: playlists_res
-                .map(|p| p.items.iter().map(PlaylistSummary::from).collect())
-                .unwrap_or_default(),
-            saved_albums: albums_res
+            playlists: res
+                .playlists
                 .map(|p| {
                     p.items
-                        .iter()
-                        .map(|saved| AlbumSummary {
-                            id: saved.album.id.clone(),
-                            uri: saved.album.uri.clone(),
-                            name: saved.album.name.clone(),
-                            artists: saved.album.artists.iter().map(|a| a.name.clone()).collect(),
-                            release_date: saved.album.release_date.clone(),
-                            cover_url: saved
-                                .album
-                                .images
-                                .first()
-                                .map(|i| i.url.clone())
-                                .unwrap_or_default(),
-                            total_tracks: saved.album.total_tracks,
-                        })
+                        .into_iter()
+                        .flatten()
+                        .map(|pl| PlaylistSummary::from(&pl))
                         .collect()
                 })
                 .unwrap_or_default(),
+            tracks_total,
+            albums_total,
+            artists_total,
+            playlists_total,
+            tracks_next_offset,
+            albums_next_offset,
+            artists_next_offset,
+            playlists_next_offset,
+        })
+    }
+
+    pub async fn load_home(&self, top_range: TimeRange) -> Result<HomeDashboard, AppError> {
+        let (recent_res, top_tracks_res, top_artists_res, playlists_res, albums_res) = tokio::join!(
+            self.api.recently_played(32),
+            self.api.top_tracks(top_range, 24, 0),
+            self.api.top_artists(top_range, 12, 0),
+            self.api.my_playlists(16, 0),
+            self.api.saved_albums(16, 0),
+        );
+
+        let raw_recent: Vec<TrackRef> = match propagate_critical_api_err(recent_res)? {
+            Some(cursor) => cursor
+                .items
+                .iter()
+                .map(|item| TrackRef::from_api_track(&item.track))
+                .collect(),
+            None => self
+                .store
+                .recent_history(24)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|row| serde_json::from_str::<TrackRef>(&row.track_json).ok())
+                .collect(),
+        };
+        let mut seen_uris = std::collections::HashSet::with_capacity(raw_recent.len());
+        let mut recently_played = Vec::with_capacity(24);
+        for tr in raw_recent {
+            if !tr.uri.is_empty() && !seen_uris.insert(tr.uri.clone()) {
+                continue;
+            }
+            recently_played.push(tr);
+            if recently_played.len() >= 24 {
+                break;
+            }
+        }
+
+        let top_tracks = propagate_critical_api_err(top_tracks_res)?
+            .map(|p| p.items.iter().map(TrackRef::from_api_track).collect())
+            .unwrap_or_default();
+        let top_artists: Vec<ArtistSummary> = propagate_critical_api_err(top_artists_res)?
+            .map(|p| {
+                p.items
+                    .into_iter()
+                    .map(|a| ArtistSummary {
+                        id: a.id,
+                        uri: a.uri,
+                        name: a.name,
+                        image_url: a.images.first().map(|i| i.url.clone()).unwrap_or_default(),
+                        genres: a.genres,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let quick_playlists = propagate_critical_api_err(playlists_res)?
+            .map(|p| p.items.iter().map(PlaylistSummary::from).collect())
+            .unwrap_or_default();
+        let saved_albums = propagate_critical_api_err(albums_res)?
+            .map(|p| {
+                p.items
+                    .iter()
+                    .map(|saved| AlbumSummary {
+                        id: saved.album.id.clone(),
+                        uri: saved.album.uri.clone(),
+                        name: saved.album.name.clone(),
+                        artists: saved.album.artists.iter().map(|a| a.name.clone()).collect(),
+                        release_date: saved.album.release_date.clone(),
+                        cover_url: saved
+                            .album
+                            .images
+                            .first()
+                            .map(|i| i.url.clone())
+                            .unwrap_or_default(),
+                        total_tracks: saved.album.total_tracks,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let seed_hint = top_artists
+            .first()
+            .map(|a| a.name.clone())
+            .or_else(|| {
+                recently_played
+                    .first()
+                    .and_then(|t| t.artists.first().cloned())
+            });
+        let home_mix = self
+            .load_home_discovery_mix_internal(false, seed_hint.as_deref())
+            .await
+            .ok()
+            .flatten();
+
+        Ok(HomeDashboard {
+            recently_played,
+            top_tracks,
+            top_artists,
+            quick_playlists,
+            saved_albums,
+            home_mix,
         })
     }
 
     pub async fn load_discover(&self, fresh_days: u16) -> Result<DiscoverFeed, AppError> {
+        let lb_user = self.settings.lock().listenbrainz_username.trim().to_owned();
         let radar = if self.auth.status().connected {
             self.discovery.release_radar(20, 8).await.unwrap_or_default()
         } else {
             Vec::new()
         };
-        let fresh = self
-            .discovery
-            .fresh_releases(fresh_days, 12)
-            .await
-            .unwrap_or_default();
+        let (fresh, created_for_playlists) = tokio::join!(
+            self.discovery.fresh_releases(fresh_days, 12),
+            self.discovery.listenbrainz_personal_playlists(&lb_user),
+        );
         Ok(DiscoverFeed {
             release_radar: radar.iter().map(AlbumSummary::from).collect(),
-            fresh_releases: fresh,
+            fresh_releases: fresh.unwrap_or_default(),
             genre_shelves: DiscoveryEngine::curated_genres(),
+            created_for_playlists: created_for_playlists.unwrap_or_default(),
         })
     }
 
@@ -457,6 +668,15 @@ impl AppEngine {
             self.api.saved_tracks(30, 0),
             self.api.followed_artists(None, 30),
         )?;
+        let playlists_total = playlists.total;
+        let saved_albums_total = albums.total;
+        let saved_tracks_total = tracks.total;
+        let artists_next_after = artists
+            .cursors
+            .as_ref()
+            .and_then(|c| c.after.clone())
+            .filter(|s| !s.is_empty());
+
         Ok(LibraryOverview {
             playlists: playlists.items.iter().map(PlaylistSummary::from).collect(),
             saved_albums: albums
@@ -493,7 +713,514 @@ impl AppEngine {
                     genres: a.genres,
                 })
                 .collect(),
+            playlists_total,
+            saved_albums_total,
+            saved_tracks_total,
+            artists_next_after,
         })
+    }
+
+    pub async fn load_playlist_page(
+        &self,
+        playlist_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Paging<PlaylistTrackItem>, AppError> {
+        Ok(self.api.playlist_items(playlist_id, limit, offset).await?)
+    }
+
+    pub async fn load_saved_tracks_page(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedList<TrackRef>, AppError> {
+        let p = self.api.saved_tracks(limit, offset).await?;
+        let next_offset = paging_next_offset(p.offset, p.items.len(), p.total, p.next.is_some());
+        Ok(PagedList {
+            items: p
+                .items
+                .iter()
+                .map(|s| TrackRef::from_api_track(&s.track))
+                .collect(),
+            total: p.total,
+            next_offset,
+        })
+    }
+
+    pub async fn load_saved_albums_page(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedList<AlbumSummary>, AppError> {
+        let p = self.api.saved_albums(limit, offset).await?;
+        let next_offset = paging_next_offset(p.offset, p.items.len(), p.total, p.next.is_some());
+        Ok(PagedList {
+            items: p
+                .items
+                .iter()
+                .map(|s| AlbumSummary {
+                    id: s.album.id.clone(),
+                    uri: s.album.uri.clone(),
+                    name: s.album.name.clone(),
+                    artists: s.album.artists.iter().map(|a| a.name.clone()).collect(),
+                    release_date: s.album.release_date.clone(),
+                    cover_url: s
+                        .album
+                        .images
+                        .first()
+                        .map(|i| i.url.clone())
+                        .unwrap_or_default(),
+                    total_tracks: s.album.total_tracks,
+                })
+                .collect(),
+            total: p.total,
+            next_offset,
+        })
+    }
+
+    pub async fn load_playlists_page(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedList<PlaylistSummary>, AppError> {
+        let p = self.api.my_playlists(limit, offset).await?;
+        let next_offset = paging_next_offset(p.offset, p.items.len(), p.total, p.next.is_some());
+        Ok(PagedList {
+            items: p.items.iter().map(PlaylistSummary::from).collect(),
+            total: p.total,
+            next_offset,
+        })
+    }
+
+    pub async fn load_followed_artists_page(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<ArtistSummary>, Option<String>), AppError> {
+        let cursor = self.api.followed_artists(after, limit).await?;
+        let next_after = cursor
+            .cursors
+            .as_ref()
+            .and_then(|c| c.after.clone())
+            .filter(|s| !s.is_empty());
+        let items = cursor
+            .items
+            .into_iter()
+            .map(|a| ArtistSummary {
+                id: a.id,
+                uri: a.uri,
+                name: a.name,
+                image_url: a.images.first().map(|i| i.url.clone()).unwrap_or_default(),
+                genres: a.genres,
+            })
+            .collect();
+        Ok((items, next_after))
+    }
+
+    pub async fn load_listening_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, AppError> {
+        let rows = self.store.recent_history(limit)?;
+        let entries: Vec<HistoryEntry> = rows
+            .into_iter()
+            .filter_map(|row| {
+                serde_json::from_str::<TrackRef>(&row.track_json)
+                    .ok()
+                    .map(|track| HistoryEntry {
+                        track,
+                        context_uri: row.context_uri,
+                        played_at: row.played_at,
+                    })
+            })
+            .collect();
+        Ok(entries)
+    }
+
+    pub async fn check_following_playlist(&self, playlist_id: &str) -> Result<bool, AppError> {
+        Ok(self.api.check_following_playlist(playlist_id).await?)
+    }
+
+    pub async fn toggle_follow_playlist(&self, playlist_id: &str) -> Result<bool, AppError> {
+        let following = self.api.check_following_playlist(playlist_id).await?;
+        if following {
+            self.api.unfollow_playlist(playlist_id).await?;
+            Ok(false)
+        } else {
+            self.api.follow_playlist(playlist_id).await?;
+            Ok(true)
+        }
+    }
+
+    pub async fn play_context(
+        &self,
+        context_uri: &str,
+        offset: Option<PlayOffset>,
+        fallback_track_uri: Option<&str>,
+    ) -> Result<(), AppError> {
+        self.on_manual_play_reset();
+        self.playback
+            .play_context(context_uri, offset, fallback_track_uri)
+            .await
+            .map_err(AppError::from)
+    }
+
+    pub async fn play_track_list(
+        &self,
+        uris: &[String],
+        start_index: usize,
+    ) -> Result<(), AppError> {
+        self.on_manual_play_reset();
+        self.playback
+            .play_track_list(uris, start_index)
+            .await
+            .map_err(AppError::from)
+    }
+
+    // -----------------------------------------------------------------------
+    // Discovery, Radio, Autoplay & Blocklist
+    // -----------------------------------------------------------------------
+
+    pub async fn set_autoplay_enabled(self: &Arc<Self>, enabled: bool) -> Result<(), AppError> {
+        self.save_settings(|s| s.autoplay_enabled = enabled)?;
+        self.autoplay.set_enabled(enabled);
+        if !enabled {
+            self.playback.set_autoplay_uris(Vec::new());
+        }
+        self.sync_state();
+        if enabled {
+            self.spawn_autoplay_check();
+        }
+        Ok(())
+    }
+
+    pub fn set_autoplay_suppressed(self: &Arc<Self>, suppressed: bool) {
+        self.autoplay.set_suppressed(suppressed);
+        self.sync_state();
+        if !suppressed {
+            self.spawn_autoplay_check();
+        }
+    }
+
+    pub async fn set_discovery_popularity(
+        &self,
+        popularity: DiscoveryPopularity,
+    ) -> Result<(), AppError> {
+        self.save_settings(|s| s.discovery_popularity = popularity.key().to_owned())?;
+        Ok(())
+    }
+
+    pub async fn save_lastfm_api_key(&self, key: &str) -> Result<(), AppError> {
+        let trimmed = key.trim().to_owned();
+        self.save_settings(|s| s.lastfm_api_key = trimmed)?;
+        Ok(())
+    }
+
+    pub async fn build_radio(
+        &self,
+        seed: RadioSeed,
+        popularity: DiscoveryPopularity,
+        limit: usize,
+    ) -> Result<RadioMixResult, AppError> {
+        let key = {
+            let s = self.settings.lock();
+            let trimmed = s.lastfm_api_key.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        Ok(self
+            .discovery
+            .build_radio(RadioOptions {
+                seed,
+                popularity,
+                limit,
+                exclude_uris: Vec::new(),
+                lastfm_api_key: key,
+                max_spotify_searches: 15,
+                allow_network_resolve: true,
+            })
+            .await?)
+    }
+
+    pub async fn save_radio_as_playlist(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        track_uris: &[String],
+    ) -> Result<PlaylistSummary, AppError> {
+        let mut created = self.create_playlist(name, description, false).await?;
+        let valid_uris: Vec<&str> = track_uris
+            .iter()
+            .map(|u| u.trim())
+            .filter(|u| u.starts_with("spotify:track:"))
+            .collect();
+        let mut added = 0u32;
+        for chunk in valid_uris.chunks(100) {
+            let resp = self
+                .api
+                .add_playlist_items(&created.id, chunk, None)
+                .await?;
+            created.snapshot_id = resp.snapshot_id;
+            added = added.saturating_add(chunk.len() as u32);
+        }
+        created.track_count = created.track_count.max(added);
+        Ok(created)
+    }
+
+    pub async fn load_listenbrainz_playlist_tracks(
+        &self,
+        identifier_or_mbid: &str,
+        limit: usize,
+    ) -> Result<ResolvedLbPlaylist, AppError> {
+        Ok(self
+            .discovery
+            .resolve_listenbrainz_playlist(identifier_or_mbid, limit, 15)
+            .await?)
+    }
+
+    pub async fn load_home_discovery_mix(
+        &self,
+        allow_network: bool,
+    ) -> Result<Option<HomeDiscoveryMix>, AppError> {
+        self.load_home_discovery_mix_internal(allow_network, None)
+            .await
+    }
+
+    async fn load_home_discovery_mix_internal(
+        &self,
+        allow_network: bool,
+        seed_hint: Option<&str>,
+    ) -> Result<Option<HomeDiscoveryMix>, AppError> {
+        let _guard = self.home_mix_lock.lock().await;
+
+        let mut seed_artist = self
+            .playback
+            .snapshot()
+            .current_track
+            .filter(|t| matches!(t.source, TrackSource::Spotify))
+            .and_then(|t| t.artists.into_iter().next())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        if seed_artist.is_none()
+            && let Ok(history) = self.store.recent_history(10)
+        {
+            for row in history {
+                if let Ok(tr) = serde_json::from_str::<TrackRef>(&row.track_json)
+                    && matches!(tr.source, TrackSource::Spotify)
+                    && let Some(art) = tr.artists.into_iter().next()
+                    && !art.trim().is_empty()
+                {
+                    seed_artist = Some(art.trim().to_owned());
+                    break;
+                }
+            }
+        }
+
+        if seed_artist.is_none()
+            && let Ok(cached_tracks) = self.store.cached_playlist_tracks_sample(10)
+        {
+            for json in cached_tracks {
+                if let Ok(tr) = serde_json::from_str::<TrackRef>(&json)
+                    && matches!(tr.source, TrackSource::Spotify)
+                    && let Some(art) = tr.artists.into_iter().next()
+                    && !art.trim().is_empty()
+                {
+                    seed_artist = Some(art.trim().to_owned());
+                    break;
+                }
+            }
+        }
+
+        if seed_artist.is_none()
+            && let Some(hint) = seed_hint.map(str::trim).filter(|s| !s.is_empty())
+        {
+            seed_artist = Some(hint.to_owned());
+        }
+
+        if seed_artist.is_none()
+            && allow_network
+            && self.auth.status().connected
+            && let Ok(top) = self.api.top_artists(TimeRange::ShortTerm, 5, 0).await
+            && let Some(first) = top.items.into_iter().next()
+            && !first.name.trim().is_empty()
+        {
+            seed_artist = Some(first.name.trim().to_owned());
+        }
+
+        let Some(seed) = seed_artist else {
+            return Ok(None);
+        };
+
+        let (popularity, lastfm_key) = {
+            let s = self.settings.lock();
+            let pop = DiscoveryPopularity::from_key(&s.discovery_popularity);
+            let k = s.lastfm_api_key.trim();
+            (pop, (!k.is_empty()).then(|| k.to_owned()))
+        };
+
+        let mix = if allow_network {
+            self.discovery
+                .build_radio(RadioOptions {
+                    seed: RadioSeed::Artist { name: seed.clone() },
+                    popularity,
+                    limit: 12,
+                    exclude_uris: Vec::new(),
+                    lastfm_api_key: lastfm_key,
+                    max_spotify_searches: 8,
+                    allow_network_resolve: true,
+                })
+                .await?
+        } else {
+            self.discovery
+                .cached_home_mix(&seed, popularity, 12, lastfm_key)
+                .await?
+        };
+
+        Ok(Some(HomeDiscoveryMix {
+            seed_artist: seed,
+            source: mix.source,
+            tracks: mix.tracks.iter().map(TrackRef::from_api_track).collect(),
+            cached_only: !allow_network,
+            quota_limited: mix.quota_limited,
+        }))
+    }
+
+    pub fn list_blocklist(&self) -> Result<Vec<BlocklistEntry>, AppError> {
+        Ok(self.store.list_blocklist()?)
+    }
+
+    pub fn block_track(&self, uri_or_id: &str, display_name: &str) -> Result<(), AppError> {
+        self.store
+            .add_blocklist_entry("track", uri_or_id, display_name)?;
+        self.refresh_stats_now();
+        self.sync_state();
+        Ok(())
+    }
+
+    pub fn block_artist(&self, artist_name: &str) -> Result<(), AppError> {
+        self.store
+            .add_blocklist_entry("artist", artist_name, artist_name)?;
+        self.refresh_stats_now();
+        self.sync_state();
+        Ok(())
+    }
+
+    pub fn unblock_entry(&self, kind: &str, target_key: &str) -> Result<(), AppError> {
+        let _ = self.store.remove_blocklist_entry(kind, target_key)?;
+        self.refresh_stats_now();
+        self.sync_state();
+        Ok(())
+    }
+
+    pub fn clear_blocklist(&self) -> Result<(), AppError> {
+        self.store.clear_blocklist()?;
+        self.refresh_stats_now();
+        self.sync_state();
+        Ok(())
+    }
+
+    pub fn set_jam_companion(&self, enabled: bool) -> JamSessionState {
+        let upcoming = self.playback.queue().upcoming;
+        self.jam.set_companion_enabled(enabled, &upcoming);
+        let snap = self.jam.snapshot(
+            &self.playback.snapshot(),
+            &self.soloist.status(),
+            &self.playback.connect_meta(),
+        );
+        self.autoplay.set_jam_suppressed(snap.is_active());
+        self.sync_state();
+        self.state().jam
+    }
+
+    pub fn set_jam_safe_queue(&self, enabled: bool) -> JamSessionState {
+        self.jam.set_safe_queue_mode(enabled);
+        self.sync_state();
+        self.state().jam
+    }
+
+    pub async fn deactivate_soloist(&self) -> Result<(), AppError> {
+        self.playback.deactivate_soloist().await?;
+        self.sync_state();
+        Ok(())
+    }
+
+    pub async fn add_to_queue(&self, uri: &str) -> Result<(), AppError> {
+        self.playback.add_to_queue(uri).await?;
+        self.jam.record_local_queue();
+        self.sync_state();
+        Ok(())
+    }
+
+    fn refresh_stats_now(&self) {
+        if let Ok(stats) = self.store.stats() {
+            *self.last_stats_refresh.lock() = Instant::now();
+            self.state_tx.send_if_modified(|s| {
+                if s.store_stats != stats {
+                    s.store_stats = stats;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    fn on_manual_play_reset(&self) {
+        self.autoplay.on_manual_playback_start();
+        self.playback.set_autoplay_uris(Vec::new());
+        self.sync_state();
+    }
+
+    fn reconcile_autoplay_queue(&self, upcoming_authoritative: bool) {
+        let cur_uri = self
+            .playback
+            .snapshot()
+            .current_track
+            .map(|t| t.uri);
+        let q = self.playback.queue();
+        let active = self.autoplay.prune_with_upcoming(
+            cur_uri.as_deref(),
+            &q.upcoming,
+            upcoming_authoritative,
+        );
+        self.playback.set_autoplay_uris(active.clone());
+        self.jam.reconcile_queue(
+            cur_uri.as_deref(),
+            &q.upcoming,
+            &q.local_queued_uris,
+            &active,
+        );
+    }
+
+    fn spawn_autoplay_check(self: &Arc<Self>) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            engine.trigger_autoplay_check().await;
+        });
+    }
+
+    pub async fn trigger_autoplay_check(self: &Arc<Self>) -> bool {
+        let snapshot = self.playback.snapshot();
+        let queue = self.playback.queue();
+        let connected = self.auth.status().connected;
+        let (popularity, lastfm_key) = {
+            let s = self.settings.lock();
+            let pop = DiscoveryPopularity::from_key(&s.discovery_popularity);
+            let k = s.lastfm_api_key.trim();
+            (pop, (!k.is_empty()).then(|| k.to_owned()))
+        };
+        let added = self
+            .autoplay
+            .maybe_refill(
+                &self.discovery,
+                &self.playback,
+                &snapshot,
+                &queue.upcoming,
+                connected,
+                popularity,
+                lastfm_key,
+                || self.sync_state(),
+            )
+            .await;
+        self.sync_state();
+        added
     }
 
     pub async fn load_playlist(&self, playlist_id: &str) -> Result<Playlist, AppError> {
@@ -573,11 +1300,10 @@ impl AppEngine {
             self.api.check_following_artists(&artist_ids),
         );
         let artist = artist_res?;
-        let albums = albums_res
+        let albums = propagate_critical_api_err(albums_res)?
             .map(|p| p.items.iter().map(AlbumSummary::from).collect())
             .unwrap_or_default();
-        let following = follow_res
-            .ok()
+        let following = propagate_critical_api_err(follow_res)?
             .and_then(|v| v.into_iter().next())
             .unwrap_or(false);
         let top_tracks = self
@@ -730,11 +1456,43 @@ impl AppEngine {
 
     pub async fn transfer_device(&self, device_id: &str, play: bool) -> Result<(), AppError> {
         self.api.transfer_playback(device_id, play).await?;
-        let is_soloist = self.soloist.device_id().as_deref() == Some(device_id);
+        let soloist_name = self.soloist.status().device_name;
+        let matching_dev = self
+            .state_tx
+            .borrow()
+            .devices
+            .iter()
+            .find(|d| d.id.as_deref() == Some(device_id))
+            .cloned();
+        let is_soloist = self.soloist.device_id().as_deref() == Some(device_id)
+            || matching_dev
+                .as_ref()
+                .is_some_and(|d| d.name.eq_ignore_ascii_case(&soloist_name));
         self.playback.set_explicit_remote_device(!is_soloist);
         self.playback
             .set_preferred_remote_device((!is_soloist).then(|| device_id.to_owned()));
+
+        if is_soloist {
+            self.playback.set_optimistic_soloist_target();
+            if !self.soloist.status().is_active && self.soloist.status().logged_in {
+                let _ = self.soloist.send_command(SoloistCommand::Activate).await;
+            }
+        } else {
+            let dev_name = matching_dev
+                .as_ref()
+                .map(|d| d.name.as_str())
+                .unwrap_or("Connect Device");
+            self.playback
+                .set_optimistic_remote_target(device_id, dev_name);
+        }
+
+        self.state_tx.send_modify(|s| {
+            for dev in &mut s.devices {
+                dev.is_active = dev.id.as_deref() == Some(device_id);
+            }
+        });
         let _ = self.playback.refresh_connect_state().await;
+        self.sync_state();
         Ok(())
     }
 
@@ -759,8 +1517,24 @@ impl AppEngine {
                             if let Some(track) = engine.playback.apply_soloist_event(&session_ev.event) {
                                 let _ = engine.events_tx.send(AppEvent::TrackChanged(track));
                             }
-                            if let SoloistEvent::Error { message } = session_ev.event {
-                                let _ = engine.events_tx.send(AppEvent::Error(message));
+                            if let SoloistEvent::Error { message } = &session_ev.event {
+                                let _ = engine.events_tx.send(AppEvent::Error(message.clone()));
+                            }
+                            let is_relevant = matches!(
+                                session_ev.event,
+                                SoloistEvent::PlaybackState(_)
+                                    | SoloistEvent::TrackChanged { .. }
+                                    | SoloistEvent::PlaybackChanged { .. }
+                                    | SoloistEvent::OptionsChanged { .. }
+                                    | SoloistEvent::QueueChanged { .. }
+                            );
+                            if is_relevant {
+                                let authoritative = matches!(
+                                    session_ev.event,
+                                    SoloistEvent::QueueChanged { .. }
+                                );
+                                engine.reconcile_autoplay_queue(authoritative);
+                                engine.spawn_autoplay_check();
                             }
                             engine.sync_state();
                         }
@@ -835,6 +1609,125 @@ impl AppEngine {
             }));
         }
 
+        // Poll Remote Connect playback & queue when Soloist isn't active
+        {
+            let engine = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                let start = tokio::time::Instant::now() + Duration::from_secs(10);
+                let mut ticker = tokio::time::interval_at(start, Duration::from_secs(10));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut quota_paused_until: Option<Instant> = None;
+                loop {
+                    ticker.tick().await;
+                    if !engine.auth.status().connected {
+                        continue;
+                    }
+                    if quota_paused_until.is_some_and(|until| Instant::now() < until) {
+                        continue;
+                    }
+                    if engine.soloist.status().is_active {
+                        let jam_enabled = engine.jam.is_companion_enabled();
+                        let cur_missing_name = engine
+                            .playback
+                            .snapshot()
+                            .current_track
+                            .as_ref()
+                            .is_some_and(|t| t.name.trim().is_empty());
+                        let q_missing_name = engine
+                            .playback
+                            .queue()
+                            .upcoming
+                            .iter()
+                            .any(|t| t.name.trim().is_empty());
+                        if !cur_missing_name && !q_missing_name && !jam_enabled {
+                            continue;
+                        }
+                        if cur_missing_name || jam_enabled {
+                            match engine.playback.refresh_connect_state().await {
+                                Ok(()) => {}
+                                Err(PlaybackError::SpotifyApi(ApiError::QuotaExceeded { .. })) => {
+                                    quota_paused_until = Some(Instant::now() + Duration::from_secs(600));
+                                    continue;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        match engine.api.queue().await {
+                            Ok(q) => {
+                                engine
+                                    .playback
+                                    .hydrate_from_connect_queue(q.currently_playing.as_ref(), &q.queue);
+                                if jam_enabled {
+                                    let q_tracks: Vec<TrackRef> =
+                                        q.queue.iter().map(TrackRef::from_api_track).collect();
+                                    let snap_cur = engine
+                                        .playback
+                                        .snapshot()
+                                        .current_track
+                                        .map(|t| t.uri);
+                                    let q_state = engine.playback.queue();
+                                    let upcoming_for_jam = if q_tracks.is_empty() {
+                                        q_state.upcoming.as_slice()
+                                    } else {
+                                        q_tracks.as_slice()
+                                    };
+                                    engine.jam.reconcile_queue(
+                                        snap_cur.as_deref(),
+                                        upcoming_for_jam,
+                                        &q_state.local_queued_uris,
+                                        &q_state.autoplay_uris,
+                                    );
+                                }
+                                engine.sync_state();
+                            }
+                            Err(ApiError::QuotaExceeded { .. }) => {
+                                quota_paused_until = Some(Instant::now() + Duration::from_secs(600));
+                            }
+                            Err(_) => {}
+                        }
+                        continue;
+                    }
+                    match engine.playback.refresh_connect_state().await {
+                        Ok(()) => {}
+                        Err(PlaybackError::SpotifyApi(ApiError::QuotaExceeded { .. })) => {
+                            quota_paused_until = Some(Instant::now() + Duration::from_secs(600));
+                            continue;
+                        }
+                        Err(_) => {}
+                    }
+                    if engine.soloist.status().is_active {
+                        continue;
+                    }
+                    match engine.api.queue().await {
+                        Ok(q) => {
+                            let upcoming: Vec<TrackRef> =
+                                q.queue.iter().map(TrackRef::from_api_track).collect();
+                            let cur_uri = engine.playback.snapshot().current_track.map(|t| t.uri);
+                            let active_auto = engine.autoplay.prune_with_upcoming(
+                                cur_uri.as_deref(),
+                                &upcoming,
+                                true,
+                            );
+                            engine.playback.set_remote_upcoming(upcoming.clone(), active_auto.clone());
+                            let local_uris = engine.playback.queue().local_queued_uris;
+                            engine.jam.reconcile_queue(
+                                cur_uri.as_deref(),
+                                &upcoming,
+                                &local_uris,
+                                &active_auto,
+                            );
+                            engine.sync_state();
+                            engine.spawn_autoplay_check();
+                        }
+                        Err(ApiError::QuotaExceeded { .. }) => {
+                            quota_paused_until = Some(Instant::now() + Duration::from_secs(600));
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }));
+        }
+
         *self.tasks.lock() = handles;
     }
 
@@ -844,16 +1737,82 @@ impl AppEngine {
         let playback = self.playback.snapshot();
         let queue = self.playback.queue();
         let settings = self.settings.lock().clone();
-        let store_stats = self.store.stats().unwrap_or_default();
+        let jam = self
+            .jam
+            .snapshot(&playback, &soloist, &self.playback.connect_meta());
+        let autoplay = self.autoplay.set_jam_suppressed(jam.is_active());
+        let maybe_stats = {
+            let mut last = self.last_stats_refresh.lock();
+            if last.elapsed() >= Duration::from_secs(30) {
+                *last = Instant::now();
+                self.store.stats().ok()
+            } else {
+                None
+            }
+        };
 
-        self.state_tx.send_modify(|s| {
-            s.auth = auth;
-            s.soloist = soloist;
-            s.playback = playback;
-            s.queue = queue;
-            s.settings = settings;
-            s.store_stats = store_stats;
+        self.state_tx.send_if_modified(|s| {
+            let mut changed = false;
+            if s.auth != auth {
+                s.auth = auth;
+                changed = true;
+            }
+            if s.soloist != soloist {
+                s.soloist = soloist;
+                changed = true;
+            }
+            if s.playback != playback {
+                s.playback = playback;
+                changed = true;
+            }
+            if s.queue != queue {
+                s.queue = queue;
+                changed = true;
+            }
+            if s.settings != settings {
+                s.settings = settings;
+                changed = true;
+            }
+            if s.autoplay != autoplay {
+                s.autoplay = autoplay;
+                changed = true;
+            }
+            if s.jam != jam {
+                s.jam = jam;
+                changed = true;
+            }
+            if let Some(stats) = maybe_stats
+                && s.store_stats != stats
+            {
+                s.store_stats = stats;
+                changed = true;
+            }
+            changed
         });
+    }
+}
+
+fn propagate_critical_api_err<T>(res: Result<T, ApiError>) -> Result<Option<T>, AppError> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(
+            err @ (ApiError::QuotaExceeded { .. }
+            | ApiError::Forbidden { .. }
+            | ApiError::NotAuthenticated),
+        ) => Err(AppError::Api(err)),
+        Err(_) => Ok(None),
+    }
+}
+
+fn paging_next_offset(offset: u32, items_len: usize, total: u32, has_next: bool) -> Option<u32> {
+    if items_len == 0 {
+        return None;
+    }
+    let next = offset.saturating_add(items_len as u32);
+    if has_next || next < total {
+        Some(next)
+    } else {
+        None
     }
 }
 

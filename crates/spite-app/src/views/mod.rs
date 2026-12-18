@@ -23,7 +23,7 @@ use egui::{
     Align, CentralPanel, Color32, CornerRadius, Frame, Layout, Margin, Panel, Rect, ScrollArea,
     Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
 };
-use spite_core::{AppEvent, PlaybackStatus};
+use spite_core::{AppEvent, JamRole, PlaybackStatus, PlaybackTarget};
 use spite_lyrics::providers::TrackQuery;
 
 use crate::bridge::{Bridge, UiRequest, UiResponse, read_dotenv_client_id};
@@ -68,7 +68,7 @@ impl SpiteApp {
         if state.app.auth.connected {
             state.loading_home = true;
             state.loading_library = true;
-            bridge.send(UiRequest::LoadHome);
+            bridge.send(UiRequest::LoadHome(state.top_tracks_range));
             bridge.send(UiRequest::LoadLibrary);
             bridge.send(UiRequest::RefreshDevices);
             bridge.send(UiRequest::RefreshConnectState);
@@ -92,12 +92,30 @@ impl SpiteApp {
             match resp {
                 UiResponse::StateChanged(next) => {
                     let was_connected = self.state.app.auth.connected;
+                    let was_jam = self.state.app.jam.is_active();
+                    let prev_remote_id = self.state.last_remote_device_id.clone();
+                    let next_remote_id = match &next.playback.target {
+                        PlaybackTarget::RemoteConnect { .. } => next
+                            .devices
+                            .iter()
+                            .find(|d| d.is_active)
+                            .and_then(|d| d.id.clone()),
+                        _ => None,
+                    };
                     self.state.app = *next;
+                    if (!was_jam && self.state.app.jam.is_active())
+                        || (next_remote_id.is_some() && next_remote_id != prev_remote_id)
+                    {
+                        self.state.jam_banner_dismissed = false;
+                    }
+                    if next_remote_id.is_some() {
+                        self.state.last_remote_device_id = next_remote_id;
+                    }
                     if !was_connected && self.state.app.auth.connected {
                         self.state.set_toast("Signed in to Spotify.");
                         self.state.loading_home = true;
                         self.state.loading_library = true;
-                        reqs.push(UiRequest::LoadHome);
+                        reqs.push(UiRequest::LoadHome(self.state.top_tracks_range));
                         reqs.push(UiRequest::LoadLibrary);
                         reqs.push(UiRequest::RefreshDevices);
                         if self.state.route == Route::Setup
@@ -119,26 +137,110 @@ impl SpiteApp {
                     self.state
                         .set_toast("Opened Spotify authorization page in your browser.");
                 }
-                UiResponse::HomeLoaded(dash) => {
+                UiResponse::HomeLoaded { top_range, mut dash } => {
+                    if top_range != self.state.top_tracks_range
+                        && !self.state.home.top_tracks.is_empty()
+                    {
+                        dash.top_tracks = self.state.home.top_tracks.clone();
+                    }
                     self.state.home = dash;
                     self.state.home_loaded = true;
                     self.state.loading_home = false;
                 }
-                UiResponse::TopTracksLoaded(tracks) => {
-                    self.state.home.top_tracks = tracks;
+                UiResponse::TopTracksLoaded { range, tracks } => {
+                    if range == self.state.top_tracks_range {
+                        self.state.home.top_tracks = tracks;
+                    }
+                }
+                UiResponse::HomeMixLoaded(mix) => {
+                    self.state.home.home_mix = mix;
+                    self.state.home_mix_loading = false;
                 }
                 UiResponse::DiscoverLoaded(feed) => {
                     self.state.discover = feed;
                     self.state.discover_loaded = true;
                     self.state.loading_discover = false;
                 }
-                UiResponse::ArtistRadioLoaded(radio) => {
-                    self.state.artist_radio = Some(radio);
-                    self.state.loading_radio = false;
+                UiResponse::RadioMixLoaded { generation, mix } => {
+                    if generation == self.state.radio_generation {
+                        self.state.loading_radio = false;
+                        let uris: Vec<String> = mix.tracks.iter().map(|t| t.uri.clone()).collect();
+                        self.state.radio_mix = Some(mix);
+                        if self.state.radio_auto_play_gen == Some(generation) {
+                            self.state.radio_auto_play_gen = None;
+                            if !uris.is_empty() {
+                                reqs.push(UiRequest::PlayTrackList {
+                                    uris,
+                                    start_index: 0,
+                                });
+                            }
+                        }
+                    }
                 }
-                UiResponse::SearchLoaded(bundle) => {
-                    self.state.search = bundle;
-                    self.state.loading_search = false;
+                UiResponse::ListenBrainzPlaylistLoaded(resolved) => {
+                    self.state.lb_playlist_resolved = Some(resolved);
+                    self.state.lb_playlist_loading = false;
+                }
+                UiResponse::BlocklistLoaded(entries) => {
+                    self.state.blocklist_entries = entries;
+                    self.state.blocklist_loaded = true;
+                }
+                UiResponse::SearchLoaded { query, bundle } => {
+                    if self.state.active_search_query.is_empty()
+                        || query == self.state.active_search_query
+                    {
+                        self.state.search = bundle;
+                        self.state.loading_search = false;
+                    }
+                }
+                UiResponse::SearchMoreLoaded {
+                    query,
+                    kind,
+                    bundle,
+                } => {
+                    self.state.loading_more = false;
+                    if query == self.state.search.query {
+                        use spite_api::SearchType;
+                        match kind {
+                            SearchType::Track => {
+                                for tr in bundle.tracks {
+                                    if !self.state.search.tracks.iter().any(|t| t.uri == tr.uri) {
+                                        self.state.search.tracks.push(tr);
+                                    }
+                                }
+                                self.state.search.tracks_total = bundle.tracks_total;
+                                self.state.search.tracks_next_offset = bundle.tracks_next_offset;
+                            }
+                            SearchType::Album => {
+                                for alb in bundle.albums {
+                                    if !self.state.search.albums.iter().any(|a| a.id == alb.id) {
+                                        self.state.search.albums.push(alb);
+                                    }
+                                }
+                                self.state.search.albums_total = bundle.albums_total;
+                                self.state.search.albums_next_offset = bundle.albums_next_offset;
+                            }
+                            SearchType::Artist => {
+                                for art in bundle.artists {
+                                    if !self.state.search.artists.iter().any(|a| a.id == art.id) {
+                                        self.state.search.artists.push(art);
+                                    }
+                                }
+                                self.state.search.artists_total = bundle.artists_total;
+                                self.state.search.artists_next_offset = bundle.artists_next_offset;
+                            }
+                            SearchType::Playlist => {
+                                for pl in bundle.playlists {
+                                    if !self.state.search.playlists.iter().any(|p| p.id == pl.id) {
+                                        self.state.search.playlists.push(pl);
+                                    }
+                                }
+                                self.state.search.playlists_total = bundle.playlists_total;
+                                self.state.search.playlists_next_offset =
+                                    bundle.playlists_next_offset;
+                            }
+                        }
+                    }
                 }
                 UiResponse::LibraryLoaded(lib) => {
                     for tr in &lib.saved_tracks {
@@ -150,9 +252,72 @@ impl SpiteApp {
                     self.state.library_loaded = true;
                     self.state.loading_library = false;
                 }
-                UiResponse::PlaylistLoaded(pl) => {
-                    self.state.playlist_detail = Some(*pl);
+                UiResponse::PlaylistLoaded {
+                    playlist,
+                    following,
+                } => {
+                    self.state.playlist_detail = Some(*playlist);
+                    self.state.playlist_following = Some(following);
                     self.state.loading_detail = false;
+                    self.state.loading_more = false;
+                }
+                UiResponse::PlaylistMoreLoaded { id, page } => {
+                    self.state.loading_more = false;
+                    if let Some(ref mut pl) = self.state.playlist_detail
+                        && pl.id == id
+                        && let Some(ref mut existing) = pl.items
+                    {
+                        existing.items.extend(page.items);
+                        existing.total = page.total;
+                        existing.next = page.next;
+                        existing.offset = page.offset;
+                        existing.limit = page.limit;
+                    }
+                }
+                UiResponse::SavedTracksMoreLoaded(page) => {
+                    self.state.loading_more = false;
+                    for tr in page.items {
+                        if !tr.id.is_empty() {
+                            self.state.saved_track_ids.insert(tr.id.clone());
+                        }
+                        if !self.state.library.saved_tracks.iter().any(|t| t.uri == tr.uri) {
+                            self.state.library.saved_tracks.push(tr);
+                        }
+                    }
+                    self.state.library.saved_tracks_total = page.total;
+                }
+                UiResponse::SavedAlbumsMoreLoaded(page) => {
+                    self.state.loading_more = false;
+                    for alb in page.items {
+                        if !self.state.library.saved_albums.iter().any(|a| a.id == alb.id) {
+                            self.state.library.saved_albums.push(alb);
+                        }
+                    }
+                    self.state.library.saved_albums_total = page.total;
+                }
+                UiResponse::PlaylistsMoreLoaded(page) => {
+                    self.state.loading_more = false;
+                    for pl in page.items {
+                        if !self.state.library.playlists.iter().any(|p| p.id == pl.id) {
+                            self.state.library.playlists.push(pl);
+                        }
+                    }
+                    self.state.library.playlists_total = page.total;
+                }
+                UiResponse::FollowedArtistsMoreLoaded { items, next_after } => {
+                    self.state.loading_more = false;
+                    for art in items {
+                        if !self
+                            .state
+                            .library
+                            .followed_artists
+                            .iter()
+                            .any(|a| a.id == art.id)
+                        {
+                            self.state.library.followed_artists.push(art);
+                        }
+                    }
+                    self.state.library.artists_next_after = next_after;
                 }
                 UiResponse::AlbumLoaded { album, saved } => {
                     self.state.album_detail = Some(*album);
@@ -166,6 +331,11 @@ impl SpiteApp {
                 UiResponse::QueueLoaded(q) => {
                     self.state.connect_queue = Some(*q);
                     self.state.loading_queue = false;
+                }
+                UiResponse::HistoryLoaded(entries) => {
+                    self.state.listening_history = entries;
+                    self.state.history_loaded = true;
+                    self.state.loading_history = false;
                 }
                 UiResponse::DevicesLoaded(devs) => {
                     self.state.app.devices = devs;
@@ -191,6 +361,22 @@ impl SpiteApp {
                     {
                         reqs.push(UiRequest::LoadPlaylist(playlist_id));
                     }
+                }
+                UiResponse::PlaylistFollowToggled { id, following } => {
+                    if self
+                        .state
+                        .playlist_detail
+                        .as_ref()
+                        .is_some_and(|p| p.id == id)
+                    {
+                        self.state.playlist_following = Some(following);
+                    }
+                    reqs.push(UiRequest::LoadLibrary);
+                    self.state.set_toast(if following {
+                        "Followed playlist."
+                    } else {
+                        "Removed playlist from library."
+                    });
                 }
                 UiResponse::TrackSaveToggled { id, saved } => {
                     if saved {
@@ -235,10 +421,14 @@ impl SpiteApp {
                     self.state.loading_home = false;
                     self.state.loading_discover = false;
                     self.state.loading_radio = false;
+                    self.state.home_mix_loading = false;
+                    self.state.lb_playlist_loading = false;
                     self.state.loading_search = false;
                     self.state.loading_library = false;
                     self.state.loading_detail = false;
                     self.state.loading_queue = false;
+                    self.state.loading_history = false;
+                    self.state.loading_more = false;
                     self.state.set_error(err);
                 }
             }
@@ -268,7 +458,7 @@ impl SpiteApp {
             Route::Home => {
                 if !self.state.home_loaded && !self.state.loading_home {
                     self.state.loading_home = true;
-                    reqs.push(UiRequest::LoadHome);
+                    reqs.push(UiRequest::LoadHome(self.state.top_tracks_range));
                 }
             }
             Route::Discover => {
@@ -586,6 +776,25 @@ impl SpiteApp {
                                     .show(ui, |ui| {
                                         ui.spacing_mut().item_spacing.y = 4.0;
                                         for pl in &playlists {
+                                            let already_in = self
+                                                .state
+                                                .playlist_detail
+                                                .as_ref()
+                                                .is_some_and(|detail| {
+                                                    detail.id == pl.id
+                                                        && detail
+                                                            .item_list()
+                                                            .iter()
+                                                            .filter_map(|i| i.track())
+                                                            .any(|t| t.uri == track_uri)
+                                                });
+                                            let confirming_dup = self
+                                                .state
+                                                .duplicate_add_confirm
+                                                .as_ref()
+                                                .is_some_and(|(pid, uri)| {
+                                                    pid == &pl.id && uri == &track_uri
+                                                });
                                             let row_w = ui.available_width();
                                             let (rect, resp) = ui.allocate_exact_size(
                                                 vec2(row_w, 46.0),
@@ -623,7 +832,15 @@ impl SpiteApp {
                                                     Color32::WHITE,
                                                 );
                                                 let text_x = cover_rect.right() + 10.0;
-                                                let text_w = (rect.right() - text_x - 30.0).max(60.0);
+                                                let right_badge_w = if confirming_dup {
+                                                    96.0
+                                                } else if already_in {
+                                                    116.0
+                                                } else {
+                                                    30.0
+                                                };
+                                                let text_w =
+                                                    (rect.right() - text_x - right_badge_w).max(60.0);
                                                 let t_gal = widgets::truncate_to_width(
                                                     p,
                                                     &pl.name,
@@ -647,7 +864,23 @@ impl SpiteApp {
                                                     s_gal,
                                                     theme::text_dim(),
                                                 );
-                                                if hv > 0.05 {
+                                                if confirming_dup {
+                                                    p.text(
+                                                        pos2(rect.right() - 10.0, rect.center().y),
+                                                        egui::Align2::RIGHT_CENTER,
+                                                        "Add Anyway?",
+                                                        fonts::semibold(11.5),
+                                                        theme::accent_fg(accent),
+                                                    );
+                                                } else if already_in {
+                                                    p.text(
+                                                        pos2(rect.right() - 10.0, rect.center().y),
+                                                        egui::Align2::RIGHT_CENTER,
+                                                        "Already in playlist",
+                                                        fonts::regular(11.0),
+                                                        theme::text_faint(),
+                                                    );
+                                                } else if hv > 0.05 {
                                                     p.text(
                                                         pos2(rect.right() - 14.0, rect.center().y),
                                                         egui::Align2::CENTER_CENTER,
@@ -661,11 +894,16 @@ impl SpiteApp {
                                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                             }
                                             if resp.clicked() {
-                                                reqs.push(UiRequest::AddToPlaylist {
-                                                    playlist_id: pl.id.clone(),
-                                                    track_uri: track_uri.clone(),
-                                                });
-                                                close = true;
+                                                if already_in && !confirming_dup {
+                                                    self.state.duplicate_add_confirm =
+                                                        Some((pl.id.clone(), track_uri.clone()));
+                                                } else {
+                                                    reqs.push(UiRequest::AddToPlaylist {
+                                                        playlist_id: pl.id.clone(),
+                                                        track_uri: track_uri.clone(),
+                                                    });
+                                                    close = true;
+                                                }
                                             }
                                         }
                                     });
@@ -685,6 +923,7 @@ impl SpiteApp {
             ctx.data_mut(|d| d.insert_temp(last_h_id, area_resp.response.rect.height().max(180.0)));
             if close {
                 self.state.add_to_playlist_uri = None;
+                self.state.duplicate_add_confirm = None;
             }
         }
     }
@@ -725,6 +964,7 @@ impl eframe::App for SpiteApp {
             self.apply_qa_overrides();
         }
         self.sync_current_track(&ctx, &mut reqs);
+        self.tick_sleep_timer(&ctx, now, &mut reqs);
 
         for action in titlebar::drain_media_actions() {
             match action {
@@ -741,16 +981,8 @@ impl eframe::App for SpiteApp {
                 }
                 titlebar::MediaAction::Next => reqs.push(UiRequest::Next),
                 titlebar::MediaAction::Prev => reqs.push(UiRequest::Prev),
-                titlebar::MediaAction::NavBack => {
-                    if !self.state.mini_player && self.state.go_back() {
-                        self.sync_route_load(&mut reqs);
-                    }
-                }
-                titlebar::MediaAction::NavForward => {
-                    if !self.state.mini_player && self.state.go_forward() {
-                        self.sync_route_load(&mut reqs);
-                    }
-                }
+                titlebar::MediaAction::NavBack => self.try_nav_back(now, &mut reqs),
+                titlebar::MediaAction::NavForward => self.try_nav_forward(now, &mut reqs),
             }
         }
 
@@ -832,6 +1064,8 @@ impl eframe::App for SpiteApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.state.context_menu.is_some() {
                 self.state.context_menu = None;
+            } else if self.state.sleep_menu_open {
+                self.state.sleep_menu_open = false;
             } else if self.state.command_palette_open {
                 self.state.command_palette_open = false;
             } else if self.state.settings_overlay_open {
@@ -845,6 +1079,7 @@ impl eframe::App for SpiteApp {
             {
                 self.state.create_playlist_open = false;
                 self.state.add_to_playlist_uri = None;
+                self.state.duplicate_add_confirm = None;
                 self.state.edit_playlist_open = false;
             } else if self.state.now_playing_open {
                 self.state.now_playing_open = false;
@@ -865,6 +1100,21 @@ impl eframe::App for SpiteApp {
                 self.state.now_playing_open = !self.state.now_playing_open;
                 if self.state.now_playing_open {
                     self.state.np_opened_at = now;
+                }
+            }
+            if ctx.input(|i| {
+                !i.modifiers.command
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::M)
+            }) {
+                let vol = self.state.app.playback.volume;
+                if vol > 0 {
+                    self.state.volume_muted_restore = Some(vol);
+                    reqs.push(UiRequest::SetVolume(0));
+                } else {
+                    let restore = self.state.volume_muted_restore.take().unwrap_or(75);
+                    reqs.push(UiRequest::SetVolume(restore));
                 }
             }
             if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
@@ -891,8 +1141,10 @@ impl eframe::App for SpiteApp {
                 (i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight))
                     || i.pointer.button_clicked(egui::PointerButton::Extra2)
             });
-            if (nav_back && self.state.go_back()) || (nav_fwd && self.state.go_forward()) {
-                self.sync_route_load(&mut reqs);
+            if nav_back {
+                self.try_nav_back(now, &mut reqs);
+            } else if nav_fwd {
+                self.try_nav_forward(now, &mut reqs);
             }
         }
 
@@ -1044,18 +1296,25 @@ impl eframe::App for SpiteApp {
             CentralPanel::default()
                 .frame(Frame::NONE)
                 .show(ui, |ui| {
-                    let scroll_out = ScrollArea::vertical()
+                    if show_shell && self.state.route != Route::Setup {
+                        draw_jam_connect_banner(ui, &mut self.state, accent, &mut reqs);
+                    }
+                    let mut scroll_area = ScrollArea::vertical()
                         .id_salt("main_content_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            Frame::NONE
-                                .inner_margin(Margin {
-                                    left: 26,
-                                    right: 26,
-                                    top: 10,
-                                    bottom: 24,
-                                })
-                                .show(ui, |ui| match &self.state.route.clone() {
+                        .auto_shrink([false, false]);
+                    #[cfg(debug_assertions)]
+                    if let Some(y) = self.qa.scroll_y {
+                        scroll_area = scroll_area.vertical_scroll_offset(y);
+                    }
+                    let scroll_out = scroll_area.show(ui, |ui| {
+                        Frame::NONE
+                            .inner_margin(Margin {
+                                left: 22,
+                                right: 22,
+                                top: 6,
+                                bottom: 18,
+                            })
+                            .show(ui, |ui| match &self.state.route.clone() {
                                     Route::Setup => setup::draw(
                                         ui,
                                         &mut self.state,
@@ -1124,7 +1383,7 @@ impl eframe::App for SpiteApp {
                                         &mut reqs,
                                     ),
                                 });
-                            ui.add_space(28.0);
+                            ui.add_space(18.0);
                         });
                     self.state.page_scrolled = scroll_out.state.clamped_offset().y;
                 });
@@ -1157,24 +1416,61 @@ impl eframe::App for SpiteApp {
             // Even when modals/drawers aren't drawn on mini player, titlebar handled above
         }
 
-        if !self.state.mini_player && !self.state.now_playing_open {
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if !minimized && !self.state.mini_player && !self.state.now_playing_open {
             let (_, _, is_playing) = self.state.playback_progress();
             let high_rate = self.bg.is_crossfading()
                 || (self.state.drawer_open
                     && self.state.drawer_tab == DrawerTab::Lyrics
-                    && is_playing)
-                || (p.app.page_bg == preset::PageBg::Same
-                    && self.state.app.settings.bg_speed > 0.0
-                    && p.background.speed > 0.0);
+                    && is_playing);
+            let animated_bg = p.app.page_bg == preset::PageBg::Same
+                && self.state.app.settings.bg_speed > 0.0
+                && p.background.speed > 0.0;
             if high_rate {
                 ctx.request_repaint_after(Duration::from_millis(33));
+            } else if animated_bg {
+                ctx.request_repaint_after(Duration::from_millis(if is_playing { 33 } else { 120 }));
             } else if is_playing {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
         }
 
+        let safe_queue = self.state.is_jam_safe_queue();
         for req in reqs {
-            self.bridge.send(req);
+            let forwarded = if safe_queue {
+                match req {
+                    UiRequest::PlayUri(uri) => {
+                        self.state.set_toast("Queued track safely for Jam.");
+                        Some(UiRequest::AddToQueue(uri))
+                    }
+                    UiRequest::PlayTrackList { uris, start_index } => {
+                        if let Some(uri) = uris.get(start_index).cloned() {
+                            self.state.set_toast("Queued track safely for Jam.");
+                            Some(UiRequest::AddToQueue(uri))
+                        } else {
+                            None
+                        }
+                    }
+                    UiRequest::PlayContext {
+                        fallback_track_uri, ..
+                    } => {
+                        if let Some(uri) = fallback_track_uri {
+                            self.state.set_toast("Queued track safely for Jam.");
+                            Some(UiRequest::AddToQueue(uri))
+                        } else {
+                            self.state
+                                .set_toast("Safe Jam mode blocked interrupting the Jam session.");
+                            None
+                        }
+                    }
+                    other => Some(other),
+                }
+            } else {
+                Some(req)
+            };
+            if let Some(r) = forwarded {
+                self.bridge.send(r);
+            }
         }
         #[cfg(debug_assertions)]
         self.tick_qa_ack(&ctx);
@@ -1195,7 +1491,9 @@ struct QaDriver {
     theme_override: Option<String>,
     appearance_override: Option<String>,
     bar_mode_override: Option<String>,
+    jam_mode_override: Option<String>,
     seed_demo_active: bool,
+    scroll_y: Option<f32>,
 }
 
 #[cfg(debug_assertions)]
@@ -1210,7 +1508,9 @@ impl QaDriver {
             theme_override: None,
             appearance_override: None,
             bar_mode_override: None,
+            jam_mode_override: None,
             seed_demo_active: false,
+            scroll_y: None,
         }
     }
 }
@@ -1246,6 +1546,7 @@ impl SpiteApp {
                 }
                 _ if token.starts_with("route:") => {
                     let arg = &token["route:".len()..];
+                    self.qa.scroll_y = None;
                     self.state.create_playlist_open = false;
                     self.state.add_to_playlist_uri = None;
                     self.state.settings_overlay_open = false;
@@ -1346,6 +1647,13 @@ impl SpiteApp {
                         self.state.drawer_tab = DrawerTab::Queue;
                         self.state.drawer_open = true;
                     }
+                    "history" => {
+                        self.state.drawer_tab = DrawerTab::History;
+                        self.state.drawer_open = true;
+                        if self.state.listening_history.is_empty() {
+                            self.qa_seed_demo();
+                        }
+                    }
                     "none" => {
                         self.state.drawer_open = false;
                     }
@@ -1384,6 +1692,14 @@ impl SpiteApp {
                     let mode = token["bar_mode:".len()..].to_owned();
                     self.qa.bar_mode_override = Some(mode);
                 }
+                _ if token.starts_with("jam:") => {
+                    let mode = token["jam:".len()..].to_owned();
+                    self.qa.jam_mode_override = Some(mode);
+                }
+                _ if token.starts_with("scroll:") => {
+                    let y = token["scroll:".len()..].parse::<f32>().ok();
+                    self.qa.scroll_y = y;
+                }
                 _ => {}
             }
         }
@@ -1407,6 +1723,153 @@ impl SpiteApp {
         if self.qa.seed_demo_active {
             self.qa_seed_demo();
         }
+        if let Some(mode) = self.qa.jam_mode_override.clone() {
+            self.apply_qa_jam_mode(&mode);
+        }
+    }
+
+    fn apply_qa_jam_mode(&mut self, mode: &str) {
+        use spite_api::ConnectDisallows;
+        use spite_core::{AutoplayStatus, JamSessionState, TrackRef, TrackSource};
+
+        let ensure_qa_devices = |devs: &mut Vec<spite_api::ConnectDevice>| {
+            if !devs.iter().any(|d| d.id.as_deref() == Some("qa-dev-soloist")) {
+                *devs = Self::qa_demo_devices();
+            }
+        };
+
+        let set_active_dev = |devs: &mut Vec<spite_api::ConnectDevice>, target_name: &str| {
+            for d in devs {
+                d.is_active = d.name.eq_ignore_ascii_case(target_name);
+            }
+        };
+
+        let make_q_track = |id: &str, name: &str, artist: &str, album: &str, dur_ms: u32| TrackRef {
+            id: id.into(),
+            uri: format!("spotify:track:{id}"),
+            name: name.into(),
+            artists: vec![artist.into()],
+            artist_ids: vec![format!("qa-art-{id}")],
+            album_id: format!("qa-alb-{id}"),
+            album_name: album.into(),
+            cover_url: String::new(),
+            duration_ms: dur_ms,
+            explicit: false,
+            source: TrackSource::Spotify,
+        };
+
+        match mode {
+            "host" => {
+                ensure_qa_devices(&mut self.state.app.devices);
+                self.state.app.soloist.state = spite_soloist::SoloistState::Ready;
+                self.state.app.soloist.installed = true;
+                self.state.app.soloist.logged_in = true;
+                self.state.app.soloist.is_active = true;
+                self.state.app.soloist.device_name = "spitefy".into();
+                self.state.app.playback.target = PlaybackTarget::Soloist;
+                self.state.app.playback.context_uri = Some("spotify:playlist:qa-pl-1".into());
+                set_active_dev(&mut self.state.app.devices, "spitefy");
+                self.state.app.autoplay.status = AutoplayStatus::JamPaused;
+                let you_tr = make_q_track(
+                    "qa-q-man-1",
+                    "Chlorine",
+                    "Twenty One Pilots",
+                    "Trench",
+                    324_000,
+                );
+                let jam_tr = make_q_track(
+                    "qa-q-jam-ext",
+                    "Breathe Deeper",
+                    "Tame Impala",
+                    "The Slow Rush",
+                    372_000,
+                );
+                let jam_uri = jam_tr.uri.clone();
+                let you_uri = you_tr.uri.clone();
+                self.state.app.queue.upcoming = vec![you_tr, jam_tr];
+                self.state.app.queue.local_queued_uris = vec![you_uri];
+                self.state.app.queue.autoplay_uris.clear();
+                self.state.jam_banner_dismissed = false;
+                self.state.app.jam = JamSessionState {
+                    companion_enabled: true,
+                    safe_queue_mode: true,
+                    role: JamRole::HostOutput,
+                    output_device_name: "spitefy".into(),
+                    output_device_kind: "Computer".into(),
+                    output_is_soloist: true,
+                    is_private_session: false,
+                    is_restricted_device: false,
+                    smart_shuffle: false,
+                    disallows: ConnectDisallows::default(),
+                    external_queued_uris: vec![jam_uri],
+                    local_queued_count: 1,
+                    status_note: None,
+                };
+            }
+            "guest" => {
+                ensure_qa_devices(&mut self.state.app.devices);
+                self.state.app.soloist.state = spite_soloist::SoloistState::Ready;
+                self.state.app.soloist.installed = true;
+                self.state.app.soloist.logged_in = true;
+                self.state.app.soloist.is_active = false;
+                self.state.app.soloist.device_name = "spitefy".into();
+                self.state.app.playback.target = PlaybackTarget::RemoteConnect {
+                    device_id: "qa-dev-speaker".into(),
+                    device_name: "Living Room Speaker".into(),
+                };
+                self.state.app.playback.context_uri = Some("spotify:playlist:qa-pl-1".into());
+                set_active_dev(&mut self.state.app.devices, "Living Room Speaker");
+                self.state.app.autoplay.status = AutoplayStatus::JamPaused;
+                self.state.jam_banner_dismissed = false;
+                self.state.app.jam = JamSessionState {
+                    companion_enabled: true,
+                    safe_queue_mode: true,
+                    role: JamRole::Participant,
+                    output_device_name: "Living Room Speaker".into(),
+                    output_device_kind: "Speaker".into(),
+                    output_is_soloist: false,
+                    is_private_session: false,
+                    is_restricted_device: false,
+                    smart_shuffle: true,
+                    disallows: ConnectDisallows {
+                        pausing: true,
+                        resuming: true,
+                        seeking: true,
+                        skipping_prev: true,
+                        toggling_shuffle: true,
+                        ..ConnectDisallows::default()
+                    },
+                    external_queued_uris: vec!["spotify:track:qa-q-jam-ext".into()],
+                    local_queued_count: 2,
+                    status_note: Some("Playback locked by Jam host".into()),
+                };
+            }
+            "remote" => {
+                ensure_qa_devices(&mut self.state.app.devices);
+                self.state.app.soloist.state = spite_soloist::SoloistState::Ready;
+                self.state.app.soloist.installed = true;
+                self.state.app.soloist.logged_in = true;
+                self.state.app.soloist.is_active = false;
+                self.state.app.soloist.device_name = "spitefy".into();
+                self.state.app.playback.target = PlaybackTarget::RemoteConnect {
+                    device_id: "qa-dev-speaker".into(),
+                    device_name: "Living Room Speaker".into(),
+                };
+                set_active_dev(&mut self.state.app.devices, "Living Room Speaker");
+                self.state.app.autoplay.status = AutoplayStatus::Idle;
+                self.state.jam_banner_dismissed = false;
+                self.state.app.jam = JamSessionState::default();
+            }
+            "off" => {
+                ensure_qa_devices(&mut self.state.app.devices);
+                self.state.app.soloist.is_active = true;
+                self.state.app.playback.target = PlaybackTarget::Soloist;
+                set_active_dev(&mut self.state.app.devices, "spitefy");
+                self.state.app.autoplay.status = AutoplayStatus::Idle;
+                self.state.app.jam = JamSessionState::default();
+            }
+            _ => {}
+        }
     }
 
     fn tick_qa_ack(&mut self, ctx: &egui::Context) {
@@ -1425,10 +1888,43 @@ impl SpiteApp {
     }
 
     fn qa_seed_demo(&mut self) {
-        use spite_core::{PlaylistSummary, TrackRef, TrackSource};
+        use spite_core::{
+            AlbumSummary, ArtistSummary, AutoplayState, AutoplayStatus, HomeDiscoveryMix,
+            PlaylistSummary, TrackRef, TrackSource,
+        };
+        use spite_discovery::{
+            CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, RadioSeed, RadioSource,
+            SimilarArtist,
+        };
         use spite_lyrics::{LyricLine, Lyrics, LyricsProvider, SyncKind};
+        use spite_store::BlocklistEntry;
 
-        if self.state.app.playback.current_track.is_none() {
+        self.state.app.auth.connected = true;
+        self.state.home_loaded = true;
+        self.state.discover_loaded = true;
+
+        let make_track = |id: &str, name: &str, artist: &str, album: &str, dur_ms: u32| TrackRef {
+            id: id.into(),
+            uri: format!("spotify:track:{id}"),
+            name: name.into(),
+            artists: vec![artist.into()],
+            artist_ids: vec![format!("qa-art-{}", id)],
+            album_id: format!("qa-alb-{}", id),
+            album_name: album.into(),
+            cover_url: String::new(),
+            duration_ms: dur_ms,
+            explicit: false,
+            source: TrackSource::Spotify,
+        };
+
+        if self
+            .state
+            .app
+            .playback
+            .current_track
+            .as_ref()
+            .is_none_or(|t| t.name.trim().is_empty())
+        {
             let demo_uri = "spotify:track:2EqlS6tkEnglzr7tkKAAYD".to_owned();
             self.state.app.playback.current_track = Some(TrackRef {
                 id: "2EqlS6tkEnglzr7tkKAAYD".into(),
@@ -1522,6 +2018,329 @@ impl SpiteApp {
             ];
             self.state.library_loaded = true;
             self.state.loading_library = false;
+        }
+        if self.state.listening_history.is_empty()
+            && let Some(tr) = self.state.app.playback.current_track.clone()
+        {
+            self.state.listening_history = vec![spite_core::HistoryEntry {
+                track: tr,
+                context_uri: Some("spotify:playlist:qa-pl-1".into()),
+                played_at: 1_700_000_000,
+            }];
+            self.state.history_loaded = true;
+        }
+
+        if self.state.home.quick_playlists.is_empty() {
+            self.state.home.quick_playlists = self.state.library.playlists.clone();
+        }
+        if self.state.home.recently_played.is_empty() {
+            self.state.home.recently_played = vec![
+                make_track("qa-rec-1", "Shy Away", "Twenty One Pilots", "Scaled And Icy", 175_000),
+                make_track("qa-rec-2", "After Hours", "The Weeknd", "After Hours", 361_000),
+                make_track("qa-rec-3", "Instant Crush", "Daft Punk", "Random Access Memories", 337_000),
+                make_track("qa-rec-4", "Midnight City", "M83", "Hurry Up, We're Dreaming", 243_000),
+                make_track("qa-rec-5", "Let It Happen", "Tame Impala", "Currents", 467_000),
+                make_track("qa-rec-6", "Veridis Quo", "Daft Punk", "Discovery", 345_000),
+            ];
+        }
+        if self.state.home.top_tracks.is_empty() {
+            self.state.home.top_tracks = vec![
+                make_track("qa-top-1", "Jumpsuit", "Twenty One Pilots", "Trench", 238_000),
+                make_track("qa-top-2", "The Less I Know The Better", "Tame Impala", "Currents", 216_000),
+                make_track("qa-top-3", "Digital Love", "Daft Punk", "Discovery", 301_000),
+                make_track("qa-top-4", "Blinding Lights", "The Weeknd", "After Hours", 200_000),
+            ];
+        }
+        if self.state.home.home_mix.is_none() {
+            self.state.home.home_mix = Some(HomeDiscoveryMix {
+                seed_artist: "Twenty One Pilots".into(),
+                source: RadioSource::Hybrid,
+                tracks: vec![
+                    make_track("qa-mix-1", "Borderline", "Tame Impala", "The Slow Rush", 237_000),
+                    make_track("qa-mix-2", "1901", "Phoenix", "Wolfgang Amadeus Phoenix", 193_000),
+                    make_track("qa-mix-3", "Helena Beat", "Foster The People", "Torches", 276_000),
+                    make_track("qa-mix-4", "Do I Wanna Know?", "Arctic Monkeys", "AM", 272_000),
+                    make_track("qa-mix-5", "Wait", "M83", "Hurry Up, We're Dreaming", 343_000),
+                    make_track("qa-mix-6", "Touch", "Daft Punk", "Random Access Memories", 498_000),
+                    make_track("qa-mix-7", "Time to Pretend", "MGMT", "Oracular Spectacular", 261_000),
+                    make_track("qa-mix-8", "Lisztomania", "Phoenix", "Wolfgang Amadeus Phoenix", 241_000),
+                ],
+                cached_only: true,
+                quota_limited: false,
+            });
+        }
+        if self.state.home.saved_albums.is_empty() {
+            self.state.home.saved_albums = vec![
+                AlbumSummary {
+                    id: "qa-alb-1".into(),
+                    uri: "spotify:album:qa-alb-1".into(),
+                    name: "Trench".into(),
+                    artists: vec!["Twenty One Pilots".into()],
+                    release_date: "2018-10-05".into(),
+                    cover_url: String::new(),
+                    total_tracks: 14,
+                },
+                AlbumSummary {
+                    id: "qa-alb-2".into(),
+                    uri: "spotify:album:qa-alb-2".into(),
+                    name: "Currents".into(),
+                    artists: vec!["Tame Impala".into()],
+                    release_date: "2015-07-17".into(),
+                    cover_url: String::new(),
+                    total_tracks: 13,
+                },
+            ];
+        }
+        if self.state.home.top_artists.is_empty() {
+            self.state.home.top_artists = vec![
+                ArtistSummary {
+                    id: "qa-art-1".into(),
+                    uri: "spotify:artist:qa-art-1".into(),
+                    name: "Twenty One Pilots".into(),
+                    image_url: String::new(),
+                    genres: vec!["alt rock".into()],
+                },
+                ArtistSummary {
+                    id: "qa-art-2".into(),
+                    uri: "spotify:artist:qa-art-2".into(),
+                    name: "Tame Impala".into(),
+                    image_url: String::new(),
+                    genres: vec!["psychedelic pop".into()],
+                },
+            ];
+        }
+        let needs_demo_queue = self.state.app.queue.upcoming.is_empty()
+            || self
+                .state
+                .app
+                .queue
+                .upcoming
+                .iter()
+                .any(|t| t.name.trim().is_empty())
+            || self.state.app.queue.autoplay_uris.is_empty();
+        if needs_demo_queue {
+            let man = make_track("qa-q-man-1", "Chlorine", "Twenty One Pilots", "Trench", 324_000);
+            let auto1 = make_track("qa-q-auto-1", "The Less I Know The Better", "Tame Impala", "Currents", 216_000);
+            let auto2 = make_track("qa-q-auto-2", "Midnight City", "M83", "Hurry Up, We're Dreaming", 243_000);
+            let a1_uri = auto1.uri.clone();
+            let a2_uri = auto2.uri.clone();
+            self.state.connect_queue = None;
+            self.state.app.queue.upcoming = vec![man, auto1, auto2];
+            self.state.app.queue.autoplay_uris = vec![a1_uri, a2_uri];
+            self.state.app.settings.autoplay_enabled = true;
+            self.state.app.autoplay = AutoplayState {
+                enabled: true,
+                status: AutoplayStatus::Idle,
+                queued_count: 2,
+                last_seed: Some("Twenty One Pilots".into()),
+                last_error: None,
+            };
+        }
+        if self.state.radio_seed_artist.is_empty() {
+            self.state.radio_seed_artist = "Twenty One Pilots".into();
+        }
+        if self.state.radio_mix.is_none() {
+            let make_api_track = |id: &str, name: &str, artist: &str, album: &str, dur_ms: u32| {
+                spite_api::Track {
+                    id: id.into(),
+                    uri: format!("spotify:track:{id}"),
+                    name: name.into(),
+                    duration_ms: dur_ms,
+                    artists: vec![spite_api::SimpleArtist {
+                        id: format!("qa-art-{id}"),
+                        uri: format!("spotify:artist:qa-art-{id}"),
+                        name: artist.into(),
+                    }],
+                    album: spite_api::SimpleAlbum {
+                        id: format!("qa-alb-{id}"),
+                        uri: format!("spotify:album:qa-alb-{id}"),
+                        name: album.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            };
+            self.state.radio_mix = Some(RadioMixResult {
+                seed: RadioSeed::Artist {
+                    name: "Twenty One Pilots".into(),
+                },
+                popularity: DiscoveryPopularity::Balanced,
+                source: RadioSource::Hybrid,
+                similar_artists: vec![
+                    SimilarArtist {
+                        mbid: "mbid-1".into(),
+                        name: "Foster The People".into(),
+                        total_listen_count: 900_000,
+                    },
+                    SimilarArtist {
+                        mbid: "mbid-2".into(),
+                        name: "Cage The Elephant".into(),
+                        total_listen_count: 750_000,
+                    },
+                    SimilarArtist {
+                        mbid: "mbid-3".into(),
+                        name: "AJR".into(),
+                        total_listen_count: 620_000,
+                    },
+                ],
+                tracks: vec![
+                    make_api_track("qa-rad-1", "Pumped Up Kicks", "Foster The People", "Torches", 239_000),
+                    make_api_track("qa-rad-2", "Ain't No Rest for the Wicked", "Cage The Elephant", "Cage The Elephant", 175_000),
+                    make_api_track("qa-rad-3", "Cigarette Daydreams", "Cage The Elephant", "Melophobia", 208_000),
+                    make_api_track("qa-rad-4", "Sit Next to Me", "Foster The People", "Sacred Hearts Club", 243_000),
+                ],
+                quota_limited: false,
+            });
+        }
+        if self.state.discover.created_for_playlists.is_empty() {
+            self.state.discover.created_for_playlists = vec![
+                CreatedForPlaylist {
+                    identifier: "https://listenbrainz.org/playlist/qa-lb-1".into(),
+                    title: "Weekly Exploration for You".into(),
+                    annotation: "".into(),
+                    creator: "ListenBrainz".into(),
+                    date: "2026-12-14".into(),
+                },
+                CreatedForPlaylist {
+                    identifier: "https://listenbrainz.org/playlist/qa-lb-2".into(),
+                    title: "Weekly Jams for You".into(),
+                    annotation: "".into(),
+                    creator: "ListenBrainz".into(),
+                    date: "2026-12-14".into(),
+                },
+            ];
+        }
+        if self.state.blocklist_entries.is_empty() {
+            self.state.blocklist_loaded = true;
+            self.state.blocklist_entries = vec![
+                BlocklistEntry {
+                    kind: "artist".into(),
+                    target_key: "imagine dragons".into(),
+                    display_name: "Imagine Dragons".into(),
+                    created_at: 1_700_000_000,
+                },
+                BlocklistEntry {
+                    kind: "track".into(),
+                    target_key: "qa-blocked-track".into(),
+                    display_name: "Sample Blocked Track".into(),
+                    created_at: 1_700_000_000,
+                },
+            ];
+        }
+        if self.state.app.devices.is_empty() {
+            self.state.app.devices = Self::qa_demo_devices();
+        }
+    }
+
+    fn qa_demo_devices() -> Vec<spite_api::ConnectDevice> {
+        vec![
+            spite_api::ConnectDevice {
+                id: Some("qa-dev-soloist".into()),
+                is_active: true,
+                is_private_session: false,
+                is_restricted: false,
+                name: "spitefy".into(),
+                kind: "Computer".into(),
+                volume_percent: Some(72),
+                supports_volume: true,
+            },
+            spite_api::ConnectDevice {
+                id: Some("qa-dev-speaker".into()),
+                is_active: false,
+                is_private_session: false,
+                is_restricted: false,
+                name: "Living Room Speaker".into(),
+                kind: "Speaker".into(),
+                volume_percent: Some(58),
+                supports_volume: true,
+            },
+            spite_api::ConnectDevice {
+                id: Some("qa-dev-laptop".into()),
+                is_active: false,
+                is_private_session: true,
+                is_restricted: false,
+                name: "Work Laptop".into(),
+                kind: "Computer".into(),
+                volume_percent: Some(40),
+                supports_volume: true,
+            },
+            spite_api::ConnectDevice {
+                id: Some("qa-dev-car".into()),
+                is_active: false,
+                is_private_session: false,
+                is_restricted: true,
+                name: "Car Audio".into(),
+                kind: "Automobile".into(),
+                volume_percent: None,
+                supports_volume: false,
+            },
+        ]
+    }
+}
+
+impl SpiteApp {
+    fn try_nav_back(&mut self, now: f64, reqs: &mut Vec<UiRequest>) {
+        if !self.state.mini_player
+            && now - self.state.last_nav_action_secs >= 0.15
+            && self.state.go_back()
+        {
+            self.state.last_nav_action_secs = now;
+            self.sync_route_load(reqs);
+        }
+    }
+
+    fn try_nav_forward(&mut self, now: f64, reqs: &mut Vec<UiRequest>) {
+        if !self.state.mini_player
+            && now - self.state.last_nav_action_secs >= 0.15
+            && self.state.go_forward()
+        {
+            self.state.last_nav_action_secs = now;
+            self.sync_route_load(reqs);
+        }
+    }
+
+    fn tick_sleep_timer(&mut self, ctx: &egui::Context, now: f64, reqs: &mut Vec<UiRequest>) {
+        if self.state.sleep_timer.after_current_track != self.state.sleep_end_of_track_synced {
+            self.state.sleep_end_of_track_synced = self.state.sleep_timer.after_current_track;
+            reqs.push(UiRequest::SetAutoplaySuppressed(
+                self.state.sleep_end_of_track_synced,
+            ));
+        }
+        if self.state.sleep_timer.after_current_track {
+            let cur_uri = self
+                .state
+                .app
+                .playback
+                .current_track
+                .as_ref()
+                .map(|t| t.uri.clone());
+            if self.state.sleep_timer.last_track_uri.is_none() {
+                self.state.sleep_timer.last_track_uri = cur_uri;
+            } else if cur_uri.is_some() && self.state.sleep_timer.last_track_uri != cur_uri {
+                reqs.push(UiRequest::Pause);
+                self.state.sleep_timer.clear();
+                if self.state.sleep_end_of_track_synced {
+                    self.state.sleep_end_of_track_synced = false;
+                    reqs.push(UiRequest::SetAutoplaySuppressed(false));
+                }
+                self.state.set_toast("Sleep timer paused playback.");
+            } else if self.state.app.playback.status == PlaybackStatus::Idle {
+                self.state.sleep_timer.clear();
+                if self.state.sleep_end_of_track_synced {
+                    self.state.sleep_end_of_track_synced = false;
+                    reqs.push(UiRequest::SetAutoplaySuppressed(false));
+                }
+            }
+            return;
+        }
+        if let Some(end) = self.state.sleep_timer.end_time_secs {
+            if now >= end {
+                reqs.push(UiRequest::Pause);
+                self.state.sleep_timer.clear();
+                self.state.set_toast("Sleep timer paused playback.");
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
         }
     }
 }
@@ -1633,7 +2452,15 @@ fn draw_top_bar(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Ve
                     || state.loading_library
                     || state.loading_search
                     || state.loading_detail;
-                let right_reserve = r_gap + 170.0 + if state.app.soloist.state == spite_soloist::SoloistState::Ready { 64.0 } else { 0.0 } + if loading_any { 28.0 } else { 0.0 };
+                let right_reserve = r_gap
+                    + 170.0
+                    + if state.app.soloist.state == spite_soloist::SoloistState::Ready {
+                        64.0
+                    } else {
+                        0.0
+                    }
+                    + if state.app.jam.is_active() { 96.0 } else { 0.0 }
+                    + if loading_any { 28.0 } else { 0.0 };
                 let avail_for_search = (rect.right() - right_reserve - ui.cursor().left() - 16.0).max(150.0);
                 let max_search_w = sl.max_px.clamp(240.0, 460.0);
                 let search_w = if state.app.settings.centered_search {
@@ -1686,6 +2513,32 @@ fn draw_top_bar(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Ve
                     if state.app.soloist.state == spite_soloist::SoloistState::Ready {
                         theme::status_pill(ui, "Soloist", accent);
                     }
+                    if state.app.jam.is_active() {
+                        let (jam_lbl, jam_col) = match state.app.jam.role {
+                            JamRole::HostOutput => ("Jam · Host", accent),
+                            JamRole::Participant => {
+                                ("Jam · Guest", Color32::from_rgb(240, 185, 65))
+                            }
+                            JamRole::Inactive => ("Jam", accent),
+                        };
+                        let jam_resp = theme::status_pill(ui, jam_lbl, jam_col)
+                            .interact(egui::Sense::click());
+                        if jam_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if jam_resp
+                            .on_hover_text("Open Playback Routing & Jam Companion")
+                            .clicked()
+                        {
+                            if state.drawer_open && state.drawer_tab == DrawerTab::Devices {
+                                state.drawer_open = false;
+                            } else {
+                                state.drawer_open = true;
+                                state.drawer_tab = DrawerTab::Devices;
+                                reqs.push(UiRequest::RefreshDevices);
+                            }
+                        }
+                    }
                     if loading_any {
                         let r = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover()).0;
                         widgets::paint_loader(ui, r.center(), 7.0, accent);
@@ -1694,6 +2547,181 @@ fn draw_top_bar(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Ve
             });
         });
     route_changed
+}
+
+fn draw_jam_connect_banner(
+    ui: &mut Ui,
+    state: &mut UiState,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let jam_active = state.app.jam.is_active();
+    let remote_name = match &state.app.playback.target {
+        PlaybackTarget::RemoteConnect { device_name, .. } => Some(device_name.clone()),
+        _ => None,
+    };
+    let show_remote = !jam_active && remote_name.is_some() && !state.jam_banner_dismissed;
+    if !jam_active && !show_remote {
+        return;
+    }
+
+    let soloist_ready = state.app.soloist.state == spite_soloist::SoloistState::Ready;
+    let accent_fg = theme::accent_fg(accent);
+    let fill = if jam_active {
+        theme::with_alpha(accent, 0.11)
+    } else {
+        theme::glass(0.07)
+    };
+    let stroke = if jam_active {
+        theme::with_alpha(accent, 0.35)
+    } else {
+        theme::glass(0.12)
+    };
+
+    Frame::NONE
+        .inner_margin(Margin {
+            left: 22,
+            right: 22,
+            top: 6,
+            bottom: 4,
+        })
+        .show(ui, |ui| {
+            Frame::NONE
+                .fill(fill)
+                .stroke(Stroke::new(1.0, stroke))
+                .corner_radius(CornerRadius::same(theme::panel_radius()))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    widgets::row_centered(ui, 34.0, |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let glyph = if jam_active {
+                            icon::USERS
+                        } else {
+                            icon::MONITOR_SPEAKER
+                        };
+                        ui.label(
+                            egui::RichText::new(glyph.to_string())
+                                .font(fonts::icon_font(15.5))
+                                .color(accent_fg),
+                        );
+
+                        let (title, sub) = if jam_active {
+                            let dev = if !state.app.jam.output_device_name.is_empty() {
+                                state.app.jam.output_device_name.as_str()
+                            } else {
+                                remote_name.as_deref().unwrap_or("Connect")
+                            };
+                            let t = match state.app.jam.role {
+                                JamRole::HostOutput => "Jam Host Output · spitefy Speaker".to_owned(),
+                                JamRole::Participant => format!("Jam Companion · Playing on {dev}"),
+                                JamRole::Inactive => "Jam Companion".to_owned(),
+                            };
+                            let mut cues = vec!["Autoplay paused"];
+                            if state.app.jam.safe_queue_mode {
+                                cues.push("Safe Queue");
+                            }
+                            if state.app.jam.disallows.is_restricted_participant() {
+                                cues.push("Host-Controlled");
+                            }
+                            (t, cues.join(" · "))
+                        } else {
+                            let dev = remote_name.as_deref().unwrap_or("Spotify Connect");
+                            (
+                                format!("Playing on Spotify Connect: {dev}"),
+                                "Switch audio to spitefy or enable Jam Companion".to_owned(),
+                            )
+                        };
+
+                        let show_use_spitefy = if jam_active {
+                            state.app.jam.role != JamRole::HostOutput
+                                && soloist_ready
+                                && !state.app.soloist.is_active
+                        } else {
+                            soloist_ready
+                        };
+                        let right_reserve = if jam_active {
+                            184.0 + if show_use_spitefy { 108.0 } else { 0.0 }
+                        } else {
+                            208.0 + if show_use_spitefy { 108.0 } else { 0.0 }
+                        };
+                        let left_w = (ui.available_width() - right_reserve).max(90.0);
+                        let (t_rect, _) = ui.allocate_exact_size(vec2(left_w, 32.0), egui::Sense::hover());
+                        if ui.is_rect_visible(t_rect) {
+                            let p = ui.painter();
+                            let t_gal = widgets::truncate_to_width(
+                                p,
+                                &title,
+                                fonts::semibold(13.0),
+                                theme::text(),
+                                left_w,
+                            );
+                            let s_gal = widgets::truncate_to_width(
+                                p,
+                                &sub,
+                                fonts::regular(11.5),
+                                theme::text_dim(),
+                                left_w,
+                            );
+                            let total_h = t_gal.size().y + 1.0 + s_gal.size().y;
+                            let top_y = t_rect.center().y - total_h * 0.5;
+                            let t_h = t_gal.size().y;
+                            let mut clip = p.clone();
+                            clip.set_clip_rect(p.clip_rect().intersect(t_rect));
+                            clip.galley(pos2(t_rect.left(), top_y), t_gal, theme::text());
+                            clip.galley(
+                                pos2(t_rect.left(), top_y + t_h + 1.0),
+                                s_gal,
+                                theme::text_dim(),
+                            );
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if jam_active {
+                                if widgets::secondary_btn(ui, "Leave Jam").clicked() {
+                                    reqs.push(UiRequest::SetJamCompanion(false));
+                                }
+                                if widgets::secondary_btn(ui, "Devices").clicked() {
+                                    state.drawer_open = true;
+                                    state.drawer_tab = DrawerTab::Devices;
+                                    reqs.push(UiRequest::RefreshDevices);
+                                }
+                                if show_use_spitefy
+                                    && widgets::primary_btn(ui, "Use spitefy", accent).clicked()
+                                {
+                                    reqs.push(UiRequest::ActivateSoloist);
+                                }
+                            } else {
+                                if widgets::ghost_icon_btn(
+                                    ui,
+                                    icon::X,
+                                    14.0,
+                                    26.0,
+                                    "Dismiss banner",
+                                )
+                                .clicked()
+                                {
+                                    state.jam_banner_dismissed = true;
+                                }
+                                if widgets::secondary_btn(ui, "Devices").clicked() {
+                                    state.drawer_open = true;
+                                    state.drawer_tab = DrawerTab::Devices;
+                                    reqs.push(UiRequest::RefreshDevices);
+                                }
+                                if widgets::secondary_btn(ui, "Jam Mode").clicked() {
+                                    reqs.push(UiRequest::SetJamCompanion(true));
+                                }
+                                if show_use_spitefy
+                                    && widgets::primary_btn(ui, "Use spitefy", accent).clicked()
+                                {
+                                    reqs.push(UiRequest::ActivateSoloist);
+                                }
+                            }
+                        });
+                    });
+                });
+        });
 }
 
 fn draw_search_pill(
@@ -1758,10 +2786,12 @@ fn draw_search_pill(
 
     let enter_pressed = resp.lost_focus() && inner_ui.input(|i| i.key_pressed(egui::Key::Enter));
     if enter_pressed && !state.title_search_input.trim().is_empty() {
-        state.search_input = state.title_search_input.trim().to_owned();
+        let q = state.title_search_input.trim().to_owned();
+        state.search_input = q.clone();
+        state.active_search_query = q.clone();
         state.loading_search = true;
         state.navigate(Route::Search);
-        reqs.push(UiRequest::Search(state.search_input.clone()));
+        reqs.push(UiRequest::Search(q));
     }
 
     if !state.title_search_input.is_empty()

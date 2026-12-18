@@ -3,11 +3,14 @@ use std::collections::{HashMap, HashSet};
 use egui::{Color32, Pos2, Vec2};
 use spite_api::{Album, ConnectQueue, Playlist, TimeRange};
 use spite_core::{
-    AlbumSummary, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HomeDashboard,
+    AlbumSummary, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HistoryEntry, HomeDashboard,
     LibraryOverview, PlaylistSummary, SearchBundle, TrackRef,
 };
-use spite_discovery::ArtistRadioResult;
+use spite_discovery::{
+    CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, ResolvedLbPlaylist,
+};
 use spite_lyrics::Lyrics;
+use spite_store::BlocklistEntry;
 
 #[derive(Clone, Debug)]
 pub enum ContextMenuTarget {
@@ -62,6 +65,77 @@ pub enum DrawerTab {
     Queue,
     Lyrics,
     Devices,
+    History,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackSort {
+    Default,
+    Title,
+    Artist,
+    Album,
+    Duration,
+}
+
+impl TrackSort {
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::Title,
+        Self::Artist,
+        Self::Album,
+        Self::Duration,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Title => "Title",
+            Self::Artist => "Artist",
+            Self::Album => "Album",
+            Self::Duration => "Duration",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SleepTimer {
+    pub end_time_secs: Option<f64>,
+    pub after_current_track: bool,
+    pub last_track_uri: Option<String>,
+}
+
+impl SleepTimer {
+    pub fn is_active(&self) -> bool {
+        self.end_time_secs.is_some() || self.after_current_track
+    }
+
+    pub fn clear(&mut self) {
+        self.end_time_secs = None;
+        self.after_current_track = false;
+        self.last_track_uri = None;
+    }
+
+    pub fn remaining_label(&self, now_secs: f64) -> Option<String> {
+        if self.after_current_track {
+            return Some("End of track".to_owned());
+        }
+        let end = self.end_time_secs?;
+        let rem = (end - now_secs).max(0.0).ceil() as u64;
+        let mins = rem / 60;
+        let secs = rem % 60;
+        if mins >= 60 {
+            Some(format!("{}h {:02}m", mins / 60, mins % 60))
+        } else {
+            Some(format!("{mins}:{secs:02}"))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RadioSeedKind {
+    #[default]
+    Artist,
+    Track,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +171,7 @@ impl SettingsCategory {
             Self::Playback => "Playback & Audio",
             Self::Window => "Window & Chrome",
             Self::Spotify => "Spotify & Soloist",
-            Self::Discovery => "Discovery & Feeds",
+            Self::Discovery => "Discovery & Autoplay",
             Self::Data => "Storage & Diagnostics",
         }
     }
@@ -116,23 +190,43 @@ pub struct UiState {
     pub discover: DiscoverFeed,
     pub discover_loaded: bool,
     pub fresh_days: u16,
-    pub radio_seed_input: String,
-    pub artist_radio: Option<ArtistRadioResult>,
+    pub radio_seed_kind: RadioSeedKind,
+    pub radio_seed_artist: String,
+    pub radio_seed_track: String,
+    pub radio_popularity: DiscoveryPopularity,
+    pub radio_mix: Option<RadioMixResult>,
+    pub radio_generation: u64,
+    pub radio_auto_play_gen: Option<u64>,
+    pub home_mix_loading: bool,
+    pub lb_selected_playlist: Option<CreatedForPlaylist>,
+    pub lb_playlist_resolved: Option<ResolvedLbPlaylist>,
+    pub lb_playlist_loading: bool,
+    pub lastfm_key_input: String,
+    pub blocklist_entries: Vec<BlocklistEntry>,
+    pub blocklist_loaded: bool,
 
     pub title_search_input: String,
     pub search_input: String,
+    pub active_search_query: String,
     pub search: SearchBundle,
 
     pub library: LibraryOverview,
     pub library_loaded: bool,
     pub library_tab: LibraryTab,
+    pub liked_sort: TrackSort,
 
     pub playlist_detail: Option<Playlist>,
+    pub playlist_following: Option<bool>,
+    pub playlist_sort: TrackSort,
     pub album_detail: Option<Album>,
     pub album_saved: bool,
     pub artist_detail: Option<ArtistDetail>,
 
     pub connect_queue: Option<ConnectQueue>,
+    pub listening_history: Vec<HistoryEntry>,
+    pub history_loaded: bool,
+    pub loading_history: bool,
+    pub loading_more: bool,
     pub saved_track_ids: HashSet<String>,
 
     pub drawer_open: bool,
@@ -164,6 +258,9 @@ pub struct UiState {
     pub soloist_key_input: String,
     pub lb_user_input: String,
     pub cache_limit_input: String,
+    pub jam_invite_input: String,
+    pub jam_banner_dismissed: bool,
+    pub last_remote_device_id: Option<String>,
 
     pub create_playlist_open: bool,
     pub new_playlist_name: String,
@@ -176,7 +273,12 @@ pub struct UiState {
     pub edit_playlist_public: bool,
 
     pub add_to_playlist_uri: Option<String>,
+    pub duplicate_add_confirm: Option<(String, String)>,
     pub focus_search_box: bool,
+    pub sleep_timer: SleepTimer,
+    pub sleep_end_of_track_synced: bool,
+    pub sleep_menu_open: bool,
+    pub last_nav_action_secs: f64,
 
     pub mini_player: bool,
     pub mini_always_on_top: bool,
@@ -220,6 +322,8 @@ impl UiState {
             dotenv_client_id.unwrap_or_default()
         };
         let lb_user_input = initial_app.settings.listenbrainz_username.clone();
+        let radio_popularity =
+            DiscoveryPopularity::from_key(&initial_app.settings.discovery_popularity);
         let cache_limit_input = initial_app.settings.soloist_cache_limit_mb.to_string();
         let sidebar_collapsed = initial_app.settings.sidebar_collapsed;
         let sidebar_width = initial_app.settings.sidebar_width.clamp(180.0, 360.0);
@@ -235,24 +339,39 @@ impl UiState {
             discover: DiscoverFeed::default(),
             discover_loaded: false,
             fresh_days: 14,
-            radio_seed_input: String::new(),
-            artist_radio: None,
+            radio_seed_kind: RadioSeedKind::Artist,
+            radio_seed_artist: String::new(),
+            radio_seed_track: String::new(),
+            radio_popularity,
+            radio_mix: None,
+            radio_generation: 0,
+            radio_auto_play_gen: None,
+            home_mix_loading: false,
+            lb_selected_playlist: None,
+            lb_playlist_resolved: None,
+            lb_playlist_loading: false,
+            lastfm_key_input: String::new(),
+            blocklist_entries: Vec::new(),
+            blocklist_loaded: false,
             title_search_input: String::new(),
             search_input: String::new(),
+            active_search_query: String::new(),
             search: SearchBundle::default(),
-            library: LibraryOverview {
-                playlists: Vec::new(),
-                saved_albums: Vec::new(),
-                saved_tracks: Vec::new(),
-                followed_artists: Vec::new(),
-            },
+            library: LibraryOverview::default(),
             library_loaded: false,
             library_tab: LibraryTab::Playlists,
+            liked_sort: TrackSort::Default,
             playlist_detail: None,
+            playlist_following: None,
+            playlist_sort: TrackSort::Default,
             album_detail: None,
             album_saved: false,
             artist_detail: None,
             connect_queue: None,
+            listening_history: Vec::new(),
+            history_loaded: false,
+            loading_history: false,
+            loading_more: false,
             saved_track_ids: HashSet::new(),
             drawer_open: false,
             drawer_tab: DrawerTab::Queue,
@@ -279,6 +398,9 @@ impl UiState {
             soloist_key_input: String::new(),
             lb_user_input,
             cache_limit_input,
+            jam_invite_input: String::new(),
+            jam_banner_dismissed: false,
+            last_remote_device_id: None,
             create_playlist_open: false,
             new_playlist_name: String::new(),
             new_playlist_desc: String::new(),
@@ -288,7 +410,12 @@ impl UiState {
             edit_playlist_desc: String::new(),
             edit_playlist_public: false,
             add_to_playlist_uri: None,
+            duplicate_add_confirm: None,
             focus_search_box: false,
+            sleep_timer: SleepTimer::default(),
+            sleep_end_of_track_synced: false,
+            sleep_menu_open: false,
+            last_nav_action_secs: -10.0,
             mini_player: false,
             mini_always_on_top: true,
             saved_window_size: None,
@@ -362,6 +489,7 @@ impl UiState {
         self.edit_playlist_open = false;
         self.context_menu = None;
         self.playlist_drag = None;
+        self.duplicate_add_confirm = None;
     }
 
     pub fn open_context_menu(
@@ -393,6 +521,10 @@ impl UiState {
             .any(|id| id == playlist_id)
     }
 
+    pub fn is_jam_safe_queue(&self) -> bool {
+        self.app.jam.companion_enabled && self.app.jam.safe_queue_mode
+    }
+
     /// Returns `(projected_position_ms, duration_ms, is_playing)`.
     pub fn playback_progress(&self) -> (u32, u32, bool) {
         let snap = &self.app.playback;
@@ -403,11 +535,9 @@ impl UiState {
             .map(|t| t.duration_ms)
             .unwrap_or(0);
         let pos_ms = if is_playing && snap.position.timestamp_ms > 0 {
-            snap.position
-                .projected_now(true)
-                .min(duration_ms.max(snap.position.position_ms))
+            snap.position.projected_clamped(true, duration_ms)
         } else {
-            snap.position.position_ms
+            snap.position.position_ms.min(duration_ms.max(snap.position.position_ms))
         };
         (pos_ms, duration_ms, is_playing)
     }

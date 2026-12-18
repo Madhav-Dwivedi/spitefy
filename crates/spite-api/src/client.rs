@@ -1,6 +1,7 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use reqwest::header::{ETAG, HeaderMap, IF_NONE_MATCH, RETRY_AFTER};
 use reqwest::{Client, Method, StatusCode};
 use serde::Serialize;
@@ -8,11 +9,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use thiserror::Error;
 
-use crate::auth::SpotifyAuth;
+use crate::auth::{SpotifyAuth, TokenError};
 use crate::models::{
     Album, AlbumsResponse, Artist, ArtistsResponse, ConnectDevice, ConnectPlayerState,
     ConnectQueue, CursorPaging, DevicesResponse, FollowedArtistsResponse, Paging, PlayHistoryItem,
-    Playlist, PlaylistTrackItem, SavedAlbum, SavedTrack, SearchResults, SimpleAlbum,
+    PlayOffset, Playlist, PlaylistTrackItem, SavedAlbum, SavedTrack, SearchResults, SimpleAlbum,
     SimplePlaylist, SimpleTrack, SnapshotResponse, Track, TracksResponse, UserProfile,
 };
 
@@ -123,12 +124,13 @@ pub struct SpotifyApiClient {
     http: Client,
     auth: Arc<SpotifyAuth>,
     base_url: String,
+    quota_blocked_until: Mutex<Option<Instant>>,
 }
 
 impl SpotifyApiClient {
     pub fn new(auth: Arc<SpotifyAuth>) -> Arc<Self> {
         let http = Client::builder()
-            .user_agent("spite-fy/0.2.0")
+            .user_agent("spitefy/0.2.0")
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
             .build()
@@ -137,6 +139,7 @@ impl SpotifyApiClient {
             http,
             auth,
             base_url: API_BASE.to_owned(),
+            quota_blocked_until: Mutex::new(None),
         })
     }
 
@@ -146,6 +149,7 @@ impl SpotifyApiClient {
             http: Client::new(),
             auth,
             base_url,
+            quota_blocked_until: Mutex::new(None),
         })
     }
 
@@ -280,11 +284,11 @@ impl SpotifyApiClient {
         self.get_json(&format!("/tracks/{id}"), &[]).await
     }
 
-    /// Batch track lookup (`GET /tracks?ids=...`, max 100 IDs/request).
+    /// Batch track lookup (`GET /tracks?ids=...`, max 50 IDs/request).
     /// Note: Personal tier counts 1 quota unit per requested item.
     pub async fn tracks(&self, ids: &[&str]) -> Result<Vec<Option<Track>>, ApiError> {
         let mut out = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(100) {
+        for chunk in ids.chunks(50) {
             let joined = chunk.join(",");
             let resp: TracksResponse = self.get_json("/tracks", &[("ids", &joined)]).await?;
             out.extend(resp.tracks);
@@ -583,19 +587,28 @@ impl SpotifyApiClient {
         uris: &[&str],
         position: Option<u32>,
     ) -> Result<SnapshotResponse, ApiError> {
-        let mut obj = serde_json::Map::new();
-        obj.insert("uris".to_owned(), json!(uris));
-        if let Some(pos) = position {
-            obj.insert("position".to_owned(), json!(pos));
+        if uris.is_empty() {
+            return Ok(SnapshotResponse::default());
         }
-        let body = Value::Object(obj);
-        self.send_json(
-            Method::POST,
-            &format!("/playlists/{id}/items"),
-            &[],
-            Some(&body),
-        )
-        .await
+        let mut last_snapshot = SnapshotResponse::default();
+        for (idx, chunk) in uris.chunks(100).enumerate() {
+            let mut obj = serde_json::Map::new();
+            obj.insert("uris".to_owned(), json!(chunk));
+            if let Some(pos) = position {
+                let offset_pos = pos.saturating_add((idx as u32).saturating_mul(100));
+                obj.insert("position".to_owned(), json!(offset_pos));
+            }
+            let body = Value::Object(obj);
+            last_snapshot = self
+                .send_json(
+                    Method::POST,
+                    &format!("/playlists/{id}/items"),
+                    &[],
+                    Some(&body),
+                )
+                .await?;
+        }
+        Ok(last_snapshot)
     }
 
     pub async fn remove_playlist_items(
@@ -604,20 +617,32 @@ impl SpotifyApiClient {
         uris: &[&str],
         snapshot_id: Option<&str>,
     ) -> Result<SnapshotResponse, ApiError> {
-        let items: Vec<Value> = uris.iter().map(|u| json!({ "uri": u })).collect();
-        let mut obj = serde_json::Map::new();
-        obj.insert("items".to_owned(), Value::Array(items));
-        if let Some(snap) = snapshot_id {
-            obj.insert("snapshot_id".to_owned(), Value::String(snap.to_owned()));
+        if uris.is_empty() {
+            return Ok(SnapshotResponse::default());
         }
-        let body = Value::Object(obj);
-        self.send_json(
-            Method::DELETE,
-            &format!("/playlists/{id}/items"),
-            &[],
-            Some(&body),
-        )
-        .await
+        let mut current_snapshot = snapshot_id.map(str::to_owned);
+        let mut last_snapshot = SnapshotResponse::default();
+        for chunk in uris.chunks(100) {
+            let items: Vec<Value> = chunk.iter().map(|u| json!({ "uri": u })).collect();
+            let mut obj = serde_json::Map::new();
+            obj.insert("items".to_owned(), Value::Array(items));
+            if let Some(snap) = current_snapshot.as_deref() {
+                obj.insert("snapshot_id".to_owned(), Value::String(snap.to_owned()));
+            }
+            let body = Value::Object(obj);
+            last_snapshot = self
+                .send_json(
+                    Method::DELETE,
+                    &format!("/playlists/{id}/items"),
+                    &[],
+                    Some(&body),
+                )
+                .await?;
+            if !last_snapshot.snapshot_id.is_empty() {
+                current_snapshot = Some(last_snapshot.snapshot_id.clone());
+            }
+        }
+        Ok(last_snapshot)
     }
 
     pub async fn reorder_playlist_items(
@@ -653,6 +678,12 @@ impl SpotifyApiClient {
     pub async fn unfollow_playlist(&self, id: &str) -> Result<(), ApiError> {
         let uri = to_spotify_uri("playlist", id);
         self.remove_library_uris(&[uri.as_str()]).await
+    }
+
+    pub async fn check_following_playlist(&self, id: &str) -> Result<bool, ApiError> {
+        let uri = to_spotify_uri("playlist", id);
+        let res = self.check_library_uris(&[uri.as_str()]).await?;
+        Ok(res.into_iter().next().unwrap_or(false))
     }
 
     // -----------------------------------------------------------------------
@@ -693,12 +724,33 @@ impl SpotifyApiClient {
         uris: Option<&[&str]>,
         position_ms: Option<u32>,
     ) -> Result<(), ApiError> {
+        self.remote_play_with_offset(device_id, context_uri, uris, None, position_ms)
+            .await
+    }
+
+    pub async fn remote_play_with_offset(
+        &self,
+        device_id: Option<&str>,
+        context_uri: Option<&str>,
+        uris: Option<&[&str]>,
+        offset: Option<&PlayOffset>,
+        position_ms: Option<u32>,
+    ) -> Result<(), ApiError> {
         let mut obj = serde_json::Map::new();
         if let Some(ctx) = context_uri {
             obj.insert("context_uri".to_owned(), json!(ctx));
         }
         if let Some(list) = uris {
             obj.insert("uris".to_owned(), json!(list));
+        }
+        match offset {
+            Some(PlayOffset::Position(pos)) => {
+                obj.insert("offset".to_owned(), json!({ "position": pos }));
+            }
+            Some(PlayOffset::Uri(uri)) => {
+                obj.insert("offset".to_owned(), json!({ "uri": uri }));
+            }
+            None => {}
         }
         if let Some(pos) = position_ms {
             obj.insert("position_ms".to_owned(), json!(pos));
@@ -890,16 +942,35 @@ impl SpotifyApiClient {
         body: Option<&B>,
         if_none_match: Option<&str>,
     ) -> Result<reqwest::Response, ApiError> {
+        if let Some(until) = *self.quota_blocked_until.lock() {
+            let now = Instant::now();
+            if until > now {
+                let remaining = (until - now).as_secs().max(1);
+                return Err(ApiError::QuotaExceeded {
+                    retry_after_secs: Some(remaining),
+                    message: "Spotify Personal API quota cooldown active.".to_owned(),
+                });
+            }
+            *self.quota_blocked_until.lock() = None;
+        }
+
         let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
-        let mut refreshed_after_401 = false;
+        let mut attempted_refresh = false;
+        let mut failed_token: Option<String> = None;
         let mut rate_limit_retries = 0_u8;
 
         loop {
-            let token = self
+            let token = match self
                 .auth
-                .access_token(refreshed_after_401)
+                .access_token_for_retry(failed_token.as_deref())
                 .await
-                .map_err(|_| ApiError::NotAuthenticated)?;
+            {
+                Ok(t) => t,
+                Err(TokenError::NotAuthenticated(_)) => return Err(ApiError::NotAuthenticated),
+                Err(TokenError::Transient(msg)) => return Err(ApiError::Network(msg)),
+            };
+            failed_token = None;
+
             let mut req = self.http.request(method.clone(), &url).bearer_auth(&token);
             if !query.is_empty() {
                 req = req.query(query);
@@ -918,8 +989,9 @@ impl SpotifyApiClient {
                 .map_err(|e| ApiError::Network(e.to_string()))?;
             let status = resp.status();
 
-            if status == StatusCode::UNAUTHORIZED && !refreshed_after_401 {
-                refreshed_after_401 = true;
+            if status == StatusCode::UNAUTHORIZED && !attempted_refresh {
+                attempted_refresh = true;
+                failed_token = Some(token);
                 continue;
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
@@ -929,6 +1001,9 @@ impl SpotifyApiClient {
                 let message = parsed_msg.unwrap_or(err_body);
 
                 if reason.as_deref() == Some("QUOTA_EXCEEDED") {
+                    let cooldown = retry_after.unwrap_or(60).clamp(5, 3600);
+                    *self.quota_blocked_until.lock() =
+                        Some(Instant::now() + Duration::from_secs(cooldown));
                     log::warn!(
                         "Spotify Personal API QUOTA_EXCEEDED on {path}; stopping without retry"
                     );
@@ -1075,10 +1150,10 @@ mod tests {
         assert_eq!(legacy.total_items(), 1);
         assert_eq!(legacy.item_list()[0].track().unwrap().name, "Old Track");
 
-        let dev_json = r#"{"devices":[{"id":"d1","is_active":true,"name":"spite-fy","type":"Computer","volume_percent":75,"supports_volume":true}]}"#;
+        let dev_json = r#"{"devices":[{"id":"d1","is_active":true,"name":"spitefy","type":"Computer","volume_percent":75,"supports_volume":true}]}"#;
         let devices: DevicesResponse = serde_json::from_str(dev_json).unwrap();
         assert_eq!(devices.devices.len(), 1);
-        assert_eq!(devices.devices[0].name, "spite-fy");
+        assert_eq!(devices.devices[0].name, "spitefy");
     }
 
     #[tokio::test]
@@ -1137,6 +1212,11 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Circuit breaker prevents immediate follow-up calls without hitting the server.
+        let blocked = client.me().await.unwrap_err();
+        assert!(matches!(blocked, ApiError::QuotaExceeded { .. }));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
@@ -1212,5 +1292,61 @@ mod tests {
             ApiError::Forbidden { hint, .. } => assert!(hint.contains("User Management allowlist")),
             other => panic!("expected Forbidden, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn tracks_chunks_by_50_and_remote_play_with_offset_serializes_body() {
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::<(String, String)>::new()));
+        let reqs_srv = Arc::clone(&requests);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0_u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("").to_owned();
+                let body_part = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_owned();
+                reqs_srv.lock().push((first_line.clone(), body_part));
+                let resp = if first_line.starts_with("GET /tracks") {
+                    let body = r#"{"tracks":[]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_owned()
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let auth = SpotifyAuth::new_in_memory_authenticated(
+            "0123456789abcdef0123456789abcdef",
+            "tok_batch",
+        );
+        let client = SpotifyApiClient::with_base_url(auth, format!("http://{addr}"));
+        let ids: Vec<String> = (0..65).map(|i| format!("id{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        client.tracks(&refs).await.unwrap();
+
+        client
+            .remote_play_with_offset(
+                Some("dev1"),
+                Some("spotify:playlist:pl1"),
+                None,
+                Some(&PlayOffset::Position(3)),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let captured = requests.lock();
+        assert_eq!(captured.len(), 3);
+        assert!(captured[0].0.contains("GET /tracks?ids="));
+        assert!(captured[1].0.contains("GET /tracks?ids="));
+        assert!(captured[2].0.contains("PUT /me/player/play?device_id=dev1"));
+        assert!(captured[2].1.contains("\"context_uri\":\"spotify:playlist:pl1\""));
+        assert!(captured[2].1.contains("\"position\":3"));
     }
 }

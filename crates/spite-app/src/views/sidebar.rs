@@ -121,7 +121,7 @@ pub fn draw(
                     match target {
                         Route::Home if !state.home_loaded => {
                             state.loading_home = true;
-                            reqs.push(UiRequest::LoadHome);
+                            reqs.push(UiRequest::LoadHome(state.top_tracks_range));
                         }
                         Route::Discover if !state.discover_loaded => {
                             state.loading_discover = true;

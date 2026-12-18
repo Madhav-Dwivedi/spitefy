@@ -51,8 +51,14 @@ pub(crate) fn send_graceful_stop(pid: u32) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = pid;
-        false
+        std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
     }
 }
 
@@ -318,8 +324,8 @@ mod tests {
 
     #[test]
     fn matches_extended_and_forward_slash_paths() {
-        let a = Path::new(r"\\?\C:\Users\user\AppData\Local\spite-fy\soloist\bin\soloist.exe");
-        let b = Path::new(r"c:/users/user/appdata/local/spite-fy/soloist/bin/soloist.exe");
+        let a = Path::new(r"\\?\C:\Users\user\AppData\Local\spitefy\soloist\bin\soloist.exe");
+        let b = Path::new(r"c:/users/user/appdata/local/spitefy/soloist/bin/soloist.exe");
         assert!(paths_match_for_stale_cleanup(a, b));
         assert!(!paths_match_for_stale_cleanup(
             a,

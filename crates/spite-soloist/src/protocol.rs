@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const DEFAULT_DEVICE_NAME: &str = "spite-fy";
+pub const DEFAULT_DEVICE_NAME: &str = "spitefy";
 
 /// Repeat mode supported by Spotify Soloist.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,8 +145,9 @@ impl SoloistPosition {
             return self.position_ms;
         }
         let delta = now_ms.saturating_sub(self.timestamp_ms);
-        // Ignore implausibly stale timestamps (> 5 minutes) to avoid bogus jumps.
-        if delta > 300_000 {
+        // Ignore implausibly stale timestamps (> 60 minutes) to avoid bogus jumps
+        // while still projecting long tracks and podcasts smoothly.
+        if delta > 3_600_000 {
             return self.position_ms;
         }
         let speed = if self.speed.is_finite() && self.speed > 0.0 {
@@ -156,6 +157,16 @@ impl SoloistPosition {
         };
         let advance = (delta as f64 * speed).round().min(u32::MAX as f64) as u32;
         self.position_ms.saturating_add(advance)
+    }
+
+    /// Projects the current playback position and clamps it to `duration_ms` when non-zero.
+    pub fn projected_clamped(&self, playing: bool, duration_ms: u32) -> u32 {
+        let raw = self.projected_now(playing);
+        if duration_ms > 0 {
+            raw.min(duration_ms)
+        } else {
+            raw
+        }
     }
 }
 
@@ -670,11 +681,11 @@ mod tests {
             other => panic!("unexpected queue event: {other:?}"),
         }
 
-        match parse_event(r#"{"type":"auth_state","logged_in":true,"is_active":false,"device_name":"spite-fy"}"#) {
+        match parse_event(r#"{"type":"auth_state","logged_in":true,"is_active":false,"device_name":"spitefy"}"#) {
             Some(SoloistEvent::AuthState { logged_in, is_active, device_name }) => {
                 assert!(logged_in);
                 assert!(!is_active);
-                assert_eq!(device_name, "spite-fy");
+                assert_eq!(device_name, "spitefy");
             }
             other => panic!("unexpected auth event: {other:?}"),
         }
@@ -702,5 +713,24 @@ mod tests {
             (11_400..=12_200).contains(&projected),
             "unexpected projected position: {projected}"
         );
+
+        let long_pos = SoloistPosition {
+            position_ms: 60_000,
+            timestamp_ms: now_ms.saturating_sub(360_000),
+            speed: 1.0,
+        };
+        let long_projected = long_pos.projected_now(true);
+        assert!(
+            (419_000..=422_000).contains(&long_projected),
+            "expected >5m projection to advance: {long_projected}"
+        );
+        assert_eq!(long_pos.projected_clamped(true, 300_000), 300_000);
+
+        let stale_pos = SoloistPosition {
+            position_ms: 15_000,
+            timestamp_ms: now_ms.saturating_sub(3_700_000),
+            speed: 1.0,
+        };
+        assert_eq!(stale_pos.projected_now(true), 15_000);
     }
 }

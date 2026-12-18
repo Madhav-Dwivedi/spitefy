@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use spite_core::AppEngine;
+use spite_discovery::{DiscoveryPopularity, RadioSeed};
 use spite_soloist::{SoloistCommand, SoloistEvent};
 use spite_store::AppPaths;
 
@@ -69,7 +70,10 @@ async fn run_command(engine: &Arc<AppEngine>, args: &[String]) -> Result<(), Str
         "playlist" => cmd_playlist(engine, &args[1..]).await,
         "queue" => cmd_queue(engine).await,
         "devices" => cmd_devices(engine).await,
+        "jam" => cmd_jam(engine, &args[1..]).await,
         "discover" => cmd_discover(engine, &args[1..]).await,
+        "radio" => cmd_radio(engine, &args[1..]).await,
+        "blocklist" => cmd_blocklist(engine, &args[1..]),
         other => Err(format!("unknown command '{other}'. Run 'spite-cli --help'.")),
     }
 }
@@ -77,7 +81,7 @@ async fn run_command(engine: &Arc<AppEngine>, args: &[String]) -> Result<(), Str
 fn cmd_status(engine: &AppEngine) -> Result<(), String> {
     let state = engine.state();
     let paths = engine.paths();
-    println!("=== spite-fy v2 Status ===");
+    println!("=== spitefy v2 Status ===");
     println!("Data dir:       {}", paths.data_dir.display());
     println!("SQLite DB:      {}", paths.db_path.display());
     println!("Settings JSON:  {}", paths.settings_path.display());
@@ -116,6 +120,7 @@ fn cmd_status(engine: &AppEngine) -> Result<(), String> {
     println!("  play_history:      {}", state.store_stats.play_history_rows);
     println!("  artist_releases:   {}", state.store_stats.artist_releases_rows);
     println!("  discovery_map:     {}", state.store_stats.discovery_mappings);
+    println!("  blocklist_entries: {}", state.store_stats.blocklist_entries);
     Ok(())
 }
 
@@ -125,7 +130,7 @@ async fn cmd_auth(engine: &Arc<AppEngine>, client_id: &str) -> Result<(), String
         .await
         .map_err(|e| e.to_string())?;
     let started = engine.start_auth().await.map_err(|e| e.to_string())?;
-    println!("Open this URL to authorize spite-fy:\n{}\n", started.url);
+    println!("Open this URL to authorize spitefy:\n{}\n", started.url);
     open_browser(&started.url);
     println!("Waiting for Spotify callback on {} (Ctrl+C to cancel)...", spite_api::REDIRECT_URI);
 
@@ -349,6 +354,124 @@ async fn cmd_devices(engine: &AppEngine) -> Result<(), String> {
     Ok(())
 }
 
+async fn cmd_jam(engine: &AppEngine, args: &[String]) -> Result<(), String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err("usage: spite-cli jam <status|queue <uri>|devices>".to_owned());
+    };
+    match sub {
+        "status" => {
+            let _ = engine.playback().refresh_connect_state().await;
+            let _ = engine.devices().await;
+            let state = engine.state();
+            let jam = &state.jam;
+            let d = &jam.disallows;
+            let mut active_disallows = Vec::new();
+            if d.interrupting_playback {
+                active_disallows.push("interrupting_playback");
+            }
+            if d.pausing {
+                active_disallows.push("pausing");
+            }
+            if d.resuming {
+                active_disallows.push("resuming");
+            }
+            if d.seeking {
+                active_disallows.push("seeking");
+            }
+            if d.skipping_next {
+                active_disallows.push("skipping_next");
+            }
+            if d.skipping_prev {
+                active_disallows.push("skipping_prev");
+            }
+            if d.toggling_repeat_context {
+                active_disallows.push("toggling_repeat_context");
+            }
+            if d.toggling_repeat_track {
+                active_disallows.push("toggling_repeat_track");
+            }
+            if d.toggling_shuffle {
+                active_disallows.push("toggling_shuffle");
+            }
+            if d.transferring_playback {
+                active_disallows.push("transferring_playback");
+            }
+            println!("=== Spotify Connect Jam Companion ===");
+            println!("  role:               {:?}", jam.role);
+            println!("  companion_enabled:  {}", jam.companion_enabled);
+            println!("  safe_queue_mode:    {}", jam.safe_queue_mode);
+            println!(
+                "  output_device:      {} ({})",
+                if jam.output_device_name.is_empty() {
+                    "<none>"
+                } else {
+                    jam.output_device_name.as_str()
+                },
+                if jam.output_device_kind.is_empty() {
+                    "-"
+                } else {
+                    jam.output_device_kind.as_str()
+                }
+            );
+            println!("  output_is_soloist:  {}", jam.output_is_soloist);
+            println!("  is_private_session: {}", jam.is_private_session);
+            println!("  is_restricted:      {}", jam.is_restricted_device);
+            println!("  smart_shuffle:      {}", jam.smart_shuffle);
+            println!(
+                "  disallows:          {}",
+                if active_disallows.is_empty() {
+                    "<none>".to_owned()
+                } else {
+                    active_disallows.join(", ")
+                }
+            );
+            println!("  connect_devices:    {}", state.devices.len());
+            if let Some(ref note) = jam.status_note {
+                println!("  note:               {note}");
+            }
+            Ok(())
+        }
+        "queue" => {
+            let Some(uri) = args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                return Err("usage: spite-cli jam queue <spotify:track:...>".to_owned());
+            };
+            engine
+                .playback()
+                .add_to_queue(uri)
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("Queued {uri} on active Connect/Soloist session.");
+            Ok(())
+        }
+        "devices" => {
+            let devices = engine.devices().await.map_err(|e| e.to_string())?;
+            if devices.is_empty() {
+                println!("No active Spotify Connect devices found.");
+            } else {
+                for d in devices {
+                    let vol = d
+                        .volume_percent
+                        .map_or_else(|| "-".to_owned(), |v| format!("{v}%"));
+                    println!(
+                        "- {} [{}] active={} private={} restricted={} vol={} id={}",
+                        d.name,
+                        d.kind,
+                        d.is_active,
+                        d.is_private_session,
+                        d.is_restricted,
+                        vol,
+                        d.id.as_deref().unwrap_or("<none>")
+                    );
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown jam subcommand '{other}'. Usage: spite-cli jam <status|queue <uri>|devices>"
+        )),
+    }
+}
+
 async fn cmd_discover(engine: &AppEngine, args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err("usage: spite-cli discover <fresh|radar|radio <artist>>".to_owned());
@@ -421,6 +544,180 @@ async fn cmd_discover(engine: &AppEngine, args: &[String]) -> Result<(), String>
     }
 }
 
+async fn cmd_radio(engine: &AppEngine, args: &[String]) -> Result<(), String> {
+    let Some(kind) = args.first().map(String::as_str) else {
+        return Err(
+            "usage: spite-cli radio <artist <name> | song <track> --artist <artist>> [--popularity mainstream|balanced|deep]"
+                .to_owned(),
+        );
+    };
+    let mut popularity = DiscoveryPopularity::from_key(&engine.state().settings.discovery_popularity);
+    let mut rest: Vec<String> = Vec::new();
+    let mut artist_flag: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--popularity" | "-p" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value after --popularity".to_owned())?;
+                popularity = DiscoveryPopularity::from_key(val);
+                i += 2;
+            }
+            "--artist" | "-a" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value after --artist".to_owned())?;
+                artist_flag = Some(val.clone());
+                i += 2;
+            }
+            other => {
+                rest.push(other.to_owned());
+                i += 1;
+            }
+        }
+    }
+
+    let seed = match kind {
+        "artist" => {
+            let name = rest.join(" ").trim().to_owned();
+            if name.is_empty() {
+                return Err("usage: spite-cli radio artist <name> [--popularity mainstream|balanced|deep]".to_owned());
+            }
+            RadioSeed::Artist { name }
+        }
+        "song" => {
+            let joined = rest.join(" ").trim().to_owned();
+            if let Some(art) = artist_flag {
+                if joined.is_empty() || art.trim().is_empty() {
+                    return Err("usage: spite-cli radio song <track> --artist <artist>".to_owned());
+                }
+                RadioSeed::Track {
+                    name: joined,
+                    artist: art.trim().to_owned(),
+                }
+            } else if let Some((left, right)) = joined.split_once(" - ") {
+                RadioSeed::Track {
+                    name: right.trim().to_owned(),
+                    artist: left.trim().to_owned(),
+                }
+            } else {
+                return Err(
+                    "usage: spite-cli radio song <track> --artist <artist> (or \"Artist - Track\")"
+                        .to_owned(),
+                );
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown radio mode '{other}' (expected 'artist' or 'song')"
+            ));
+        }
+    };
+
+    let mix = engine
+        .build_radio(seed, popularity, 15)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "Radio Mix for \"{}\" [{} | {}]:",
+        mix.seed.label(),
+        mix.popularity.label(),
+        mix.source.label()
+    );
+    if mix.quota_limited {
+        println!("  (Note: Spotify quota limit hit; falling back to cached/local tracks)");
+    }
+    if !mix.similar_artists.is_empty() {
+        println!("\nSimilar Artists:");
+        for s in mix.similar_artists.iter().take(8) {
+            println!("  - {} (score={})", s.name, s.total_listen_count);
+        }
+    }
+    println!("\nTracks ({}):", mix.tracks.len());
+    for (idx, t) in mix.tracks.iter().enumerate() {
+        let artists: Vec<&str> = t.artists.iter().map(|a| a.name.as_str()).collect();
+        println!(
+            "  {:>2}. {} — {} ({})",
+            idx + 1,
+            t.name,
+            artists.join(", "),
+            t.uri
+        );
+    }
+    Ok(())
+}
+
+fn cmd_blocklist(engine: &AppEngine, args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" => {
+            let entries = engine.list_blocklist().map_err(|e| e.to_string())?;
+            if entries.is_empty() {
+                println!("Discovery blocklist is empty.");
+            } else {
+                println!("Discovery Blocklist ({}):", entries.len());
+                for e in entries {
+                    println!(
+                        "  - [{}] {} (key={})",
+                        e.kind, e.display_name, e.target_key
+                    );
+                }
+            }
+            Ok(())
+        }
+        "add-track" => {
+            let key = args
+                .get(1)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "usage: spite-cli blocklist add-track <uri_or_id> [display_name]".to_owned())?;
+            let display = if args.len() > 2 {
+                args[2..].join(" ")
+            } else {
+                key.to_owned()
+            };
+            engine
+                .block_track(key, &display)
+                .map_err(|e| e.to_string())?;
+            println!("Blocked track: {display} ({key})");
+            Ok(())
+        }
+        "add-artist" => {
+            let name = args[1..].join(" ").trim().to_owned();
+            if name.is_empty() {
+                return Err("usage: spite-cli blocklist add-artist <artist_name>".to_owned());
+            }
+            engine.block_artist(&name).map_err(|e| e.to_string())?;
+            println!("Blocked artist: {name}");
+            Ok(())
+        }
+        "remove" => {
+            let kind = args
+                .get(1)
+                .map(|s| s.as_str())
+                .ok_or_else(|| "usage: spite-cli blocklist remove <track|artist> <target_key>".to_owned())?;
+            let key = args[2..].join(" ").trim().to_owned();
+            if key.is_empty() {
+                return Err("usage: spite-cli blocklist remove <track|artist> <target_key>".to_owned());
+            }
+            engine
+                .unblock_entry(kind, &key)
+                .map_err(|e| e.to_string())?;
+            println!("Removed [{kind}] {key} from blocklist.");
+            Ok(())
+        }
+        "clear" => {
+            engine.clear_blocklist().map_err(|e| e.to_string())?;
+            println!("Cleared discovery blocklist.");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown blocklist subcommand '{other}' (expected list|add-track|add-artist|remove|clear)"
+        )),
+    }
+}
+
 fn open_browser(url: &str) {
     #[cfg(windows)]
     {
@@ -486,7 +783,7 @@ fn resolve_client_id(cli_arg: Option<&str>, existing: &str) -> Option<String> {
 }
 
 fn print_usage() {
-    println!("spite-cli — spite-fy v2 Phase 1 backend smoke harness");
+    println!("spite-cli — spitefy v2 Phase 1 backend smoke harness");
     println!();
     println!("Commands:");
     println!("  status                             Show paths, Web API auth, Soloist status, DB stats");
@@ -500,7 +797,10 @@ fn print_usage() {
     println!("  playlist <playlist_id>             Fetch playlist metadata and tracks");
     println!("  queue                              Show Spotify Connect current track and queue");
     println!("  devices                            List Spotify Connect devices");
+    println!("  jam status|queue <uri>|devices     Inspect Connect Jam status, queue tracks, list device flags");
     println!("  discover fresh | radar | radio <artist>");
+    println!("  radio <artist <name> | song <track> --artist <artist>> [--popularity mainstream|balanced|deep]");
+    println!("  blocklist [list|add-track <uri> [name]|add-artist <name>|remove <kind> <key>|clear]");
 }
 
 #[cfg(test)]

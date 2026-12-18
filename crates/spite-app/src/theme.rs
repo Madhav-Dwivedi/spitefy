@@ -584,7 +584,7 @@ pub fn ensure_theme_file(path: &Path, accent: Color32) -> std::io::Result<()> {
     }
     let hex = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
     let body = format!(
-        "# spite-fy colours. One \"name = #rrggbb\" on each line.\n\
+        "# spitefy colours. One \"name = #rrggbb\" on each line.\n\
          # Save the file and the app follows within a couple of seconds.\n\
          \n\
          accent = {}\n\
@@ -1043,7 +1043,7 @@ mod tests {
 
     #[test]
     fn react_to_cover_and_fallback_work() {
-        let sp = preset::get("spite-fy");
+        let sp = preset::get("spitefy");
         let cover_col = Color32::from_rgb(220, 80, 120);
         let cover = Some(cover_col);
         // When React to Cover is on and art has an accent, cover wins.

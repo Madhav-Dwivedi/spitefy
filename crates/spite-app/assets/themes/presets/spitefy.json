@@ -1,9 +1,9 @@
 {
-  "id": "spite-fy",
-  "name": "spite-fy",
-  "creators": ["spite-fy", "ytm-rs"],
+  "id": "spitefy",
+  "name": "spitefy",
+  "creators": ["spitefy", "ytm-rs"],
   "blurb": "Native Spotify green studio look with animated album-art backdrop and left-aligned karaoke lyrics.",
-  "source": "spite-fy",
+  "source": "spitefy",
   "accent": "#1ed760",
   "background": { "mode": "kawarp", "solid": "#0c0a0e", "np_dim": 0.85, "scrim": 0.3 },
   "lyrics": {

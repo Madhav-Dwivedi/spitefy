@@ -1,10 +1,10 @@
-# spite-fy (v2)
+# spitefy (v2)
 
 A native Rust desktop Spotify client for **Windows 11**, architected from the ground up around **official Spotify APIs only** (**Spotify Soloist** + **Official Spotify Web API**) and open **ListenBrainz** discovery — zero `librespot`, zero Electron, zero Chromium, zero WebView2.
 
 > **Archive:** The earlier `v1` implementation is preserved on tag [`v1-archive`](../../tree/v1-archive).
 >
-> **Disclaimer:** `spite-fy` is an independent open-source project and is not affiliated with or endorsed by Spotify AB. Audio streaming requires a **Spotify Premium** account and a **Spotify Soloist API key**.
+> **Disclaimer:** `spitefy` is an independent open-source project and is not affiliated with or endorsed by Spotify AB. Audio streaming requires a **Spotify Premium** account and a **Spotify Soloist API key**.
 
 ## Workspace Architecture (Phase 1 Core)
 

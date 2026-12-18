@@ -156,23 +156,23 @@ pub struct Album {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimpleTrack {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub uri: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub duration_ms: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub track_number: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub disc_number: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub explicit: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub is_local: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub artists: Vec<SimpleArtist>,
 }
 
@@ -230,22 +230,25 @@ pub type PlaylistTracksRef = PlaylistItemsRef;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimplePlaylist {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub uri: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
     pub public: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub collaborative: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub snapshot_id: String,
     #[serde(default)]
     pub images: Option<Vec<Image>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub owner: PlaylistOwner,
-    #[serde(default, alias = "tracks")]
+    #[serde(default, alias = "tracks", deserialize_with = "deserialize_null_default")]
     pub items: PlaylistItemsRef,
 }
 
@@ -363,18 +366,96 @@ pub struct ConnectDevice {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectContext {
+    #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub uri: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub href: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectDisallows {
+    #[serde(default)]
+    pub interrupting_playback: bool,
+    #[serde(default)]
+    pub pausing: bool,
+    #[serde(default)]
+    pub resuming: bool,
+    #[serde(default)]
+    pub seeking: bool,
+    #[serde(default)]
+    pub skipping_next: bool,
+    #[serde(default)]
+    pub skipping_prev: bool,
+    #[serde(default)]
+    pub toggling_repeat_context: bool,
+    #[serde(default)]
+    pub toggling_repeat_track: bool,
+    #[serde(default)]
+    pub toggling_shuffle: bool,
+    #[serde(default)]
+    pub transferring_playback: bool,
+}
+
+impl ConnectDisallows {
+    pub fn is_restricted_participant(&self) -> bool {
+        self.interrupting_playback
+            || self.transferring_playback
+            || (self.toggling_shuffle && self.toggling_repeat_context)
+    }
+
+    pub fn any_disallowed(&self) -> bool {
+        self.interrupting_playback
+            || self.pausing
+            || self.resuming
+            || self.seeking
+            || self.skipping_next
+            || self.skipping_prev
+            || self.toggling_repeat_context
+            || self.toggling_repeat_track
+            || self.toggling_shuffle
+            || self.transferring_playback
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectActions {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub disallows: ConnectDisallows,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectPlayerState {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub device: ConnectDevice,
+    #[serde(default)]
+    pub context: Option<ConnectContext>,
+    #[serde(default)]
+    pub timestamp: Option<u64>,
     #[serde(default)]
     pub is_playing: bool,
     #[serde(default)]
     pub progress_ms: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub currently_playing_type: String,
     #[serde(default)]
     pub item: Option<Track>,
     #[serde(default)]
     pub shuffle_state: bool,
     #[serde(default)]
+    pub smart_shuffle: bool,
+    #[serde(default)]
     pub repeat_state: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub actions: ConnectActions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayOffset {
+    Position(u32),
+    Uri(String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,4 +498,72 @@ pub(crate) struct AlbumsResponse {
 pub(crate) struct ArtistsResponse {
     #[serde(default)]
     pub(crate) artists: Vec<Option<Artist>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_connect_player_state_with_disallows_and_nullable_context() {
+        let with_ctx = r#"{
+            "device": {
+                "id": "dev-1",
+                "is_active": true,
+                "is_private_session": true,
+                "is_restricted": true,
+                "name": "Living Room Speaker",
+                "type": "Speaker",
+                "volume_percent": 55,
+                "supports_volume": true
+            },
+            "context": {
+                "type": "playlist",
+                "uri": "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M",
+                "href": "https://api.spotify.com/v1/playlists/37i9dQZF1DXcBWIGoYBM5M"
+            },
+            "timestamp": 1734500000000,
+            "is_playing": true,
+            "progress_ms": 12345,
+            "currently_playing_type": "track",
+            "shuffle_state": false,
+            "smart_shuffle": true,
+            "repeat_state": "context",
+            "actions": {
+                "disallows": {
+                    "seeking": true,
+                    "skipping_prev": true,
+                    "toggling_shuffle": true,
+                    "toggling_repeat_context": true
+                }
+            }
+        }"#;
+        let parsed: ConnectPlayerState = serde_json::from_str(with_ctx).expect("valid player JSON");
+        assert!(parsed.device.is_private_session);
+        assert!(parsed.device.is_restricted);
+        assert!(parsed.smart_shuffle);
+        assert_eq!(parsed.currently_playing_type, "track");
+        assert_eq!(parsed.timestamp, Some(1734500000000));
+        assert_eq!(
+            parsed.context.as_ref().map(|c| c.uri.as_str()),
+            Some("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M")
+        );
+        assert!(parsed.actions.disallows.seeking);
+        assert!(parsed.actions.disallows.skipping_prev);
+        assert!(parsed.actions.disallows.is_restricted_participant());
+        assert!(parsed.actions.disallows.any_disallowed());
+
+        let with_null_ctx = r#"{
+            "device": null,
+            "context": null,
+            "is_playing": false,
+            "currently_playing_type": null,
+            "actions": null
+        }"#;
+        let parsed_null: ConnectPlayerState =
+            serde_json::from_str(with_null_ctx).expect("nullable fields deserialize safely");
+        assert!(parsed_null.context.is_none());
+        assert!(!parsed_null.actions.disallows.any_disallowed());
+        assert!(!parsed_null.actions.disallows.is_restricted_participant());
+    }
 }

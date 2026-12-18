@@ -15,6 +15,7 @@ env_logger.workspace = true
 log.workspace = true
 spite-api = { path = "../spite-api" }
 spite-core = { path = "../spite-core" }
+spite-discovery = { path = "../spite-discovery" }
 spite-soloist = { path = "../spite-soloist" }
 spite-store = { path = "../spite-store" }
 tokio.workspace = true

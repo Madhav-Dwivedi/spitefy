@@ -3,13 +3,14 @@
 use std::path::PathBuf;
 
 use egui::{Color32, CornerRadius, Frame, Margin, Order, Rect, Stroke, Ui, pos2, vec2};
-use spite_core::{TrackRef, TrackSource};
+use spite_api::PlayOffset;
+use spite_core::{PlaybackStatus, TrackRef, TrackSource};
 
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
 use crate::fonts::{self, icon};
 use crate::preset;
-use crate::state::{ContextMenuTarget, PlaylistDrag, Route, UiState};
+use crate::state::{ContextMenuTarget, PlaylistDrag, Route, TrackSort, UiState};
 use crate::theme;
 use crate::views::{home, widgets};
 
@@ -46,7 +47,14 @@ pub fn draw_playlist(
         .map(|i| i.url.clone())
         .unwrap_or_default();
     let owner = pl.owner.display_name.as_deref().unwrap_or(&pl.owner.id);
+    let is_owner = state
+        .app
+        .auth
+        .user_id
+        .as_deref()
+        .is_some_and(|uid| !uid.is_empty() && uid == pl.owner.id);
     let pinned = state.is_pinned(&pl.id);
+    let is_playing = state.app.playback.status == PlaybackStatus::Playing;
 
     hero_header(
         ui,
@@ -73,11 +81,19 @@ pub fn draw_playlist(
                 if widgets::primary_btn(ui, "Play", accent).clicked() {
                     reqs.push(UiRequest::PlayUri(pl.uri.clone()));
                 }
-                if widgets::secondary_btn(ui, "Edit Details").clicked() {
-                    state.edit_playlist_name = pl.name.clone();
-                    state.edit_playlist_desc = pl.description.clone().unwrap_or_default();
-                    state.edit_playlist_public = pl.public.unwrap_or(false);
-                    state.edit_playlist_open = !state.edit_playlist_open;
+                if is_owner {
+                    if widgets::secondary_btn(ui, "Edit Details").clicked() {
+                        state.edit_playlist_name = pl.name.clone();
+                        state.edit_playlist_desc = pl.description.clone().unwrap_or_default();
+                        state.edit_playlist_public = pl.public.unwrap_or(false);
+                        state.edit_playlist_open = !state.edit_playlist_open;
+                    }
+                } else {
+                    let following = state.playlist_following.unwrap_or(false);
+                    let follow_lbl = if following { "Following" } else { "Follow" };
+                    if widgets::secondary_btn(ui, follow_lbl).clicked() {
+                        reqs.push(UiRequest::ToggleFollowPlaylist(pl.id.clone()));
+                    }
                 }
                 if widgets::secondary_btn(ui, if pinned { "Unpin" } else { "Pin" }).clicked() {
                     let mut next = state.app.settings.pinned_playlists.clone();
@@ -97,7 +113,7 @@ pub fn draw_playlist(
         },
     );
 
-    if state.edit_playlist_open {
+    if is_owner && state.edit_playlist_open {
         ui.add_space(14.0);
         Frame::NONE
             .fill(theme::glass(0.06))
@@ -199,97 +215,144 @@ pub fn draw_playlist(
     } else {
         String::new()
     };
-    let can_reorder = filter.is_empty();
-    let mut row_rects: Vec<(usize, Rect)> = Vec::with_capacity(items.len());
-    let mut matched_any = false;
+    let can_reorder = is_owner && filter.is_empty() && state.playlist_sort == TrackSort::Default;
+    widgets::track_sort_chips(ui, &mut state.playlist_sort, accent);
+    ui.add_space(6.0);
 
-    for (idx, item) in items.iter().enumerate() {
-        if let Some(t) = item.track() {
-            let tr = TrackRef::from_api_track(t);
-            if !widgets::matches_filter(&filter, &[&tr.name, &tr.artist_line(), &tr.album_name]) {
-                continue;
-            }
-            matched_any = true;
-            let is_saved = !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id);
-            let row = if can_reorder {
-                widgets::track_row_reorderable(
-                    ui,
-                    covers,
-                    ("pl_tr", &pl.id, idx, &tr.uri),
-                    width,
-                    Some(idx),
-                    &tr.cover_url,
-                    &tr.name,
-                    &tr.artist_line(),
-                    (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
-                    tr.duration_ms,
-                    tr.uri == current_uri,
-                    is_saved,
-                    accent,
-                    true,
-                )
+    let mut entries: Vec<(usize, TrackRef)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| item.track().map(|t| (idx, TrackRef::from_api_track(t))))
+        .filter(|(_, tr)| {
+            widgets::matches_filter(&filter, &[&tr.name, &tr.artist_line(), &tr.album_name])
+        })
+        .collect();
+
+    if state.playlist_sort != TrackSort::Default {
+        widgets::sort_tracks(&mut entries, state.playlist_sort, |(_, tr)| {
+            (
+                &tr.name,
+                tr.artists.first().map(String::as_str).unwrap_or(""),
+                &tr.album_name,
+                tr.duration_ms,
+            )
+        });
+    }
+
+    let mut row_rects: Vec<(usize, Rect)> = Vec::with_capacity(entries.len());
+    let matched_any = !entries.is_empty();
+
+    for (disp_idx, (idx, tr)) in entries.into_iter().enumerate() {
+        let is_cur = tr.uri == current_uri;
+        let is_saved = !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id);
+        let row = if can_reorder {
+            widgets::track_row_reorderable(
+                ui,
+                covers,
+                ("pl_tr", &pl.id, idx, &tr.uri),
+                width,
+                Some(disp_idx),
+                &tr.cover_url,
+                &tr.name,
+                &tr.artist_line(),
+                (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
+                tr.duration_ms,
+                is_cur,
+                is_playing,
+                is_saved,
+                accent,
+                true,
+            )
+        } else {
+            widgets::track_row(
+                ui,
+                covers,
+                ("pl_tr", &pl.id, idx, &tr.uri),
+                width,
+                Some(disp_idx),
+                &tr.cover_url,
+                &tr.name,
+                &tr.artist_line(),
+                (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
+                tr.duration_ms,
+                is_cur,
+                is_playing,
+                is_saved,
+                accent,
+                true,
+            )
+        };
+        row_rects.push((idx, row.rect));
+
+        if can_reorder && row.drag_started {
+            state.playlist_drag = Some(PlaylistDrag {
+                playlist_id: pl.id.clone(),
+                from_idx: idx,
+                track_name: tr.name.clone(),
+                snapshot_id: snap.map(str::to_owned),
+            });
+        }
+
+        if row.play {
+            if is_cur {
+                if is_playing {
+                    reqs.push(UiRequest::Pause);
+                } else {
+                    reqs.push(UiRequest::Play);
+                }
             } else {
-                widgets::track_row(
-                    ui,
-                    covers,
-                    ("pl_tr", &pl.id, idx, &tr.uri),
-                    width,
-                    Some(idx),
-                    &tr.cover_url,
-                    &tr.name,
-                    &tr.artist_line(),
-                    (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
-                    tr.duration_ms,
-                    tr.uri == current_uri,
-                    is_saved,
-                    accent,
-                    true,
-                )
-            };
-            row_rects.push((idx, row.rect));
-
-            if can_reorder && row.drag_started {
-                state.playlist_drag = Some(PlaylistDrag {
-                    playlist_id: pl.id.clone(),
-                    from_idx: idx,
-                    track_name: tr.name.clone(),
-                    snapshot_id: snap.map(str::to_owned),
+                reqs.push(UiRequest::PlayContext {
+                    context_uri: pl.uri.clone(),
+                    offset: Some(PlayOffset::Uri(tr.uri.clone())),
+                    fallback_track_uri: Some(tr.uri.clone()),
                 });
             }
-
-            if row.play {
-                reqs.push(UiRequest::PlayUri(tr.uri.clone()));
-            } else if row.toggle_save && !tr.id.is_empty() {
-                reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
-            } else if row.artist_clicked
-                && let Some(aid) = tr.artist_ids.first().filter(|s| !s.is_empty())
-            {
-                state.loading_detail = true;
-                state.navigate(Route::Artist(aid.clone()));
-                reqs.push(UiRequest::LoadArtist(aid.clone()));
-            } else if row.album_clicked && !tr.album_id.is_empty() {
-                state.loading_detail = true;
-                state.navigate(Route::Album(tr.album_id.clone()));
-                reqs.push(UiRequest::LoadAlbum(tr.album_id.clone()));
-            } else if row.menu {
-                let pos = row
-                    .menu_pos
-                    .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                    .unwrap_or(row.rect.center());
-                state.open_context_menu(
-                    ui.ctx(),
-                    pos,
-                    ContextMenuTarget::Track {
-                        track: tr,
-                        playlist_ctx: Some((pl.id.clone(), snap.map(str::to_owned))),
-                    },
-                );
-            }
+        } else if row.toggle_save && !tr.id.is_empty() {
+            reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
+        } else if row.artist_clicked
+            && let Some(aid) = tr.artist_ids.first().filter(|s| !s.is_empty())
+        {
+            state.loading_detail = true;
+            state.navigate(Route::Artist(aid.clone()));
+            reqs.push(UiRequest::LoadArtist(aid.clone()));
+        } else if row.album_clicked && !tr.album_id.is_empty() {
+            state.loading_detail = true;
+            state.navigate(Route::Album(tr.album_id.clone()));
+            reqs.push(UiRequest::LoadAlbum(tr.album_id.clone()));
+        } else if row.menu {
+            let pos = row
+                .menu_pos
+                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                .unwrap_or(row.rect.center());
+            state.open_context_menu(
+                ui.ctx(),
+                pos,
+                ContextMenuTarget::Track {
+                    track: tr,
+                    playlist_ctx: is_owner.then(|| (pl.id.clone(), snap.map(str::to_owned))),
+                },
+            );
         }
     }
 
     if !matched_any && !filter.is_empty() {
         home::empty_panel(ui, &format!("No playlist tracks match \"{filter}\"."));
+    }
+
+    if items.len() < pl.total_items() as usize {
+        ui.add_space(10.0);
+        let lbl = if state.loading_more {
+            "Loading more tracks…".to_owned()
+        } else {
+            format!("Load more ({} / {})", items.len(), pl.total_items())
+        };
+        if widgets::secondary_btn(ui, &lbl).clicked() && !state.loading_more {
+            state.loading_more = true;
+            reqs.push(UiRequest::LoadPlaylistMore {
+                id: pl.id.clone(),
+                offset: items.len() as u32,
+            });
+        }
     }
 
     if let Some(drag) = state.playlist_drag.clone()
@@ -491,6 +554,7 @@ pub fn draw_album(
         .as_ref()
         .map(|t| t.uri.clone())
         .unwrap_or_default();
+    let is_playing = state.app.playback.status == PlaybackStatus::Playing;
     let width = ui.available_width();
     let filter = if state.page_filter_open {
         state.page_filter_query.trim().to_owned()
@@ -521,6 +585,7 @@ pub fn draw_album(
             continue;
         }
         matched_any = true;
+        let is_cur = tr.uri == current_uri;
         let is_saved = !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id);
         let row = widgets::track_row(
             ui,
@@ -533,13 +598,26 @@ pub fn draw_album(
             &tr.artist_line(),
             None,
             tr.duration_ms,
-            tr.uri == current_uri,
+            is_cur,
+            is_playing,
             is_saved,
             accent,
             true,
         );
         if row.play {
-            reqs.push(UiRequest::PlayUri(tr.uri.clone()));
+            if is_cur {
+                if is_playing {
+                    reqs.push(UiRequest::Pause);
+                } else {
+                    reqs.push(UiRequest::Play);
+                }
+            } else {
+                reqs.push(UiRequest::PlayContext {
+                    context_uri: album.uri.clone(),
+                    offset: Some(PlayOffset::Position(idx as u32)),
+                    fallback_track_uri: Some(tr.uri.clone()),
+                });
+            }
         } else if row.toggle_save && !tr.id.is_empty() {
             reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
         } else if row.artist_clicked
@@ -625,10 +703,14 @@ pub fn draw_artist(
                     reqs.push(UiRequest::ToggleFollowArtist(detail.artist.id.clone()));
                 }
                 if widgets::secondary_btn(ui, "Artist Radio").clicked() {
-                    state.radio_seed_input = detail.artist.name.clone();
-                    state.loading_radio = true;
-                    state.navigate(Route::Discover);
-                    reqs.push(UiRequest::LoadArtistRadio(detail.artist.name.clone()));
+                    crate::views::discover::start_radio(
+                        state,
+                        spite_discovery::RadioSeed::Artist {
+                            name: detail.artist.name.clone(),
+                        },
+                        false,
+                        reqs,
+                    );
                 }
             });
         },
@@ -645,6 +727,7 @@ pub fn draw_artist(
         .as_ref()
         .map(|t| t.uri.clone())
         .unwrap_or_default();
+    let is_playing = state.app.playback.status == PlaybackStatus::Playing;
     let width = ui.available_width();
     let filter = if state.page_filter_open {
         state.page_filter_query.trim().to_owned()
@@ -655,54 +738,69 @@ pub fn draw_artist(
     if detail.top_tracks.is_empty() {
         home::empty_panel(ui, "No top tracks found for this artist.");
     } else {
-        let mut matched_tr = false;
-        for (idx, tr) in detail.top_tracks.iter().enumerate() {
-            if !widgets::matches_filter(&filter, &[&tr.name, &tr.artist_line(), &tr.album_name]) {
-                continue;
-            }
-            matched_tr = true;
-            let is_saved = !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id);
-            let row = widgets::track_row(
-                ui,
-                covers,
-                ("art_tr", &detail.artist.id, idx, &tr.uri),
-                width,
-                Some(idx),
-                &tr.cover_url,
-                &tr.name,
-                &tr.artist_line(),
-                (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
-                tr.duration_ms,
-                tr.uri == current_uri,
-                is_saved,
-                accent,
-                true,
-            );
-            if row.play {
-                reqs.push(UiRequest::PlayUri(tr.uri.clone()));
-            } else if row.toggle_save && !tr.id.is_empty() {
-                reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
-            } else if row.album_clicked && !tr.album_id.is_empty() {
-                state.loading_detail = true;
-                state.navigate(Route::Album(tr.album_id.clone()));
-                reqs.push(UiRequest::LoadAlbum(tr.album_id.clone()));
-            } else if row.menu {
-                let pos = row
-                    .menu_pos
-                    .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                    .unwrap_or(row.rect.center());
-                state.open_context_menu(
-                    ui.ctx(),
-                    pos,
-                    ContextMenuTarget::Track {
-                        track: tr.clone(),
-                        playlist_ctx: None,
-                    },
-                );
-            }
-        }
-        if !matched_tr && !filter.is_empty() {
+        let filtered_tracks: Vec<&TrackRef> = detail
+            .top_tracks
+            .iter()
+            .filter(|tr| widgets::matches_filter(&filter, &[&tr.name, &tr.artist_line(), &tr.album_name]))
+            .collect();
+        if filtered_tracks.is_empty() {
             home::empty_panel(ui, &format!("No tracks match \"{filter}\"."));
+        } else {
+            let uris: Vec<String> = filtered_tracks.iter().map(|tr| tr.uri.clone()).collect();
+            for (idx, tr) in filtered_tracks.iter().enumerate() {
+                let is_cur = tr.uri == current_uri;
+                let is_saved = !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id);
+                let row = widgets::track_row(
+                    ui,
+                    covers,
+                    ("art_tr", &detail.artist.id, idx, &tr.uri),
+                    width,
+                    Some(idx),
+                    &tr.cover_url,
+                    &tr.name,
+                    &tr.artist_line(),
+                    (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
+                    tr.duration_ms,
+                    is_cur,
+                    is_playing,
+                    is_saved,
+                    accent,
+                    true,
+                );
+                if row.play {
+                    if is_cur {
+                        if is_playing {
+                            reqs.push(UiRequest::Pause);
+                        } else {
+                            reqs.push(UiRequest::Play);
+                        }
+                    } else {
+                        reqs.push(UiRequest::PlayTrackList {
+                            uris: uris.clone(),
+                            start_index: idx,
+                        });
+                    }
+                } else if row.toggle_save && !tr.id.is_empty() {
+                    reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
+                } else if row.album_clicked && !tr.album_id.is_empty() {
+                    state.loading_detail = true;
+                    state.navigate(Route::Album(tr.album_id.clone()));
+                    reqs.push(UiRequest::LoadAlbum(tr.album_id.clone()));
+                } else if row.menu {
+                    let pos = row
+                        .menu_pos
+                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        .unwrap_or(row.rect.center());
+                    state.open_context_menu(
+                        ui.ctx(),
+                        pos,
+                        ContextMenuTarget::Track {
+                            track: (*tr).clone(),
+                            playlist_ctx: None,
+                        },
+                    );
+                }
+            }
         }
     }
 

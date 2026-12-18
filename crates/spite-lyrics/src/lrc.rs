@@ -6,8 +6,14 @@ use crate::{LyricLine, LyricWord, Lyrics, LyricsProvider, SyncKind};
 pub fn parse_timestamp_ms(raw: &str) -> Option<u32> {
     let raw = raw.trim();
     let (mins_str, sec_part) = raw.split_once(':')?;
+    if !mins_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let mins: u32 = mins_str.parse().ok()?;
     let (secs_str, frac_ms) = if let Some((s, f)) = sec_part.split_once('.') {
+        if !f.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let frac = match f.len() {
             0 => 0,
             1 => f.parse::<u32>().ok()? * 100,
@@ -18,6 +24,9 @@ pub fn parse_timestamp_ms(raw: &str) -> Option<u32> {
     } else {
         (sec_part, 0)
     };
+    if !secs_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let secs: u32 = secs_str.parse().ok()?;
     Some(
         mins.saturating_mul(60_000)
@@ -41,16 +50,23 @@ fn parse_enhanced_words(body: &str, line_start_ms: u32) -> Option<(String, Vec<L
         let segment = &body[cursor..open];
         if !segment.is_empty() {
             plain.push_str(segment);
-            if found_tag {
-                words.push(LyricWord {
-                    text: segment.to_owned(),
-                    start_ms: current_start,
-                    end_ms: current_start,
-                    is_background: false,
-                });
-            }
+            words.push(LyricWord {
+                text: segment.to_owned(),
+                start_ms: current_start,
+                end_ms: current_start,
+                is_background: false,
+            });
         }
         let Some(rel_close) = body[open + 1..].find('>') else {
+            let unclosed = &body[open..];
+            plain.push_str(unclosed);
+            words.push(LyricWord {
+                text: unclosed.to_owned(),
+                start_ms: current_start,
+                end_ms: current_start.saturating_add(500),
+                is_background: false,
+            });
+            cursor = body.len();
             break;
         };
         let close = open + 1 + rel_close;
@@ -65,7 +81,14 @@ fn parse_enhanced_words(body: &str, line_start_ms: u32) -> Option<(String, Vec<L
             found_tag = true;
             cursor = close + 1;
         } else {
-            plain.push_str(&body[open..=close]);
+            let raw_tag = &body[open..=close];
+            plain.push_str(raw_tag);
+            words.push(LyricWord {
+                text: raw_tag.to_owned(),
+                start_ms: current_start,
+                end_ms: current_start,
+                is_background: false,
+            });
             cursor = close + 1;
         }
     }
@@ -73,14 +96,12 @@ fn parse_enhanced_words(body: &str, line_start_ms: u32) -> Option<(String, Vec<L
     let tail = &body[cursor..];
     if !tail.is_empty() {
         plain.push_str(tail);
-        if found_tag {
-            words.push(LyricWord {
-                text: tail.to_owned(),
-                start_ms: current_start,
-                end_ms: current_start.saturating_add(500),
-                is_background: false,
-            });
-        }
+        words.push(LyricWord {
+            text: tail.to_owned(),
+            start_ms: current_start,
+            end_ms: current_start.saturating_add(500),
+            is_background: false,
+        });
     }
 
     if found_tag && !words.is_empty() {
@@ -110,14 +131,19 @@ pub fn parse_lrc(input: &str, provider: LyricsProvider) -> Option<Lyrics> {
             if let Some(ts) = parse_timestamp_ms(tag) {
                 timestamps.push(ts);
                 rest = rest[end + 1..].trim_start();
-            } else if let Some(off) = tag.strip_prefix("offset:") {
-                if let Ok(parsed) = off.trim().parse::<i32>() {
+            } else if timestamps.is_empty()
+                && let Some((key, val)) = tag.split_once(':')
+                && key.trim().eq_ignore_ascii_case("offset")
+            {
+                if let Ok(parsed) = val.trim().parse::<i32>() {
                     offset_ms = parsed;
                 }
                 rest = "";
                 break;
             } else {
-                rest = "";
+                if timestamps.is_empty() {
+                    rest = "";
+                }
                 break;
             }
         }
@@ -235,5 +261,27 @@ mod tests {
         assert_eq!(parsed.sync_kind, SyncKind::Unsynced);
         assert_eq!(parsed.lines.len(), 2);
         assert!(parsed.active_line_at(10_000).is_none());
+    }
+
+    #[test]
+    fn handles_utf8_timestamps_leading_enhanced_words_and_bracketed_text() {
+        assert_eq!(parse_timestamp_ms("00:01.éé"), None);
+        assert_eq!(parse_timestamp_ms("00:01.2345"), Some(1_234));
+
+        let enhanced_leading = "[00:05.00]Lead <00:05.50>mid <unclosed\n";
+        let parsed = parse_lrc(enhanced_leading, LyricsProvider::Unison).unwrap();
+        assert_eq!(parsed.sync_kind, SyncKind::Word);
+        assert_eq!(parsed.lines[0].words.len(), 3);
+        assert_eq!(parsed.lines[0].words[0].text, "Lead ");
+        assert_eq!(parsed.lines[0].words[0].start_ms, 5_000);
+        assert_eq!(parsed.lines[0].words[0].end_ms, 5_500);
+        assert_eq!(parsed.lines[0].words[1].text, "mid ");
+        assert_eq!(parsed.lines[0].words[2].text, "<unclosed");
+
+        let bracketed = "[offset:250]\n[00:10.00][Chorus] Sing along\n";
+        let parsed_b = parse_lrc(bracketed, LyricsProvider::Lrclib).unwrap();
+        assert_eq!(parsed_b.offset_ms, 250);
+        assert_eq!(parsed_b.lines.len(), 1);
+        assert_eq!(parsed_b.lines[0].text, "[Chorus] Sing along");
     }
 }

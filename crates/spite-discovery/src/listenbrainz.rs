@@ -8,7 +8,7 @@ use thiserror::Error;
 
 const LB_API_BASE: &str = "https://api.listenbrainz.org/1";
 const MB_API_BASE: &str = "https://musicbrainz.org/ws/2";
-const USER_AGENT: &str = "spite-fy/0.2.0 (https://github.com/Madhav-Dwivedi/spite-fy)";
+const USER_AGENT: &str = "spitefy/0.2.0 (https://github.com/Madhav-Dwivedi/spitefy)";
 
 #[derive(Debug, Error)]
 pub enum ListenBrainzError {
@@ -77,6 +77,14 @@ pub struct CreatedForPlaylist {
     pub annotation: String,
     pub creator: String,
     pub date: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedForTrack {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub recording_mbid: String,
 }
 
 #[derive(Deserialize)]
@@ -190,8 +198,24 @@ impl ListenBrainzClient {
         mode: &str,
         max_similar_artists: u8,
     ) -> Result<(Vec<SimilarArtist>, Vec<LbRadioTrack>), ListenBrainzError> {
+        self.artist_radio_with_popularity(artist_mbid, mode, max_similar_artists, 0, 100)
+            .await
+    }
+
+    pub async fn artist_radio_with_popularity(
+        &self,
+        artist_mbid: &str,
+        mode: &str,
+        max_similar_artists: u8,
+        pop_begin: u8,
+        pop_end: u8,
+    ) -> Result<(Vec<SimilarArtist>, Vec<LbRadioTrack>), ListenBrainzError> {
         let url = format!("{LB_API_BASE}/lb-radio/artist/{artist_mbid}");
         let max_sim = max_similar_artists.clamp(1, 25).to_string();
+        let begin = pop_begin.min(100);
+        let end = pop_end.min(100).max(begin);
+        let begin_s = begin.to_string();
+        let end_s = end.to_string();
         let resp = self
             .http
             .get(&url)
@@ -199,8 +223,8 @@ impl ListenBrainzClient {
                 ("mode", mode),
                 ("max_similar_artists", max_sim.as_str()),
                 ("max_recordings_per_artist", "3"),
-                ("pop_begin", "0"),
-                ("pop_end", "100"),
+                ("pop_begin", begin_s.as_str()),
+                ("pop_end", end_s.as_str()),
             ])
             .send()
             .await
@@ -254,6 +278,36 @@ impl ListenBrainzClient {
         let text = check_status_and_text(resp).await?;
         parse_created_for_json(&text)
     }
+
+    pub async fn playlist_tracks(
+        &self,
+        identifier_or_mbid: &str,
+    ) -> Result<Vec<CreatedForTrack>, ListenBrainzError> {
+        let Some(mbid) = extract_playlist_mbid(identifier_or_mbid) else {
+            return Ok(Vec::new());
+        };
+        let url = format!("{LB_API_BASE}/playlist/{mbid}");
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| ListenBrainzError::Network(e.to_string()))?;
+        let text = check_status_and_text(resp).await?;
+        parse_jspf_playlist_tracks(&text)
+    }
+}
+
+pub fn extract_playlist_mbid(identifier: &str) -> Option<&str> {
+    let trimmed = identifier.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
 }
 
 impl Default for ListenBrainzClient {
@@ -299,6 +353,71 @@ pub fn parse_top_recordings_json(raw: &str) -> Result<Vec<TopRecording>, ListenB
         }
     }
     Ok(out)
+}
+
+pub fn parse_jspf_playlist_tracks(raw: &str) -> Result<Vec<CreatedForTrack>, ListenBrainzError> {
+    let value: Value =
+        serde_json::from_str(raw).map_err(|e| ListenBrainzError::Decode(e.to_string()))?;
+    let pl = value.get("playlist").unwrap_or(&value);
+    let Some(items) = pl.get("track").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let artist = item
+            .get("creator")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        if title.is_empty() || artist.is_empty() {
+            continue;
+        }
+        let album = item
+            .get("album")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let recording_mbid = extract_recording_mbid(item.get("identifier")).unwrap_or_default();
+        out.push(CreatedForTrack {
+            title,
+            artist,
+            album,
+            recording_mbid,
+        });
+    }
+    Ok(out)
+}
+
+fn extract_recording_mbid(identifier: Option<&Value>) -> Option<String> {
+    let extract_one = |s: &str| -> Option<String> {
+        let clean = s.trim().trim_end_matches('/');
+        if clean.is_empty() {
+            return None;
+        }
+        if let Some((_, tail)) = clean.rsplit_once("/recording/") {
+            let seg = tail.split(['/', '?', '#']).next().unwrap_or("").trim();
+            if !seg.is_empty() {
+                return Some(seg.to_owned());
+            }
+        }
+        None
+    };
+    match identifier {
+        Some(Value::String(s)) => extract_one(s),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .find_map(extract_one),
+        _ => None,
+    }
 }
 
 pub fn parse_lb_radio_json(
@@ -541,5 +660,39 @@ mod tests {
         let names = parse_recording_metadata_names(json).unwrap();
         assert_eq!(names.len(), 1);
         assert_eq!(names.get("mbid-1").map(String::as_str), Some("Papercut"));
+    }
+
+    #[test]
+    fn parses_jspf_playlist_tracks_and_extracts_mbid() {
+        assert_eq!(
+            extract_playlist_mbid("https://listenbrainz.org/playlist/1111-2222-3333/"),
+            Some("1111-2222-3333")
+        );
+        assert_eq!(extract_playlist_mbid("bare-mbid"), Some("bare-mbid"));
+        assert_eq!(extract_playlist_mbid("   "), None);
+
+        let jspf = r#"{
+            "playlist": {
+                "title": "Weekly Exploration",
+                "track": [
+                    {
+                        "title": "Nude",
+                        "creator": "Radiohead",
+                        "album": "In Rainbows",
+                        "identifier": ["https://musicbrainz.org/recording/rec-mbid-1"]
+                    },
+                    {
+                        "title": "Missing Artist",
+                        "creator": ""
+                    }
+                ]
+            }
+        }"#;
+        let tracks = parse_jspf_playlist_tracks(jspf).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].title, "Nude");
+        assert_eq!(tracks[0].artist, "Radiohead");
+        assert_eq!(tracks[0].album, "In Rainbows");
+        assert_eq!(tracks[0].recording_mbid, "rec-mbid-1");
     }
 }

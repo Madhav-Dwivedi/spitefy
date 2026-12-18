@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "spite-fy"
+name = "spitefy"
 path = "src/main.rs"
 
 [dependencies]

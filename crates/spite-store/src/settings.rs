@@ -1,8 +1,13 @@
+use std::io::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::db::StoreError;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// User-facing application settings persisted atomically as human-readable JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,6 +36,18 @@ pub struct AppSettings {
     pub classic_titlebar: bool,
     pub bg_speed: f32,
     pub bg_brightness: f32,
+    #[serde(default = "default_true")]
+    pub autoplay_enabled: bool,
+    #[serde(default)]
+    pub discovery_popularity: String,
+    #[serde(default)]
+    pub lastfm_api_key: String,
+    #[serde(default)]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub discord_rpc_enabled: bool,
+    #[serde(default)]
+    pub scrobble_listenbrainz: bool,
 }
 
 fn default_true() -> bool {
@@ -46,7 +63,7 @@ impl Default for AppSettings {
             audio_output_device_id: None,
             volume: 85,
             listenbrainz_username: String::new(),
-            theme_id: "spite-fy".to_owned(),
+            theme_id: "spitefy".to_owned(),
             floating_player_bar: default_true(),
             dynamic_accent: default_true(),
             sidebar_collapsed: false,
@@ -63,6 +80,12 @@ impl Default for AppSettings {
             classic_titlebar: false,
             bg_speed: 1.0,
             bg_brightness: 1.0,
+            autoplay_enabled: default_true(),
+            discovery_popularity: "balanced".to_owned(),
+            lastfm_api_key: String::new(),
+            close_to_tray: false,
+            discord_rpc_enabled: false,
+            scrobble_listenbrainz: false,
         }
     }
 }
@@ -80,18 +103,29 @@ impl AppSettings {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json.as_bytes())?;
-        if std::fs::rename(&tmp, path).is_err() {
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-            }
-            if let Err(err) = std::fs::rename(&tmp, path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(StoreError::Io(err));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+        {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+        }
+        let mut last_err = None;
+        for attempt in 0..5_u32 {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 4 {
+                        std::thread::sleep(Duration::from_millis(10 * u64::from(attempt + 1)));
+                    }
+                }
             }
         }
-        Ok(())
+        let _ = std::fs::remove_file(&tmp);
+        Err(StoreError::Io(last_err.unwrap_or_else(|| {
+            std::io::Error::other("atomic settings rename failed")
+        })))
     }
 }
 
@@ -112,7 +146,7 @@ mod tests {
             audio_output_device_id: Some("dev-1".into()),
             volume: 72,
             listenbrainz_username: "listener".into(),
-            theme_id: "spite-fy".into(),
+            theme_id: "spitefy".into(),
             floating_player_bar: false,
             dynamic_accent: true,
             sidebar_collapsed: true,
@@ -129,10 +163,24 @@ mod tests {
             classic_titlebar: true,
             bg_speed: 1.25,
             bg_brightness: 0.9,
+            autoplay_enabled: false,
+            discovery_popularity: "deep".into(),
+            lastfm_api_key: "abc".into(),
+            close_to_tray: true,
+            discord_rpc_enabled: true,
+            scrobble_listenbrainz: true,
         };
         original.save_atomic(&path).unwrap();
         let loaded = AppSettings::load_or_default(&path);
         assert_eq!(original, loaded);
+
+        // Overwrite existing file atomically without deleting target beforehand.
+        let mut updated = original.clone();
+        updated.volume = 50;
+        updated.autoplay_enabled = true;
+        updated.save_atomic(&path).unwrap();
+        let reloaded = AppSettings::load_or_default(&path);
+        assert_eq!(updated, reloaded);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

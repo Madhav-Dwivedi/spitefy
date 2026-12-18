@@ -16,7 +16,8 @@ pub const REDIRECT_URI: &str = "http://127.0.0.1:5589/callback";
 const AUTH_ENDPOINT: &str = "https://accounts.spotify.com/authorize";
 const TOKEN_ENDPOINT: &str = "https://accounts.spotify.com/api/token";
 const USERINFO_ENDPOINT: &str = "https://api.spotify.com/v1/me";
-const VAULT_SERVICE: &str = "spite-fy";
+const VAULT_SERVICE: &str = "spitefy";
+const LEGACY_VAULT_SERVICE: &str = "spite-fy";
 const VAULT_USER: &str = "spotify-web-api-grant";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -47,6 +48,14 @@ pub struct AuthStatus {
     pub authorization_pending: bool,
     pub authorization_url: Option<String>,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TokenError {
+    #[error("{0}")]
+    NotAuthenticated(String),
+    #[error("{0}")]
+    Transient(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,7 +128,22 @@ impl VaultMode {
                     Ok(raw) => serde_json::from_str(&raw).map(Some).map_err(|_| {
                         "stored Spotify OAuth grant is damaged; disconnect to clear it".to_owned()
                     }),
-                    Err(keyring::Error::NoEntry) => Ok(None),
+                    Err(keyring::Error::NoEntry) => {
+                        match legacy_vault()?.get_password() {
+                            Ok(raw) => {
+                                let grant: StoredGrant = serde_json::from_str(&raw).map_err(|_| {
+                                    "stored Spotify OAuth grant is damaged; disconnect to clear it".to_owned()
+                                })?;
+                                let _ = vault().and_then(|v| v.set_password(&raw).map_err(|_| String::new()));
+                                Ok(Some(grant))
+                            }
+                            Err(keyring::Error::NoEntry) => Ok(None),
+                            Err(err) => {
+                                log::warn!("failed to read legacy Spotify OAuth grant from keyring: {err}");
+                                Err("could not read Spotify OAuth grant from credential store".to_owned())
+                            }
+                        }
+                    }
                     Err(err) => {
                         log::warn!("failed to read Spotify OAuth grant from keyring: {err}");
                         Err("could not read Spotify OAuth grant from credential store".to_owned())
@@ -162,6 +186,9 @@ impl VaultMode {
     async fn erase(&self) -> Result<(), String> {
         match self {
             Self::Keyring => vault_blocking("could not erase Spotify OAuth grant", || {
+                if let Ok(legacy) = legacy_vault() {
+                    let _ = legacy.delete_credential();
+                }
                 match vault()?.delete_credential() {
                     Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
                     Err(err) => {
@@ -181,13 +208,22 @@ impl VaultMode {
 }
 
 fn vault() -> Result<keyring::Entry, String> {
+    vault_for(VAULT_SERVICE)
+}
+
+fn legacy_vault() -> Result<keyring::Entry, String> {
+    vault_for(LEGACY_VAULT_SERVICE)
+}
+
+fn vault_for(service: &str) -> Result<keyring::Entry, String> {
     #[cfg(any(windows, target_os = "macos"))]
     {
-        keyring::Entry::new(VAULT_SERVICE, VAULT_USER)
+        keyring::Entry::new(service, VAULT_USER)
             .map_err(|_| "native credential store unavailable".to_owned())
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
+        let _ = service;
         Err("native credential store unavailable on this platform".to_owned())
     }
 }
@@ -256,7 +292,7 @@ impl SpotifyAuth {
         let initial_status = build_status(&initial_session);
         let (status_tx, _) = watch::channel(initial_status);
         let http = Client::builder()
-            .user_agent("spite-fy/0.2.0")
+            .user_agent("spitefy/0.2.0")
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
             .build()
@@ -412,6 +448,7 @@ impl SpotifyAuth {
     /// Cancels an active browser OAuth flow and waits until port `5589` is
     /// completely closed so a retry can immediately re-bind.
     pub async fn cancel_authorization(&self) -> AuthStatus {
+        let _op = self.op_lock.lock().await;
         let pending = self.take_pending_locked();
         await_pending_close(pending).await;
         let mut session = self.session.lock();
@@ -497,17 +534,24 @@ impl SpotifyAuth {
     }
 
     /// Returns a valid bearer access token, refreshing transparently when within
-    /// 60 seconds of expiry or when `force_refresh` is requested (e.g. after 401).
-    pub async fn access_token(&self, force_refresh: bool) -> Result<String, String> {
+    /// 60 seconds of expiry or when `failed_token` matches the active cached token
+    /// (e.g. after 401), coalescing concurrent refreshes across tasks.
+    pub async fn access_token_for_retry(
+        &self,
+        failed_token: Option<&str>,
+    ) -> Result<String, TokenError> {
         if !self.session.lock().loaded {
             let _ = self.restore_session().await;
         }
         {
             let session = self.session.lock();
             let Some(grant) = session.grant.as_ref() else {
-                return Err("Spotify Web API is not signed in.".to_owned());
+                return Err(TokenError::NotAuthenticated(
+                    "Spotify Web API is not signed in.".to_owned(),
+                ));
             };
-            if !force_refresh && now_secs().saturating_add(60) < grant.expires_at {
+            let matches_failed = failed_token.is_some_and(|ft| ft == grant.access_token);
+            if !matches_failed && now_secs().saturating_add(60) < grant.expires_at {
                 return Ok(grant.access_token.clone());
             }
         }
@@ -516,9 +560,12 @@ impl SpotifyAuth {
         let (client_id, existing_grant) = {
             let session = self.session.lock();
             let Some(grant) = session.grant.clone() else {
-                return Err("Spotify Web API is not signed in.".to_owned());
+                return Err(TokenError::NotAuthenticated(
+                    "Spotify Web API is not signed in.".to_owned(),
+                ));
             };
-            if !force_refresh && now_secs().saturating_add(60) < grant.expires_at {
+            let matches_failed = failed_token.is_some_and(|ft| ft == grant.access_token);
+            if !matches_failed && now_secs().saturating_add(60) < grant.expires_at {
                 return Ok(grant.access_token);
             }
             (grant.client_id.clone(), grant)
@@ -545,10 +592,29 @@ impl SpotifyAuth {
                     session.grant = None;
                     session.error = Some(err.message.clone());
                     self.publish_status(&session);
+                    Err(TokenError::NotAuthenticated(err.message))
+                } else {
+                    Err(TokenError::Transient(err.message))
                 }
-                Err(err.message)
             }
         }
+    }
+
+    /// Returns a valid bearer access token, refreshing transparently when within
+    /// 60 seconds of expiry or when `force_refresh` is requested (e.g. after 401).
+    pub async fn access_token(&self, force_refresh: bool) -> Result<String, String> {
+        let failed = if force_refresh {
+            self.session
+                .lock()
+                .grant
+                .as_ref()
+                .map(|g| g.access_token.clone())
+        } else {
+            None
+        };
+        self.access_token_for_retry(failed.as_deref())
+            .await
+            .map_err(|e| e.to_string())
     }
 
     fn take_pending_locked(&self) -> Option<PendingAuth> {
@@ -702,6 +768,12 @@ impl SpotifyAuth {
             .send()
             .await
             .map_err(|e| format!("could not fetch Spotify user profile: {e}"))?;
+        if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            return Err(
+                "Spotify profile request returned 403 Forbidden. Make sure this Spotify account is on your app's Dashboard User Management allowlist (Personal tier allows owner + up to 5 users) and that the app owner has Spotify Premium."
+                    .to_owned(),
+            );
+        }
         if !resp.status().is_success() {
             return Err(format!(
                 "Spotify profile request failed with HTTP {}",
@@ -790,7 +862,7 @@ async fn await_callback(
                 match read_callback_request(&mut stream, expected_state).await {
                     CallbackOutcome::Ignore => continue,
                     CallbackOutcome::Code(code) => {
-                        let _ = write_callback_html(&mut stream, true, "Signed in to spite-fy. You can close this tab.").await;
+                        let _ = write_callback_html(&mut stream, true, "Signed in to spitefy. You can close this tab.").await;
                         drop(listener);
                         return Ok(code);
                     }
@@ -867,7 +939,7 @@ async fn write_callback_html(
     message: &str,
 ) -> std::io::Result<()> {
     let status = if ok { "200 OK" } else { "400 Bad Request" };
-    let title = if ok { "spite-fy Signed In" } else { "spite-fy Sign-In Failed" };
+    let title = if ok { "spitefy Signed In" } else { "spitefy Sign-In Failed" };
     let safe_msg = message
         .replace('&', "&amp;")
         .replace('<', "&lt;")

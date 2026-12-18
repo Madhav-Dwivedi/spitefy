@@ -34,12 +34,12 @@ fn main() -> eframe::Result<()> {
     let active_renderer = renderer::init(&early_settings.renderer);
     let backdrop_active = win_backdrop::init(&early_settings.window_backdrop, active_renderer);
     log::info!(
-        "starting spite-fy: renderer={active_renderer:?}, backdrop_active={backdrop_active}"
+        "starting spitefy: renderer={active_renderer:?}, backdrop_active={backdrop_active}"
     );
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("spite-fy")
-        .with_app_id("spite-fy")
+        .with_title("spitefy")
+        .with_app_id("spitefy")
         .with_decorations(!views::titlebar::custom())
         .with_inner_size([1240.0, 800.0])
         .with_min_inner_size([840.0, 560.0]);
@@ -63,7 +63,7 @@ fn main() -> eframe::Result<()> {
 
     let started = Cell::new(false);
     let run = eframe::run_native(
-        "spite-fy",
+        "spitefy",
         native_options,
         Box::new(|cc| {
             let gl_vendor = cc.gl.as_ref().map(|gl| {

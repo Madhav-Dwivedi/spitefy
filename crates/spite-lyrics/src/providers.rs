@@ -53,7 +53,9 @@ pub async fn fetch_lyrics(
 
     if let Some(mut lyrics) = resolved {
         cache::save_cached(cache_dir, &query.track_key, &lyrics);
-        lyrics.offset_ms = cache::load_offset(cache_dir, &query.track_key);
+        if let Some(override_ms) = cache::load_offset_override(cache_dir, &query.track_key) {
+            lyrics.offset_ms = override_ms;
+        }
         return Ok(Some(lyrics));
     }
 
@@ -79,7 +81,7 @@ async fn fetch_unison(http: &Client, query: &TrackQuery) -> Option<Lyrics> {
 
     let resp = http
         .get(url)
-        .header("User-Agent", "spite-fy/0.2.0")
+        .header("User-Agent", "spitefy/0.2.0")
         .send()
         .await
         .ok()?;
@@ -135,7 +137,7 @@ async fn fetch_lrclib(http: &Client, query: &TrackQuery) -> Option<Lyrics> {
         }
         if let Ok(resp) = http
             .get(url)
-            .header("User-Agent", "spite-fy/0.2.0")
+            .header("User-Agent", "spitefy/0.2.0")
             .send()
             .await
             && resp.status().is_success()
@@ -155,7 +157,7 @@ async fn fetch_lrclib(http: &Client, query: &TrackQuery) -> Option<Lyrics> {
     url.query_pairs_mut().append_pair("q", &search_q);
     let resp = http
         .get(url)
-        .header("User-Agent", "spite-fy/0.2.0")
+        .header("User-Agent", "spitefy/0.2.0")
         .send()
         .await
         .ok()?;

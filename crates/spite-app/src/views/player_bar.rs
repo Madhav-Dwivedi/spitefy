@@ -169,9 +169,14 @@ pub fn draw(
     let mut content_rect = bar_rect.shrink2(vec2(16.0, 6.0));
     if ch.progress_at == ProgressAt::Top {
         let inset = if floating { ch.progress_inset.max(12.0) } else { 0.0 };
+        let scrub_y = if floating {
+            bar_rect.top() - 7.0
+        } else {
+            bar_rect.top()
+        };
         let scrub_rect = Rect::from_min_size(
-            pos2(bar_rect.left() + inset, bar_rect.top() - 7.0),
-            vec2((bar_rect.width() - inset * 2.0).max(40.0), 16.0),
+            pos2(bar_rect.left() + inset, scrub_y),
+            vec2((bar_rect.width() - inset * 2.0).max(40.0), 14.0),
         );
         let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(scrub_rect));
         let scrub = widgets::scrubber(
@@ -185,11 +190,14 @@ pub fn draw(
             prog_fill_col,
             prog_fill_col,
             thumb_px,
-            has_track && duration_ms > 0,
+            has_track && duration_ms > 0 && !state.app.jam.disallows.seeking,
         );
         paint_hover_time_tip(ui, &scrub);
         if let Some(seek_to) = scrub.committed {
             reqs.push(UiRequest::Seek(seek_to));
+        }
+        if !floating {
+            content_rect = content_rect.with_min_y(bar_rect.top() + 10.0);
         }
     } else if ch.progress_at == ProgressAt::Bottom {
         let inset = if floating { ch.progress_inset.max(14.0) } else { 12.0 };
@@ -209,7 +217,7 @@ pub fn draw(
             prog_fill_col,
             prog_fill_col,
             thumb_px,
-            has_track && duration_ms > 0,
+            has_track && duration_ms > 0 && !state.app.jam.disallows.seeking,
         );
         paint_hover_time_tip(ui, &scrub);
         if let Some(seek_to) = scrub.committed {
@@ -220,7 +228,7 @@ pub fn draw(
 
     let total_w = content_rect.width().max(320.0);
     let show_vol = !ch.hide_volume && total_w >= 760.0;
-    let base_right_w: f32 = if show_vol { 286.0 } else { 172.0 };
+    let base_right_w: f32 = if show_vol { 320.0 } else { 206.0 };
     let allow_time = total_w >= 960.0;
 
     match ch.bar_layout {
@@ -582,7 +590,9 @@ fn draw_transport_center(
                 prog_fill,
                 prog_fill,
                 thumb_px,
-                state.app.playback.current_track.is_some() && duration_ms > 0,
+                state.app.playback.current_track.is_some()
+                    && duration_ms > 0
+                    && !state.app.jam.disallows.seeking,
             );
             paint_hover_time_tip(ui, &scrub);
             if let Some(seek_to) = scrub.committed {
@@ -609,6 +619,7 @@ fn draw_transport_buttons(
     let cluster_w = 30.0 + 32.0 + play_sz + 32.0 + 30.0 + gap * 4.0;
     let center_pad = ((ui.available_width() - cluster_w) * 0.5).max(0.0);
     let accent_fg = theme::accent_fg(accent);
+    let dis = &state.app.jam.disallows;
 
     widgets::row_centered(ui, play_sz, |ui| {
         ui.spacing_mut().item_spacing.x = gap;
@@ -616,39 +627,92 @@ fn draw_transport_buttons(
             ui.add_space(center_pad - gap);
         }
         let shuf = state.app.playback.shuffle;
-        if widgets::ghost_icon_btn_colored(
-            ui,
-            icon::SHUFFLE,
-            16.0,
-            30.0,
-            if shuf { accent_fg } else { theme::text_dim() },
-            theme::text(),
-            "Shuffle",
-        )
-        .clicked()
-        {
+        let shuf_idle = if shuf { accent_fg } else { theme::text_dim() };
+        let shuf_col = if dis.toggling_shuffle {
+            theme::with_alpha(shuf_idle, 0.35)
+        } else {
+            shuf_idle
+        };
+        let shuf_resp = ui
+            .add_enabled_ui(!dis.toggling_shuffle, |ui| {
+                widgets::ghost_icon_btn_colored(
+                    ui,
+                    icon::SHUFFLE,
+                    16.0,
+                    30.0,
+                    shuf_col,
+                    theme::text(),
+                    "Shuffle",
+                )
+            })
+            .inner;
+        if dis.toggling_shuffle {
+            shuf_resp.on_disabled_hover_text("Shuffle locked by Jam host");
+        } else if shuf_resp.clicked() {
             reqs.push(UiRequest::SetShuffle(!shuf));
         }
 
-        if widgets::ghost_icon_btn(ui, icon::SKIP_BACK, 18.0, 32.0, "Previous").clicked() {
+        let prev_col = if dis.skipping_prev {
+            theme::with_alpha(theme::text_dim(), 0.35)
+        } else {
+            theme::text_dim()
+        };
+        let prev_resp = ui
+            .add_enabled_ui(!dis.skipping_prev, |ui| {
+                widgets::ghost_icon_btn_colored(
+                    ui,
+                    icon::SKIP_BACK,
+                    18.0,
+                    32.0,
+                    prev_col,
+                    theme::text(),
+                    "Previous",
+                )
+            })
+            .inner;
+        if dis.skipping_prev {
+            prev_resp.on_disabled_hover_text("Previous track locked by Jam host");
+        } else if prev_resp.clicked() {
             reqs.push(UiRequest::Prev);
         }
 
         // Play/Pause primary control styled by PlayButton variant
-        let (play_rect, play_resp) = ui.allocate_exact_size(vec2(play_sz, play_sz), Sense::click());
-        let ph = theme::anim_bool(ui.ctx(), play_resp.id.with("h"), play_resp.hovered(), 0.1);
+        let play_blocked = if is_playing { dis.pausing } else { dis.resuming };
+        let (play_rect, play_resp) = ui.allocate_exact_size(
+            vec2(play_sz, play_sz),
+            if play_blocked {
+                Sense::hover()
+            } else {
+                Sense::click()
+            },
+        );
+        let ph = if play_blocked {
+            0.0
+        } else {
+            theme::anim_bool(ui.ctx(), play_resp.id.with("h"), play_resp.hovered(), 0.1)
+        };
         if ui.is_rect_visible(play_rect) {
             let p = ui.painter();
-            let draw_r = Rect::from_center_size(play_rect.center(), vec2(play_sz, play_sz) * (1.0 + 0.06 * ph));
-            let (fill, fg) = match ch.play_button {
+            let draw_r = Rect::from_center_size(
+                play_rect.center(),
+                vec2(play_sz, play_sz) * (1.0 + 0.06 * ph),
+            );
+            let (base_fill, base_fg) = match ch.play_button {
                 PlayButton::Accent => (accent, theme::on_fill(accent)),
                 PlayButton::Disc => {
-                    let f = if theme::light() { Color32::from_gray(20) } else { Color32::WHITE };
+                    let f = if theme::light() {
+                        Color32::from_gray(20)
+                    } else {
+                        Color32::WHITE
+                    };
                     (f, theme::on_fill(f))
                 }
                 PlayButton::Ghost => (theme::glass(0.14 + 0.08 * ph), theme::text()),
                 PlayButton::Bare => (Color32::TRANSPARENT, theme::text()),
             };
+            let k = if play_blocked { 0.42 } else { 1.0 };
+            let fill = base_fill.gamma_multiply(k);
+            let fg = base_fg.gamma_multiply(k);
             if fill != Color32::TRANSPARENT {
                 p.circle_filled(draw_r.center(), draw_r.width() * 0.5, fill);
             }
@@ -661,18 +725,42 @@ fn draw_transport_buttons(
                 fg,
             );
         }
-        if play_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if play_resp.clicked() {
-            if is_playing {
-                reqs.push(UiRequest::Pause);
-            } else {
-                reqs.push(UiRequest::Play);
+        if play_blocked {
+            play_resp.on_hover_text("Playback control locked by Jam host");
+        } else {
+            if play_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if play_resp.clicked() {
+                if is_playing {
+                    reqs.push(UiRequest::Pause);
+                } else {
+                    reqs.push(UiRequest::Play);
+                }
             }
         }
 
-        if widgets::ghost_icon_btn(ui, icon::SKIP_FORWARD, 18.0, 32.0, "Next").clicked() {
+        let next_col = if dis.skipping_next {
+            theme::with_alpha(theme::text_dim(), 0.35)
+        } else {
+            theme::text_dim()
+        };
+        let next_resp = ui
+            .add_enabled_ui(!dis.skipping_next, |ui| {
+                widgets::ghost_icon_btn_colored(
+                    ui,
+                    icon::SKIP_FORWARD,
+                    18.0,
+                    32.0,
+                    next_col,
+                    theme::text(),
+                    "Next",
+                )
+            })
+            .inner;
+        if dis.skipping_next {
+            next_resp.on_disabled_hover_text("Next track locked by Jam host");
+        } else if next_resp.clicked() {
             reqs.push(UiRequest::Next);
         }
 
@@ -681,14 +769,33 @@ fn draw_transport_buttons(
             RepeatMode::Track => icon::REPEAT_1,
             _ => icon::REPEAT,
         };
-        let rep_col = if rep == RepeatMode::Off {
+        let rep_disabled = dis.toggling_repeat_context && dis.toggling_repeat_track;
+        let rep_idle = if rep == RepeatMode::Off {
             theme::text_dim()
         } else {
             accent_fg
         };
-        if widgets::ghost_icon_btn_colored(ui, rep_glyph, 16.0, 30.0, rep_col, theme::text(), "Repeat")
-            .clicked()
-        {
+        let rep_col = if rep_disabled {
+            theme::with_alpha(rep_idle, 0.35)
+        } else {
+            rep_idle
+        };
+        let rep_resp = ui
+            .add_enabled_ui(!rep_disabled, |ui| {
+                widgets::ghost_icon_btn_colored(
+                    ui,
+                    rep_glyph,
+                    16.0,
+                    30.0,
+                    rep_col,
+                    theme::text(),
+                    "Repeat",
+                )
+            })
+            .inner;
+        if rep_disabled {
+            rep_resp.on_disabled_hover_text("Repeat locked by Jam host");
+        } else if rep_resp.clicked() {
             let next = match rep {
                 RepeatMode::Off => RepeatMode::Context,
                 RepeatMode::Context => RepeatMode::Track,
@@ -817,22 +924,43 @@ fn draw_right_actions(
 
     // Devices / Soloist button
     let dev_active = state.drawer_open && state.drawer_tab == DrawerTab::Devices;
+    let is_remote = matches!(
+        state.app.playback.target,
+        PlaybackTarget::RemoteConnect { .. }
+    );
     let route_col = if dev_active || state.app.playback.target != PlaybackTarget::None {
         accent_fg
     } else {
         theme::text_dim()
     };
-    if widgets::ghost_icon_btn_colored(
+    let route_tip = match &state.app.playback.target {
+        PlaybackTarget::Soloist if state.app.jam.is_active() => {
+            "Devices · spitefy Jam Host Output".to_owned()
+        }
+        PlaybackTarget::Soloist => "Devices · Local spitefy (Soloist)".to_owned(),
+        PlaybackTarget::RemoteConnect { device_name, .. } if state.app.jam.is_active() => {
+            format!("Devices · Jam on {device_name}")
+        }
+        PlaybackTarget::RemoteConnect { device_name, .. } => {
+            format!("Devices · Playing on {device_name}")
+        }
+        PlaybackTarget::Local => "Devices · Local Audio".to_owned(),
+        PlaybackTarget::None => "Connect Devices & Soloist".to_owned(),
+    };
+    let speaker_resp = widgets::ghost_icon_btn_colored(
         ui,
         icon::MONITOR_SPEAKER,
         16.0,
         30.0,
         route_col,
         theme::text(),
-        "Connect Devices & Soloist",
-    )
-    .clicked()
-    {
+        &route_tip,
+    );
+    if (state.app.jam.is_active() || is_remote) && ui.is_rect_visible(speaker_resp.rect) {
+        let dot_pos = pos2(speaker_resp.rect.right() - 5.0, speaker_resp.rect.top() + 5.0);
+        ui.painter().circle_filled(dot_pos, 2.5, accent_fg);
+    }
+    if speaker_resp.clicked() {
         if state.drawer_open && state.drawer_tab == DrawerTab::Devices {
             state.drawer_open = false;
         } else {
@@ -886,6 +1014,39 @@ fn draw_right_actions(
         }
     }
 
+    // Sleep Timer button + popover
+    let now_secs = ui.input(|i| i.time);
+    let sleep_active = state.sleep_timer.is_active();
+    let sleep_tip = if let Some(rem) = state.sleep_timer.remaining_label(now_secs) {
+        format!("Sleep Timer: {rem}")
+    } else {
+        "Sleep Timer".to_owned()
+    };
+    let sleep_btn = widgets::ghost_icon_btn_colored(
+        ui,
+        icon::HISTORY,
+        15.5,
+        30.0,
+        if sleep_active || state.sleep_menu_open {
+            accent_fg
+        } else {
+            theme::text_dim()
+        },
+        theme::text(),
+        &sleep_tip,
+    );
+    let opened_frame_id = egui::Id::unique("sleep_menu_opened_frame");
+    if sleep_btn.clicked() {
+        state.sleep_menu_open = !state.sleep_menu_open;
+        if state.sleep_menu_open {
+            let fnr = ui.ctx().cumulative_frame_nr();
+            ui.ctx().data_mut(|d| d.insert_temp(opened_frame_id, fnr));
+        }
+    }
+    if state.sleep_menu_open {
+        draw_sleep_timer_popover(ui.ctx(), state, sleep_btn.rect, accent, opened_frame_id);
+    }
+
     if show_time && duration_ms > 0 {
         ui.add_space(4.0);
         ui.label(fonts::rich_mono(
@@ -897,6 +1058,136 @@ fn draw_right_actions(
             11.0,
             theme::text_faint(),
         ));
+    }
+}
+
+fn draw_sleep_timer_popover(
+    ctx: &egui::Context,
+    state: &mut UiState,
+    anchor: Rect,
+    accent: Color32,
+    opened_frame_id: egui::Id,
+) {
+    let screen = ctx.content_rect();
+    let pop_w = 212.0;
+    let est_h = 206.0;
+    let x = (anchor.right() - pop_w).clamp(
+        screen.left() + 8.0,
+        (screen.right() - pop_w - 8.0).max(screen.left() + 8.0),
+    );
+    let y = (anchor.top() - est_h - 8.0).max(screen.top() + 8.0);
+    let now = ctx.input(|i| i.time);
+    let mut close = false;
+
+    let area_resp = egui::Area::new(egui::Id::unique("sleep_timer_popover"))
+        .order(egui::Order::Foreground)
+        .movable(false)
+        .fixed_pos(pos2(x, y))
+        .show(ctx, |ui| {
+            widgets::popover_frame(&ctx.global_style())
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    let row_w = pop_w - 22.0;
+                    ui.set_width(row_w);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    widgets::row_centered(ui, 22.0, |ui| {
+                        ui.label(fonts::rich_semibold("Sleep Timer", 13.0, theme::text()));
+                        if let Some(rem) = state.sleep_timer.remaining_label(now) {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(fonts::rich_mono(rem, 11.5, theme::accent_fg(accent)));
+                            });
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.painter().hline(
+                        ui.available_rect_before_wrap().left()
+                            ..=ui.available_rect_before_wrap().right(),
+                        ui.cursor().top(),
+                        Stroke::new(1.0, theme::glass(0.08)),
+                    );
+                    ui.add_space(2.0);
+
+                    let cur_off = !state.sleep_timer.is_active();
+                    let cur_end_track = state.sleep_timer.after_current_track;
+                    let options: [(&str, Option<f64>, bool, bool); 5] = [
+                        ("Off", None, false, cur_off),
+                        ("End of current track", None, true, cur_end_track),
+                        ("15 minutes", Some(15.0 * 60.0), false, false),
+                        ("30 minutes", Some(30.0 * 60.0), false, false),
+                        ("60 minutes", Some(60.0 * 60.0), false, false),
+                    ];
+                    for (label, secs_opt, end_track, active) in options {
+                        let (r, resp) = ui.allocate_exact_size(vec2(row_w, 28.0), Sense::click());
+                        let hv = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.08);
+                        if ui.is_rect_visible(r) {
+                            if active {
+                                ui.painter().rect_filled(
+                                    r,
+                                    CornerRadius::same(6),
+                                    theme::with_alpha(accent, 0.16),
+                                );
+                            } else if hv > 0.01 {
+                                ui.painter().rect_filled(
+                                    r,
+                                    CornerRadius::same(6),
+                                    theme::glass(0.10 * hv),
+                                );
+                            }
+                            let col = if active {
+                                theme::accent_fg(accent)
+                            } else if hv > 0.2 {
+                                theme::text()
+                            } else {
+                                theme::text_dim()
+                            };
+                            ui.painter().text(
+                                pos2(r.left() + 10.0, r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                fonts::regular(12.5),
+                                col,
+                            );
+                        }
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            if end_track {
+                                state.sleep_timer.end_time_secs = None;
+                                state.sleep_timer.after_current_track = true;
+                                state.sleep_timer.last_track_uri = state
+                                    .app
+                                    .playback
+                                    .current_track
+                                    .as_ref()
+                                    .map(|t| t.uri.clone());
+                                state.set_toast("Sleep timer: pausing at end of track.");
+                            } else if let Some(dur) = secs_opt {
+                                state.sleep_timer.after_current_track = false;
+                                state.sleep_timer.last_track_uri = None;
+                                state.sleep_timer.end_time_secs = Some(now + dur);
+                                state.set_toast(format!("Sleep timer set for {label}."));
+                            } else {
+                                state.sleep_timer.clear();
+                                state.set_toast("Sleep timer cancelled.");
+                            }
+                            close = true;
+                        }
+                    }
+                });
+        });
+
+    let pop_rect = area_resp.response.rect;
+    let opened_frame = ctx.data(|d| d.get_temp::<u64>(opened_frame_id).unwrap_or(0));
+    if !close && ctx.cumulative_frame_nr() > opened_frame {
+        let any_click = ctx.input(|i| i.pointer.primary_clicked() || i.pointer.secondary_clicked());
+        let ptr_pos = ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()));
+        if any_click && ptr_pos.is_none_or(|p| !pop_rect.contains(p) && !anchor.contains(p)) {
+            close = true;
+        }
+    }
+    if close {
+        state.sleep_menu_open = false;
     }
 }
 

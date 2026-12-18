@@ -1,52 +1,86 @@
-use egui::{CornerRadius, Margin, RichText, Stroke, pos2};
-use spite_core::TrackRef;
+use egui::{CornerRadius, ScrollArea, Sense, Stroke, pos2, vec2};
 use spite_soloist::SoloistState;
 
 use crate::bridge::UiRequest;
+use crate::controls::{self, cover_box};
 use crate::covers::CoverCache;
+use crate::fonts;
+use crate::icons::Icon;
 use crate::state::{DrawerTab, UiState};
-use crate::theme::{DARK, accent_button, draw_cover, format_ms, status_pill};
+use crate::theme::{ThemePreset, ThemeTokens, status_pill};
+
+use super::karaoke::{self, KaraokeState};
 
 pub fn draw(
     ui: &mut egui::Ui,
     state: &mut UiState,
     covers: &mut CoverCache,
+    preset: &ThemePreset,
+    tokens: &ThemeTokens,
+    karaoke_state: &mut KaraokeState,
     reqs: &mut Vec<UiRequest>,
 ) {
     let rect = ui.max_rect();
     ui.painter().line_segment(
         [pos2(rect.left(), rect.top()), pos2(rect.left(), rect.bottom())],
-        Stroke::new(1.0, DARK.border),
+        Stroke::new(1.0, tokens.border),
     );
 
-    ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if ui
-            .selectable_label(state.drawer_tab == DrawerTab::Queue, "Queue")
-            .clicked()
-        {
-            state.drawer_tab = DrawerTab::Queue;
-            state.loading_queue = true;
-            reqs.push(UiRequest::LoadQueue);
-        }
-        if ui
-            .selectable_label(state.drawer_tab == DrawerTab::Devices, "Devices")
-            .clicked()
-        {
-            state.drawer_tab = DrawerTab::Devices;
-            reqs.push(UiRequest::RefreshDevices);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (tab, label) in [
+            (DrawerTab::Queue, "Queue"),
+            (DrawerTab::Lyrics, "Lyrics"),
+            (DrawerTab::Devices, "Devices"),
+        ] {
+            if controls::pill_tab(ui, label, state.drawer_tab == tab, tokens).clicked() {
+                state.drawer_tab = tab;
+                match tab {
+                    DrawerTab::Queue => {
+                        state.loading_queue = true;
+                        reqs.push(UiRequest::LoadQueue);
+                    }
+                    DrawerTab::Devices => reqs.push(UiRequest::RefreshDevices),
+                    DrawerTab::Lyrics => {}
+                }
+            }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("✕").clicked() {
+            if controls::icon_btn(
+                ui,
+                Icon::WinClose,
+                13.0,
+                vec2(26.0, 26.0),
+                tokens.text_muted,
+                tokens.surface_hover,
+                None,
+                6.0,
+                "Close drawer",
+            )
+            .clicked()
+            {
                 state.drawer_open = false;
             }
         });
     });
-    ui.separator();
+
+    ui.add_space(10.0);
 
     match state.drawer_tab {
-        DrawerTab::Queue => draw_queue(ui, state, covers, reqs),
-        DrawerTab::Devices => draw_devices(ui, state, reqs),
+        DrawerTab::Queue => draw_queue(ui, state, covers, tokens, reqs),
+        DrawerTab::Lyrics => {
+            karaoke::draw(
+                ui,
+                state,
+                karaoke_state,
+                &preset.lyrics,
+                tokens,
+                true,
+                false,
+                reqs,
+            );
+        }
+        DrawerTab::Devices => draw_devices(ui, state, tokens, reqs),
     }
 }
 
@@ -54,12 +88,25 @@ fn draw_queue(
     ui: &mut egui::Ui,
     state: &mut UiState,
     covers: &mut CoverCache,
+    tokens: &ThemeTokens,
     reqs: &mut Vec<UiRequest>,
 ) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Playback Queue").strong());
+        ui.label(fonts::rich_semibold("Upcoming Queue", 13.5, tokens.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Refresh").clicked() && state.app.auth.connected {
+            if controls::icon_btn(
+                ui,
+                Icon::Refresh,
+                13.5,
+                vec2(26.0, 26.0),
+                tokens.text_muted,
+                tokens.surface_hover,
+                None,
+                6.0,
+                "Refresh queue",
+            )
+            .clicked()
+            {
                 state.loading_queue = true;
                 reqs.push(UiRequest::LoadQueue);
             }
@@ -67,211 +114,229 @@ fn draw_queue(
     });
     ui.add_space(6.0);
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        if !state.app.queue.upcoming.is_empty() {
-            ui.label(
-                RichText::new("Soloist Upcoming Queue")
-                    .size(12.0)
-                    .color(DARK.text_muted),
-            );
-            ui.add_space(4.0);
-            let list = state.app.queue.upcoming.clone();
-            for tr in list {
-                compact_track(ui, &tr, covers, reqs);
-            }
-            return;
-        }
+    if state.loading_queue && state.connect_queue.is_none() {
+        ui.spinner();
+        return;
+    }
 
-        if let Some(ref cq) = state.connect_queue {
-            if let Some(ref now) = cq.currently_playing {
-                ui.label(RichText::new("Now Playing").size(12.0).color(DARK.accent));
-                let tr = TrackRef::from_api_track(now);
-                compact_track(ui, &tr, covers, reqs);
-                ui.add_space(8.0);
+    let Some(ref q) = state.connect_queue.clone() else {
+        controls::empty_box(ui, "Click refresh to inspect the active playback queue.", tokens);
+        return;
+    };
+
+    ScrollArea::vertical()
+        .id_salt("drawer_queue_scroll")
+        .show(ui, |ui| {
+            if let Some(ref cur) = q.currently_playing {
+                ui.label(fonts::rich_semibold("Now Playing", 11.5, tokens.text_faint));
+                ui.add_space(4.0);
+                let cur_ref = spite_core::TrackRef::from_api_track(cur);
+                queue_item_row(ui, &cur_ref, covers, tokens, true, reqs);
+                ui.add_space(12.0);
             }
-            ui.label(
-                RichText::new(format!("Up Next ({})", cq.queue.len()))
-                    .size(12.0)
-                    .color(DARK.text_muted),
-            );
+            ui.label(fonts::rich_semibold(
+                format!("Next ({})", q.queue.len()),
+                11.5,
+                tokens.text_faint,
+            ));
             ui.add_space(4.0);
-            let items: Vec<TrackRef> = cq.queue.iter().map(TrackRef::from_api_track).collect();
-            for tr in items {
-                compact_track(ui, &tr, covers, reqs);
+            if q.queue.is_empty() {
+                ui.label(fonts::rich_regular(
+                    "Queue is empty.",
+                    12.0,
+                    tokens.text_muted,
+                ));
+            } else {
+                for item in &q.queue {
+                    let item_ref = spite_core::TrackRef::from_api_track(item);
+                    queue_item_row(ui, &item_ref, covers, tokens, false, reqs);
+                }
             }
-        } else if state.loading_queue {
-            ui.label(RichText::new("Loading queue…").color(DARK.text_muted));
-        } else {
-            ui.label(
-                RichText::new("No active queue items yet. Play something or refresh.")
-                    .color(DARK.text_secondary),
-            );
-        }
-    });
+        });
 }
 
-fn compact_track(
+fn queue_item_row(
     ui: &mut egui::Ui,
-    tr: &TrackRef,
+    track: &spite_core::TrackRef,
     covers: &mut CoverCache,
+    tokens: &ThemeTokens,
+    active: bool,
     reqs: &mut Vec<UiRequest>,
 ) {
-    egui::Frame::NONE
-        .fill(DARK.surface)
-        .stroke(Stroke::new(1.0, DARK.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                draw_cover(ui, covers, &tr.cover_url, 32.0, 4);
-                ui.vertical(|ui| {
-                    ui.set_max_width(155.0);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(&tr.name)
-                                    .size(12.5)
-                                    .color(DARK.text_primary)
-                                    .strong(),
-                            )
-                            .frame(false)
-                            .truncate(),
-                        )
-                        .clicked()
-                        && !tr.uri.is_empty()
-                    {
-                        reqs.push(UiRequest::PlayUri(tr.uri.clone()));
-                    }
-                    ui.label(
-                        RichText::new(tr.artist_line())
-                            .size(11.0)
-                            .color(DARK.text_secondary),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format_ms(tr.duration_ms))
-                            .size(11.0)
-                            .color(DARK.text_muted),
-                    );
-                });
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+    if ui.is_rect_visible(r) {
+        if active {
+            ui.painter()
+                .rect_filled(r, CornerRadius::same(8), tokens.surface);
+        } else if resp.hovered() {
+            ui.painter()
+                .rect_filled(r, CornerRadius::same(8), tokens.surface_hover);
+        }
+    }
+    ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink2(vec2(6.0, 5.0))), |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            cover_box(ui, covers, &track.cover_url, vec2(36.0, 36.0), 6, tokens);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.add(
+                    egui::Label::new(fonts::rich_semibold(
+                        &track.name,
+                        12.5,
+                        if active { tokens.accent } else { tokens.text },
+                    ))
+                    .selectable(false)
+                    .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(fonts::rich_regular(
+                        track.artist_line(),
+                        11.5,
+                        tokens.text_muted,
+                    ))
+                    .selectable(false)
+                    .truncate(),
+                );
             });
         });
-    ui.add_space(4.0);
+    });
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() && !track.uri.is_empty() {
+        reqs.push(UiRequest::PlayUri(track.uri.clone()));
+    }
 }
 
-fn draw_devices(ui: &mut egui::Ui, state: &mut UiState, reqs: &mut Vec<UiRequest>) {
+fn draw_devices(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    tokens: &ThemeTokens,
+    reqs: &mut Vec<UiRequest>,
+) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Playback Devices").strong());
+        ui.label(fonts::rich_semibold("Playback Devices", 13.5, tokens.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Refresh").clicked() && state.app.auth.connected {
+            if controls::icon_btn(
+                ui,
+                Icon::Refresh,
+                13.5,
+                vec2(26.0, 26.0),
+                tokens.text_muted,
+                tokens.surface_hover,
+                None,
+                6.0,
+                "Refresh devices",
+            )
+            .clicked()
+            {
                 reqs.push(UiRequest::RefreshDevices);
-                reqs.push(UiRequest::RefreshConnectState);
             }
         });
     });
+    ui.add_space(8.0);
+
+    controls::card_frame(ui, tokens, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(fonts::rich_semibold(
+                format!("Soloist · {}", state.app.soloist.device_name),
+                13.0,
+                tokens.text,
+            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (lbl, col) = match state.app.soloist.state {
+                    SoloistState::Ready if state.app.soloist.is_active => {
+                        ("Active", tokens.success)
+                    }
+                    SoloistState::Ready => ("Ready", tokens.accent),
+                    SoloistState::NeedsPairing => ("Needs Pair", tokens.warning),
+                    SoloistState::Error => ("Error", tokens.danger),
+                    SoloistState::Off => ("Off", tokens.text_muted),
+                    _ => ("Starting", tokens.warning),
+                };
+                status_pill(ui, lbl, col);
+            });
+        });
+        ui.add_space(6.0);
+        match state.app.soloist.state {
+            SoloistState::Ready if !state.app.soloist.is_active => {
+                if controls::primary_btn(ui, "Activate Soloist", tokens).clicked() {
+                    reqs.push(UiRequest::ActivateSoloist);
+                }
+            }
+            SoloistState::NeedsPairing => {
+                ui.label(fonts::rich_regular(
+                    format!(
+                        "Open any official Spotify app once and pick \"{}\" in Connect devices to finish pairing.",
+                        state.app.soloist.device_name
+                    ),
+                    12.0,
+                    tokens.warning,
+                ));
+            }
+            SoloistState::Off | SoloistState::SetupRequired
+                if controls::secondary_btn(ui, "Enable Soloist", tokens).clicked() =>
+            {
+                reqs.push(UiRequest::SetSoloistEnabled(true));
+            }
+            _ => {}
+        }
+    });
+
+    ui.add_space(12.0);
+    ui.label(fonts::rich_semibold(
+        "Spotify Connect Devices",
+        11.5,
+        tokens.text_faint,
+    ));
     ui.add_space(6.0);
 
-    // Local Soloist card
-    egui::Frame::NONE
-        .fill(DARK.surface)
-        .stroke(Stroke::new(1.0, DARK.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(10))
+    let devs = state.app.devices.clone();
+    if devs.is_empty() {
+        ui.label(fonts::rich_regular(
+            "No active Spotify Connect devices found.",
+            12.0,
+            tokens.text_muted,
+        ));
+        return;
+    }
+
+    ScrollArea::vertical()
+        .id_salt("drawer_devices_scroll")
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("This PC (Spotify Soloist)").strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (lbl, col) = match state.app.soloist.state {
-                        SoloistState::Ready if state.app.soloist.is_active => {
-                            ("Active", DARK.accent)
-                        }
-                        SoloistState::Ready => ("Ready", DARK.accent),
-                        SoloistState::NeedsPairing => ("Needs Pairing", DARK.warning),
-                        SoloistState::Error => ("Error", DARK.danger),
-                        _ => ("Off", DARK.text_muted),
-                    };
-                    status_pill(ui, lbl, col);
-                });
-            });
-            ui.add_space(4.0);
-            match state.app.soloist.state {
-                SoloistState::Ready if !state.app.soloist.is_active => {
-                    if accent_button(ui, "Activate Soloist").clicked() {
-                        reqs.push(UiRequest::ActivateSoloist);
-                    }
-                }
-                SoloistState::NeedsPairing => {
-                    ui.label(
-                        RichText::new(format!(
-                            "Open any official Spotify app once and pick \"{}\" in Connect devices to finish pairing.",
-                            state.app.soloist.device_name
-                        ))
-                        .size(11.5)
-                        .color(DARK.warning),
-                    );
-                }
-                SoloistState::Off | SoloistState::SetupRequired
-                    if ui.small_button("Enable Soloist").clicked() =>
-                {
-                    reqs.push(UiRequest::SetSoloistEnabled(true));
-                }
-                _ => {}
-            }
-        });
-
-    ui.add_space(10.0);
-    ui.label(
-        RichText::new("Spotify Connect Devices")
-            .size(12.0)
-            .color(DARK.text_muted),
-    );
-    ui.add_space(4.0);
-
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        if state.app.devices.is_empty() {
-            ui.label(
-                RichText::new("No active Spotify Connect devices found.")
-                    .size(12.0)
-                    .color(DARK.text_secondary),
-            );
-            return;
-        }
-        let devs = state.app.devices.clone();
-        for d in devs {
-            egui::Frame::NONE
-                .fill(DARK.surface)
-                .stroke(Stroke::new(
-                    1.0,
-                    if d.is_active { DARK.accent } else { DARK.border },
-                ))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
+            for dev in devs {
+                let Some(id) = dev.id.clone() else { continue };
+                controls::card_frame(ui, tokens, |ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(&d.name).strong());
-                            ui.label(
-                                RichText::new(&d.kind)
-                                    .size(11.5)
-                                    .color(DARK.text_secondary),
-                            );
+                            ui.label(fonts::rich_semibold(
+                                &dev.name,
+                                13.0,
+                                if dev.is_active {
+                                    tokens.accent
+                                } else {
+                                    tokens.text
+                                },
+                            ));
+                            ui.label(fonts::rich_regular(
+                                &dev.kind,
+                                11.5,
+                                tokens.text_faint,
+                            ));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if d.is_active {
-                                status_pill(ui, "Active", DARK.accent);
-                            } else if let Some(id) = d.id {
-                                if ui.small_button("Transfer").clicked() {
-                                    reqs.push(UiRequest::TransferDevice {
-                                        device_id: id,
-                                        play: true,
-                                    });
-                                }
+                            if dev.is_active {
+                                status_pill(ui, "Active", tokens.accent);
+                            } else if controls::secondary_btn(ui, "Transfer", tokens).clicked() {
+                                reqs.push(UiRequest::TransferDevice {
+                                    device_id: id,
+                                    play: true,
+                                });
                             }
                         });
                     });
                 });
-            ui.add_space(4.0);
-        }
-    });
+                ui.add_space(6.0);
+            }
+        });
 }

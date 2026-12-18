@@ -3679,15 +3679,21 @@ dependencies = [
 name = "spite-app"
 version = "0.2.0"
 dependencies = [
+ "bytemuck",
  "eframe",
  "egui",
+ "egui-wgpu",
  "env_logger",
  "image",
  "log",
+ "parking_lot",
  "reqwest",
+ "serde",
+ "serde_json",
  "spite-api",
  "spite-core",
  "spite-discovery",
+ "spite-lyrics",
  "spite-soloist",
  "spite-store",
  "tokio",
@@ -3735,6 +3741,19 @@ dependencies = [
  "spite-store",
  "thiserror 2.0.21",
  "tokio",
+ "url",
+]
+
+[[package]]
+name = "spite-lyrics"
+version = "0.2.0"
+dependencies = [
+ "log",
+ "reqwest",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2",
  "url",
 ]
 

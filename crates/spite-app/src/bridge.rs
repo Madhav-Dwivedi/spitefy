@@ -1,5 +1,7 @@
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::time::Duration;
 
 use spite_api::{Album, ConnectDevice, ConnectQueue, Playlist, TimeRange};
 use spite_core::{
@@ -7,6 +9,8 @@ use spite_core::{
     LibraryOverview, SearchBundle, TrackRef,
 };
 use spite_discovery::ArtistRadioResult;
+use spite_lyrics::Lyrics;
+use spite_lyrics::providers::{TrackQuery, fetch_lyrics};
 use spite_soloist::RepeatMode;
 use spite_store::AppPaths;
 use tokio::runtime::{Handle, Runtime};
@@ -26,6 +30,10 @@ pub enum UiRequest {
     InstallOrUpdateSoloist,
     SaveCacheLimit(u64),
     SaveListenBrainzUser(String),
+    SetTheme(String),
+    SetFloatingPlayerBar(bool),
+    SetDynamicAccent(bool),
+    SetSidebarCollapsed(bool),
 
     Play,
     PlayUri(String),
@@ -75,6 +83,12 @@ pub enum UiRequest {
     ToggleSaveTrack(String),
     ToggleSaveAlbum(String),
     ToggleFollowArtist(String),
+
+    FetchLyrics(TrackQuery),
+    SaveLyricsOffset {
+        track_key: String,
+        offset_ms: i32,
+    },
 }
 
 pub enum UiResponse {
@@ -97,6 +111,10 @@ pub enum UiResponse {
     TrackSaveToggled { id: String, saved: bool },
     AlbumSaveToggled { id: String, saved: bool },
     ArtistFollowToggled { id: String, following: bool },
+    LyricsLoaded {
+        track_key: String,
+        result: Result<Option<Lyrics>, String>,
+    },
     Toast(String),
     Error(String),
 }
@@ -104,6 +122,7 @@ pub enum UiResponse {
 pub struct Bridge {
     rt: Runtime,
     engine: Arc<AppEngine>,
+    themes_dir: PathBuf,
     req_tx: UnboundedSender<UiRequest>,
     res_rx: Receiver<UiResponse>,
 }
@@ -117,6 +136,14 @@ impl Bridge {
             .map_err(|e| format!("failed to build async runtime: {e}"))?;
 
         let paths = AppPaths::discover().map_err(|e| format!("failed to resolve paths: {e}"))?;
+        let cache_dir = paths.cache_dir.clone();
+        let themes_dir = paths.themes_dir.clone();
+        let lyrics_http = reqwest::Client::builder()
+            .user_agent("spite-fy/0.2.0")
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         let engine = {
             let _guard = rt.enter();
             AppEngine::boot(paths, None).map_err(|e| format!("failed to boot engine: {e}"))?
@@ -170,13 +197,17 @@ impl Bridge {
             let handle = rt.handle().clone();
             let res_tx = res_tx.clone();
             let ctx = ctx.clone();
+            let cache_dir = cache_dir.clone();
+            let lyrics_http = lyrics_http.clone();
             rt.spawn(async move {
                 while let Some(req) = req_rx.recv().await {
                     let eng = Arc::clone(&engine);
                     let tx = res_tx.clone();
                     let ui_ctx = ctx.clone();
+                    let cd = cache_dir.clone();
+                    let lhttp = lyrics_http.clone();
                     handle.spawn(async move {
-                        handle_request(&eng, req, &tx).await;
+                        handle_request(&eng, &lhttp, &cd, req, &tx).await;
                         ui_ctx.request_repaint();
                     });
                 }
@@ -186,9 +217,14 @@ impl Bridge {
         Ok(Self {
             rt,
             engine,
+            themes_dir,
             req_tx,
             res_rx,
         })
+    }
+
+    pub fn themes_dir(&self) -> &Path {
+        &self.themes_dir
     }
 
     pub fn runtime_handle(&self) -> Handle {
@@ -216,6 +252,8 @@ impl Drop for Bridge {
 
 async fn handle_request(
     engine: &Arc<AppEngine>,
+    lyrics_http: &reqwest::Client,
+    cache_dir: &Path,
     req: UiRequest,
     tx: &mpsc::Sender<UiResponse>,
 ) {
@@ -293,6 +331,26 @@ async fn handle_request(
                 Err(err) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
                 }
+            }
+        }
+        UiRequest::SetTheme(theme_id) => {
+            if let Err(err) = engine.save_settings(|s| s.theme_id = theme_id) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetFloatingPlayerBar(enabled) => {
+            if let Err(err) = engine.save_settings(|s| s.floating_player_bar = enabled) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetDynamicAccent(enabled) => {
+            if let Err(err) = engine.save_settings(|s| s.dynamic_accent = enabled) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetSidebarCollapsed(collapsed) => {
+            if let Err(err) = engine.save_settings(|s| s.sidebar_collapsed = collapsed) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::Play => engine.dispatch(AppCommand::Play).await,
@@ -530,6 +588,17 @@ async fn handle_request(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
+        UiRequest::FetchLyrics(query) => {
+            let track_key = query.track_key.clone();
+            let result = fetch_lyrics(lyrics_http, cache_dir, &query).await;
+            let _ = tx.send(UiResponse::LyricsLoaded { track_key, result });
+        }
+        UiRequest::SaveLyricsOffset {
+            track_key,
+            offset_ms,
+        } => {
+            spite_lyrics::cache::save_offset(cache_dir, &track_key, offset_ms);
+        }
     }
 }
 

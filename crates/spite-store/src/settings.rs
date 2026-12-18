@@ -15,7 +15,14 @@ pub struct AppSettings {
     pub volume: u8,
     pub listenbrainz_username: String,
     pub theme_id: String,
+    pub floating_player_bar: bool,
+    pub dynamic_accent: bool,
+    pub sidebar_collapsed: bool,
     pub setup_completed: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -27,7 +34,10 @@ impl Default for AppSettings {
             audio_output_device_id: None,
             volume: 85,
             listenbrainz_username: String::new(),
-            theme_id: "default".to_owned(),
+            theme_id: "apple-music".to_owned(),
+            floating_player_bar: default_true(),
+            dynamic_accent: default_true(),
+            sidebar_collapsed: false,
             setup_completed: false,
         }
     }
@@ -79,6 +89,9 @@ mod tests {
             volume: 72,
             listenbrainz_username: "listener".into(),
             theme_id: "apple-music".into(),
+            floating_player_bar: false,
+            dynamic_accent: true,
+            sidebar_collapsed: true,
             setup_completed: true,
         };
         original.save_atomic(&path).unwrap();

@@ -1,10 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use egui::Color32;
 use spite_api::{Album, ConnectQueue, Playlist, TimeRange};
 use spite_core::{
     AppState, ArtistDetail, DiscoverFeed, HomeDashboard, LibraryOverview, SearchBundle,
 };
 use spite_discovery::ArtistRadioResult;
+use spite_lyrics::Lyrics;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -30,7 +32,15 @@ pub enum LibraryTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawerTab {
     Queue,
+    Lyrics,
     Devices,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NowPlayingTab {
+    Lyrics,
+    Art,
+    Queue,
 }
 
 pub struct UiState {
@@ -67,6 +77,16 @@ pub struct UiState {
 
     pub drawer_open: bool,
     pub drawer_tab: DrawerTab,
+    pub now_playing_open: bool,
+    pub now_playing_tab: NowPlayingTab,
+    pub theme_picker_open: bool,
+    pub sidebar_collapsed: bool,
+
+    pub lyrics_cache: HashMap<String, Result<Option<Lyrics>, String>>,
+    pub loading_lyrics: HashSet<String>,
+    pub last_backdrop_cover: String,
+    pub dynamic_accent: Option<Color32>,
+    pub volume_muted_restore: Option<u8>,
 
     pub setup_client_id_input: String,
     pub soloist_key_input: String,
@@ -111,6 +131,7 @@ impl UiState {
         };
         let lb_user_input = initial_app.settings.listenbrainz_username.clone();
         let cache_limit_input = initial_app.settings.soloist_cache_limit_mb.to_string();
+        let sidebar_collapsed = initial_app.settings.sidebar_collapsed;
 
         Self {
             route: initial_route,
@@ -144,6 +165,15 @@ impl UiState {
             saved_track_ids: HashSet::new(),
             drawer_open: false,
             drawer_tab: DrawerTab::Queue,
+            now_playing_open: false,
+            now_playing_tab: NowPlayingTab::Lyrics,
+            theme_picker_open: false,
+            sidebar_collapsed,
+            lyrics_cache: HashMap::new(),
+            loading_lyrics: HashSet::new(),
+            last_backdrop_cover: String::new(),
+            dynamic_accent: None,
+            volume_muted_restore: None,
             setup_client_id_input: client_id_prefill,
             soloist_key_input: String::new(),
             lb_user_input,
@@ -207,6 +237,25 @@ impl UiState {
 
     pub fn set_error(&mut self, msg: impl Into<String>) {
         self.banner = Some((true, msg.into()));
+    }
+
+    /// Returns `(projected_position_ms, duration_ms, is_playing)`.
+    pub fn playback_progress(&self) -> (u32, u32, bool) {
+        let snap = &self.app.playback;
+        let is_playing = snap.status == spite_core::PlaybackStatus::Playing;
+        let duration_ms = snap
+            .current_track
+            .as_ref()
+            .map(|t| t.duration_ms)
+            .unwrap_or(0);
+        let pos_ms = if is_playing && snap.position.timestamp_ms > 0 {
+            snap.position
+                .projected_now(true)
+                .min(duration_ms.max(snap.position.position_ms))
+        } else {
+            snap.position.position_ms
+        };
+        (pos_ms, duration_ms, is_playing)
     }
 }
 

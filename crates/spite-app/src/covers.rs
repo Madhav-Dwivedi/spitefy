@@ -4,17 +4,25 @@ use std::time::Duration;
 
 use tokio::runtime::Handle;
 
+use crate::art::{self, ProcessedArt};
+
 const MAX_CACHED_TEXTURES: usize = 256;
 
-/// Non-blocking remote album/artist image loader & GPU texture cache.
+struct DecodedCover {
+    image: egui::ColorImage,
+    processed: ProcessedArt,
+}
+
+/// Non-blocking remote album/artist image loader, GPU texture cache, and processed backdrop cache.
 pub struct CoverCache {
     http: reqwest::Client,
     rt: Handle,
-    tx: Sender<(String, Result<egui::ColorImage, ()>)>,
-    rx: Receiver<(String, Result<egui::ColorImage, ()>)>,
+    tx: Sender<(String, Result<DecodedCover, ()>)>,
+    rx: Receiver<(String, Result<DecodedCover, ()>)>,
     pending: HashSet<String>,
     failed: HashSet<String>,
     textures: HashMap<String, egui::TextureHandle>,
+    processed: HashMap<String, ProcessedArt>,
     order: VecDeque<String>,
 }
 
@@ -35,6 +43,7 @@ impl CoverCache {
             pending: HashSet::new(),
             failed: HashSet::new(),
             textures: HashMap::new(),
+            processed: HashMap::new(),
             order: VecDeque::new(),
         }
     }
@@ -43,19 +52,21 @@ impl CoverCache {
         while let Ok((url, result)) = self.rx.try_recv() {
             self.pending.remove(&url);
             match result {
-                Ok(img) => {
+                Ok(decoded) => {
                     let handle = ctx.load_texture(
                         format!("cover:{url}"),
-                        img,
+                        decoded.image,
                         egui::TextureOptions::LINEAR,
                     );
                     if !self.textures.contains_key(&url) {
                         self.order.push_back(url.clone());
                     }
-                    self.textures.insert(url, handle);
+                    self.textures.insert(url.clone(), handle);
+                    self.processed.insert(url, decoded.processed);
                     while self.textures.len() > MAX_CACHED_TEXTURES {
                         if let Some(oldest) = self.order.pop_front() {
                             self.textures.remove(&oldest);
+                            self.processed.remove(&oldest);
                         } else {
                             break;
                         }
@@ -76,10 +87,26 @@ impl CoverCache {
         if self.textures.contains_key(trimmed) {
             return self.textures.get(trimmed);
         }
-        if self.pending.contains(trimmed) {
+        self.enqueue_fetch(ctx, trimmed);
+        None
+    }
+
+    pub fn ensure_processed(&mut self, ctx: &egui::Context, url: &str) -> Option<&ProcessedArt> {
+        let trimmed = url.trim();
+        if trimmed.is_empty() || self.failed.contains(trimmed) {
             return None;
         }
+        if self.processed.contains_key(trimmed) {
+            return self.processed.get(trimmed);
+        }
+        self.enqueue_fetch(ctx, trimmed);
+        None
+    }
 
+    fn enqueue_fetch(&mut self, ctx: &egui::Context, trimmed: &str) {
+        if self.pending.contains(trimmed) {
+            return;
+        }
         let key = trimmed.to_owned();
         self.pending.insert(key.clone());
         let http = self.http.clone();
@@ -91,23 +118,21 @@ impl CoverCache {
             let _ = tx.send((key, decoded));
             ctx_clone.request_repaint();
         });
-
-        None
     }
 }
 
-async fn fetch_and_decode(http: &reqwest::Client, url: &str) -> Result<egui::ColorImage, ()> {
+async fn fetch_and_decode(http: &reqwest::Client, url: &str) -> Result<DecodedCover, ()> {
     let resp = http.get(url).send().await.map_err(|_| ())?;
     if !resp.status().is_success() {
         return Err(());
     }
     let bytes = resp.bytes().await.map_err(|_| ())?;
-    tokio::task::spawn_blocking(move || decode_color_image(&bytes))
+    tokio::task::spawn_blocking(move || decode_cover(&bytes))
         .await
         .map_err(|_| ())?
 }
 
-fn decode_color_image(bytes: &[u8]) -> Result<egui::ColorImage, ()> {
+fn decode_cover(bytes: &[u8]) -> Result<DecodedCover, ()> {
     let img = image::load_from_memory(bytes).map_err(|_| ())?;
     let thumb = if img.width() > 384 || img.height() > 384 {
         img.thumbnail(384, 384)
@@ -115,9 +140,10 @@ fn decode_color_image(bytes: &[u8]) -> Result<egui::ColorImage, ()> {
         img
     };
     let rgba = thumb.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    Ok(egui::ColorImage::from_rgba_unmultiplied(
-        size,
-        rgba.as_raw(),
-    ))
+    let w = rgba.width();
+    let h = rgba.height();
+    let raw = rgba.as_raw();
+    let processed = art::process_cover_rgba(w, h, raw);
+    let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], raw);
+    Ok(DecodedCover { image, processed })
 }

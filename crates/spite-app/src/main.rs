@@ -1,7 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod art;
+mod backdrop;
 mod bridge;
+mod controls;
 mod covers;
+mod fonts;
+mod icons;
 mod state;
 mod theme;
 mod views;

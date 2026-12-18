@@ -80,7 +80,26 @@ pub fn draw(
     }
     ui.add_space(18.0);
 
-    // 2. Followed-Artist Release Radar
+    // 2. Made For You (personalized mixes: Daylist, Daily Mix, On Repeat, Repeat Rewind)
+    let made_mixes = if !state.discover.made_for_you.is_empty() {
+        state.discover.made_for_you.clone()
+    } else {
+        state.home.made_for_you.clone()
+    };
+    crate::views::home::draw_made_for_you_shelf(
+        ui,
+        &made_mixes,
+        state.made_for_you_loading,
+        "",
+        state,
+        covers,
+        "discover_mfy",
+        accent,
+        reqs,
+    );
+    ui.add_space(18.0);
+
+    // 3. Followed-Artist Release Radar
     let a1 = arrive::step(ui, entered, now, 1);
     if a1.alpha > 0.01 {
         let playing_ctx = state.app.playback.context_uri.clone().unwrap_or_default();
@@ -156,12 +175,17 @@ pub fn draw(
     }
     ui.add_space(18.0);
 
-    // 3. ListenBrainz Fresh Releases
+    // 4. Tailored Fresh Releases (Spotify-playable only)
     let a2 = arrive::step(ui, entered, now, 2);
     if a2.alpha > 0.01 {
-        widgets::row_wrapped_centered(ui, 34.0, |ui| {
+        let chip_h = crate::preset::active().app.chip_look.height.max(30.0);
+        widgets::row_wrapped_centered(ui, chip_h, |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            widgets::section_heading(ui, "Fresh Releases", Some("Powered by ListenBrainz"));
+            widgets::section_heading(
+                ui,
+                "Fresh Releases",
+                Some("Tailored to your taste · Available on Spotify"),
+            );
             ui.add_space(4.0);
             for days in [7_u16, 14, 30] {
                 if widgets::chip(ui, &format!("{days}d"), state.fresh_days == days, accent).clicked()
@@ -174,24 +198,49 @@ pub fn draw(
         });
         ui.add_space(10.0);
 
-        if state.discover.fresh_releases.is_empty() {
+        let playable_fresh: Vec<_> = state
+            .discover
+            .fresh_releases
+            .iter()
+            .filter(|item| item.spotify_album.is_some())
+            .cloned()
+            .collect();
+        if playable_fresh.is_empty() {
             crate::views::home::empty_panel(
                 ui,
-                "Click Refresh to fetch fresh releases from ListenBrainz.",
+                "No Spotify-playable tailored fresh releases found for this window. Try 14d or 30d, or click Refresh.",
             );
         } else {
-            let fresh = state.discover.fresh_releases.clone();
-            for item in &fresh {
+            for item in &playable_fresh {
+                let Some(ref alb) = item.spotify_album else {
+                    continue;
+                };
+                let cover_url = alb.images.first().map(|i| i.url.as_str()).unwrap_or("");
                 Frame::NONE
                     .fill(theme::glass(0.04))
                     .stroke(Stroke::new(1.0, theme::glass(0.07)))
                     .corner_radius(CornerRadius::same(theme::panel_radius()))
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
-                        widgets::row_centered(ui, 40.0, |ui| {
+                        widgets::row_centered(ui, 44.0, |ui| {
+                            let (art_rect, _) =
+                                ui.allocate_exact_size(vec2(44.0, 44.0), egui::Sense::hover());
+                            widgets::paint_cover(
+                                ui,
+                                covers,
+                                cover_url,
+                                art_rect,
+                                theme::thumb_radius(),
+                                false,
+                                0.0,
+                                0.0,
+                                0.0,
+                                Color32::WHITE,
+                            );
+                            ui.add_space(10.0);
                             ui.vertical(|ui| {
                                 ui.label(fonts::rich_semibold(
-                                    &item.release.release_name,
+                                    &alb.name,
                                     14.0,
                                     theme::text(),
                                 ));
@@ -207,27 +256,13 @@ pub fn draw(
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.spacing_mut().interact_size.y = 34.0;
-                                if let Some(ref alb) = item.spotify_album {
-                                    if widgets::primary_btn(ui, "Play", accent).clicked() {
-                                        reqs.push(UiRequest::PlayUri(alb.uri.clone()));
-                                    }
-                                    if widgets::secondary_btn(ui, "Open Album").clicked() {
-                                        state.loading_detail = true;
-                                        state.navigate(Route::Album(alb.id.clone()));
-                                        reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
-                                    }
-                                } else if widgets::secondary_btn(ui, "Find on Spotify").clicked() {
-                                    let q = format!(
-                                        "{} {}",
-                                        item.release.artist_credit_name,
-                                        item.release.release_name
-                                    );
-                                    state.search_input = q.clone();
-                                    state.title_search_input = q.clone();
-                                    state.active_search_query = q.clone();
-                                    state.loading_search = true;
-                                    state.navigate(Route::Search);
-                                    reqs.push(UiRequest::Search(q));
+                                if widgets::primary_btn(ui, "Play", accent).clicked() {
+                                    reqs.push(UiRequest::PlayUri(alb.uri.clone()));
+                                }
+                                if widgets::secondary_btn(ui, "Open Album").clicked() {
+                                    state.loading_detail = true;
+                                    state.navigate(Route::Album(alb.id.clone()));
+                                    reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
                                 }
                             });
                         });
@@ -281,7 +316,8 @@ fn draw_radio_studio(
         .corner_radius(CornerRadius::same(theme::panel_radius()))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            widgets::row_wrapped_centered(ui, 30.0, |ui| {
+            let chip_h = crate::preset::active().app.chip_look.height.max(30.0);
+            widgets::row_wrapped_centered(ui, chip_h, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 ui.label(fonts::rich_semibold("Radio Studio", 16.0, theme::text()));
                 ui.add_space(6.0);
@@ -306,7 +342,7 @@ fn draw_radio_studio(
             });
             ui.add_space(10.0);
 
-            widgets::row_wrapped_centered(ui, 36.0, |ui| {
+            widgets::row_wrapped_centered(ui, 34.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 let mut enter = false;
                 if state.radio_seed_kind == RadioSeedKind::Track {
@@ -408,7 +444,7 @@ fn draw_radio_studio(
 
                 if !mix.similar_artists.is_empty() {
                     ui.add_space(8.0);
-                    widgets::row_wrapped_centered(ui, 30.0, |ui| {
+                    widgets::row_wrapped_centered(ui, chip_h, |ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                         ui.label(fonts::rich_regular("Similar:", 12.5, theme::text_dim()));
                         for s in mix.similar_artists.iter().take(10) {

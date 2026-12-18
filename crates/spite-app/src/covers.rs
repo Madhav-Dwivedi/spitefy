@@ -25,7 +25,10 @@ pub struct CoverCache {
     sem: Arc<Semaphore>,
     tx: Sender<(String, Result<DecodedCover, ()>)>,
     rx: Receiver<(String, Result<DecodedCover, ()>)>,
+    static_tx: Sender<(String, Result<egui::ColorImage, ()>)>,
+    static_rx: Receiver<(String, Result<egui::ColorImage, ()>)>,
     pending: HashSet<String>,
+    pending_static: HashSet<String>,
     failed: HashMap<String, Instant>,
     textures: HashMap<String, egui::TextureHandle>,
     static_textures: HashMap<String, egui::TextureHandle>,
@@ -37,6 +40,7 @@ pub struct CoverCache {
 impl CoverCache {
     pub fn new(rt: Handle) -> Self {
         let (tx, rx) = mpsc::channel();
+        let (static_tx, static_rx) = mpsc::channel();
         let http = reqwest::Client::builder()
             .user_agent("spitefy/0.2.0")
             .connect_timeout(Duration::from_secs(8))
@@ -49,7 +53,10 @@ impl CoverCache {
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES)),
             tx,
             rx,
+            static_tx,
+            static_rx,
             pending: HashSet::new(),
+            pending_static: HashSet::new(),
             failed: HashMap::new(),
             textures: HashMap::new(),
             static_textures: HashMap::new(),
@@ -107,6 +114,23 @@ impl CoverCache {
                 }
             }
         }
+        while uploaded < MAX_UPLOADS_PER_FRAME
+            && let Ok((key, result)) = self.static_rx.try_recv()
+        {
+            self.pending_static.remove(&key);
+            match result {
+                Ok(image) => {
+                    uploaded += 1;
+                    self.failed.remove(&key);
+                    let handle =
+                        ctx.load_texture(key.clone(), image, egui::TextureOptions::LINEAR);
+                    self.static_textures.insert(key, handle);
+                }
+                Err(()) => {
+                    self.failed.insert(key, Instant::now());
+                }
+            }
+        }
         if uploaded >= MAX_UPLOADS_PER_FRAME {
             ctx.request_repaint();
         }
@@ -142,7 +166,7 @@ impl CoverCache {
         &mut self,
         ctx: &egui::Context,
         key: &str,
-        bytes: &[u8],
+        bytes: &'static [u8],
     ) -> Option<&egui::TextureHandle> {
         if self.static_textures.contains_key(key) {
             return self.static_textures.get(key);
@@ -150,25 +174,23 @@ impl CoverCache {
         if self.is_recently_failed(key) {
             return None;
         }
-        if let Ok(img) = image::load_from_memory(bytes) {
-            let thumb = if img.width() > 384 || img.height() > 384 {
-                img.thumbnail(384, 384)
-            } else {
-                img
-            };
-            let rgba = thumb.to_rgba8();
-            let (w, h) = (rgba.width(), rgba.height());
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [w as usize, h as usize],
-                rgba.as_raw(),
-            );
-            let handle = ctx.load_texture(key, image, egui::TextureOptions::LINEAR);
-            self.static_textures.insert(key.to_owned(), handle);
-            self.static_textures.get(key)
-        } else {
-            self.failed.insert(key.to_owned(), Instant::now());
-            None
+        if !self.pending_static.contains(key) {
+            let k = key.to_owned();
+            self.pending_static.insert(k.clone());
+            let sem = Arc::clone(&self.sem);
+            let tx = self.static_tx.clone();
+            let ctx_clone = ctx.clone();
+            self.rt.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let decoded = tokio::task::spawn_blocking(move || decode_static_cover(bytes))
+                    .await
+                    .map_err(|_| ())
+                    .and_then(|r| r);
+                let _ = tx.send((k, decoded));
+                ctx_clone.request_repaint();
+            });
         }
+        None
     }
 
     pub fn ensure_processed(&mut self, ctx: &egui::Context, url: &str) -> Option<&ProcessedArt> {
@@ -216,6 +238,22 @@ async fn fetch_and_decode(http: &reqwest::Client, url: &str) -> Result<DecodedCo
     tokio::task::spawn_blocking(move || decode_cover(&bytes))
         .await
         .map_err(|_| ())?
+}
+
+fn decode_static_cover(bytes: &[u8]) -> Result<egui::ColorImage, ()> {
+    let img = image::load_from_memory(bytes).map_err(|_| ())?;
+    let thumb = if img.width() > 384 || img.height() > 384 {
+        img.thumbnail(384, 384)
+    } else {
+        img
+    };
+    let rgba = thumb.to_rgba8();
+    let w = rgba.width();
+    let h = rgba.height();
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        rgba.as_raw(),
+    ))
 }
 
 fn decode_cover(bytes: &[u8]) -> Result<DecodedCover, ()> {

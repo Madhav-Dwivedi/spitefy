@@ -915,3 +915,25 @@ fn draw_playlist_row(
         resp.on_hover_text(&pl.name);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_width_honors_drag_override_and_collapsed_rail_bounds() {
+        let mut st = UiState::new(spite_core::AppState::default(), None);
+        st.sidebar_collapsed = false;
+        st.sidebar_width = 240.0;
+        st.sidebar_drag_width = None;
+        let expanded = target_width(&st);
+        assert!(expanded >= 180.0);
+
+        st.sidebar_collapsed = true;
+        let rail = target_width(&st);
+        assert!((60.0..=88.0).contains(&rail));
+
+        st.sidebar_drag_width = Some(92.0);
+        assert_eq!(target_width(&st), 92.0);
+    }
+}

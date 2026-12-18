@@ -215,6 +215,10 @@ pub fn draw_playlist(
     } else {
         String::new()
     };
+    let all_uris: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.track().map(|t| t.uri.clone()))
+        .collect();
     let can_reorder = is_owner && filter.is_empty() && state.playlist_sort == TrackSort::Default;
     widgets::track_sort_chips(ui, &mut state.playlist_sort, accent);
     ui.add_space(6.0);
@@ -301,10 +305,12 @@ pub fn draw_playlist(
                     reqs.push(UiRequest::Play);
                 }
             } else {
-                reqs.push(UiRequest::PlayContext {
+                let fallback_index = all_uris.iter().position(|u| u == &tr.uri).unwrap_or(0);
+                reqs.push(UiRequest::PlayContextWithFallback {
                     context_uri: pl.uri.clone(),
                     offset: Some(PlayOffset::Uri(tr.uri.clone())),
-                    fallback_track_uri: Some(tr.uri.clone()),
+                    fallback_uris: all_uris.clone(),
+                    start_index: fallback_index,
                 });
             }
         } else if row.toggle_save && !tr.id.is_empty() {
@@ -485,6 +491,21 @@ pub fn draw_album(
         .first()
         .map(|i| i.url.clone())
         .unwrap_or_default();
+    let album_uris: Vec<String> = album
+        .tracks
+        .as_ref()
+        .map(|p| p.items.iter().map(|t| t.uri.clone()).collect())
+        .unwrap_or_default();
+    let total_ms: u64 = album
+        .tracks
+        .as_ref()
+        .map(|p| p.items.iter().map(|t| u64::from(t.duration_ms)).sum())
+        .unwrap_or(0);
+    let runtime_part = if total_ms > 0 {
+        format!(" · {}", format_album_runtime(total_ms))
+    } else {
+        String::new()
+    };
 
     hero_header(ui, covers, &cover_url, false, accent, |ui| {
         ui.label(fonts::rich_semibold(
@@ -512,14 +533,10 @@ pub fn draw_album(
         });
         ui.label(fonts::rich_regular(
             format!(
-                "{} · {} tracks{}",
+                "{} · {} songs{}",
                 album.release_date,
-                album.total_tracks,
-                album
-                    .label
-                    .as_deref()
-                    .map(|l| format!(" · {l}"))
-                    .unwrap_or_default()
+                album.total_tracks.max(album_uris.len() as u32),
+                runtime_part,
             ),
             12.5,
             theme::text_faint(),
@@ -528,7 +545,25 @@ pub fn draw_album(
         widgets::row_wrapped_centered(ui, 34.0, |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             if widgets::primary_btn(ui, "Play Album", accent).clicked() {
-                reqs.push(UiRequest::PlayUri(album.uri.clone()));
+                if album_uris.is_empty() {
+                    reqs.push(UiRequest::PlayUri(album.uri.clone()));
+                } else {
+                    reqs.push(UiRequest::PlayContextWithFallback {
+                        context_uri: album.uri.clone(),
+                        offset: Some(PlayOffset::Position(0)),
+                        fallback_uris: album_uris.clone(),
+                        start_index: 0,
+                    });
+                }
+            }
+            if widgets::secondary_btn(ui, "Shuffle").clicked() && !album_uris.is_empty() {
+                reqs.push(UiRequest::SetShuffle(true));
+                reqs.push(UiRequest::PlayContextWithFallback {
+                    context_uri: album.uri.clone(),
+                    offset: Some(PlayOffset::Position(0)),
+                    fallback_uris: album_uris.clone(),
+                    start_index: 0,
+                });
             }
             let save_lbl = if state.album_saved {
                 "Saved to Library"
@@ -541,7 +576,7 @@ pub fn draw_album(
         });
     });
 
-    ui.add_space(18.0);
+    ui.add_space(16.0);
     let Some(ref paging) = album.tracks else {
         home::empty_panel(ui, "No track listing available.");
         return;
@@ -561,6 +596,13 @@ pub fn draw_album(
     } else {
         String::new()
     };
+    let max_disc = paging
+        .items
+        .iter()
+        .map(|st| st.disc_number.max(1))
+        .max()
+        .unwrap_or(1);
+    let mut prev_disc = 0_u32;
     let mut matched_any = false;
 
     for (idx, st) in paging.items.iter().enumerate() {
@@ -585,18 +627,42 @@ pub fn draw_album(
             continue;
         }
         matched_any = true;
+        let disc = st.disc_number.max(1);
+        if max_disc > 1 && disc != prev_disc {
+            if prev_disc > 0 {
+                ui.add_space(10.0);
+            }
+            widgets::row_centered(ui, 26.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    egui::RichText::new(icon::DISC_3.to_string())
+                        .font(fonts::icon_font(13.0))
+                        .color(theme::text_dim()),
+                );
+                ui.label(fonts::rich_semibold(
+                    format!("Disc {disc}"),
+                    12.5,
+                    theme::text_dim(),
+                ));
+            });
+            ui.add_space(4.0);
+            prev_disc = disc;
+        }
+
         let is_cur = tr.uri == current_uri;
         let is_saved = !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id);
-        let row = widgets::track_row(
+        let row = widgets::album_track_row(
             ui,
             covers,
             ("alb_tr", &album.id, idx, &tr.uri),
             width,
-            Some(idx),
-            &tr.cover_url,
+            if st.track_number > 0 {
+                st.track_number as usize
+            } else {
+                idx + 1
+            },
             &tr.name,
             &tr.artist_line(),
-            None,
             tr.duration_ms,
             is_cur,
             is_playing,
@@ -612,10 +678,11 @@ pub fn draw_album(
                     reqs.push(UiRequest::Play);
                 }
             } else {
-                reqs.push(UiRequest::PlayContext {
+                reqs.push(UiRequest::PlayContextWithFallback {
                     context_uri: album.uri.clone(),
                     offset: Some(PlayOffset::Position(idx as u32)),
-                    fallback_track_uri: Some(tr.uri.clone()),
+                    fallback_uris: album_uris.clone(),
+                    start_index: idx,
                 });
             }
         } else if row.toggle_save && !tr.id.is_empty() {
@@ -643,6 +710,226 @@ pub fn draw_album(
     }
     if !matched_any && !filter.is_empty() {
         home::empty_panel(ui, &format!("No album tracks match \"{filter}\"."));
+    } else if !album.release_date.is_empty() || album.label.as_ref().is_some_and(|l| !l.is_empty())
+    {
+        ui.add_space(16.0);
+        if !album.release_date.is_empty() {
+            ui.label(fonts::rich_regular(
+                &album.release_date,
+                11.5,
+                theme::text_faint(),
+            ));
+        }
+        if let Some(ref label) = album.label
+            && !label.is_empty()
+        {
+            ui.label(fonts::rich_regular(label, 11.5, theme::text_faint()));
+        }
+    }
+}
+
+pub fn draw_mix(
+    ui: &mut Ui,
+    mix_id: &str,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let mix = state
+        .active_mix
+        .as_ref()
+        .filter(|m| m.id == mix_id)
+        .cloned()
+        .or_else(|| {
+            state
+                .home
+                .made_for_you
+                .iter()
+                .chain(state.discover.made_for_you.iter())
+                .find(|m| m.id == mix_id)
+                .cloned()
+        });
+    let Some(mix) = mix else {
+        if state.made_for_you_loading {
+            loading_row(ui, "Building personalized mix…", accent);
+        } else {
+            home::empty_panel(ui, "Personalized mix is not loaded yet.");
+            ui.add_space(10.0);
+            if widgets::primary_btn(ui, "Build Mixes", accent).clicked() {
+                state.made_for_you_loading = true;
+                reqs.push(UiRequest::LoadMadeForYou {
+                    force_refresh: false,
+                });
+            }
+        }
+        return;
+    };
+
+    let cover_url = mix.cover_urls.first().map(String::as_str).unwrap_or("");
+    let uris: Vec<String> = mix.tracks.iter().map(|t| t.uri.clone()).collect();
+    let total_ms: u64 = mix.tracks.iter().map(|t| u64::from(t.duration_ms)).sum();
+    let runtime_part = if total_ms > 0 {
+        format!(" · {}", format_album_runtime(total_ms))
+    } else {
+        String::new()
+    };
+
+    hero_header(ui, covers, cover_url, false, accent, |ui| {
+        ui.label(fonts::rich_semibold("MADE FOR YOU", 11.5, theme::text_dim()));
+        ui.label(fonts::rich_bold(&mix.title, 30.0, theme::text()));
+        if !mix.subtitle.is_empty() {
+            ui.label(fonts::rich_regular(&mix.subtitle, 13.5, theme::text_dim()));
+        }
+        if !mix.description.is_empty() {
+            ui.label(fonts::rich_regular(
+                &mix.description,
+                12.5,
+                theme::text_faint(),
+            ));
+        }
+        ui.label(fonts::rich_regular(
+            format!("{} songs{}", mix.tracks.len(), runtime_part),
+            12.5,
+            theme::text_faint(),
+        ));
+        ui.add_space(10.0);
+        widgets::row_wrapped_centered(ui, 34.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            if !uris.is_empty() && widgets::primary_btn(ui, "Play Mix", accent).clicked() {
+                reqs.push(UiRequest::PlayTrackList {
+                    uris: uris.clone(),
+                    start_index: 0,
+                });
+            }
+            if !uris.is_empty() && widgets::secondary_btn(ui, "Shuffle").clicked() {
+                reqs.push(UiRequest::SetShuffle(true));
+                reqs.push(UiRequest::PlayTrackList {
+                    uris: uris.clone(),
+                    start_index: 0,
+                });
+            }
+            if state.app.auth.connected
+                && !uris.is_empty()
+                && widgets::secondary_btn(ui, "Save as Spotify Playlist").clicked()
+            {
+                reqs.push(UiRequest::SaveRadioAsPlaylist {
+                    name: mix.title.clone(),
+                    description: (!mix.description.is_empty()).then(|| mix.description.clone()),
+                    uris: uris.clone(),
+                });
+            }
+            if widgets::secondary_btn(ui, "Refresh Mixes").clicked() {
+                state.made_for_you_loading = true;
+                reqs.push(UiRequest::LoadMadeForYou {
+                    force_refresh: true,
+                });
+            }
+        });
+    });
+
+    ui.add_space(18.0);
+    if mix.tracks.is_empty() {
+        home::empty_panel(ui, "No playable tracks matched this personal mix yet.");
+        return;
+    }
+
+    let current_uri = state
+        .app
+        .playback
+        .current_track
+        .as_ref()
+        .map(|t| t.uri.clone())
+        .unwrap_or_default();
+    let is_playing = state.app.playback.status == PlaybackStatus::Playing;
+    let width = ui.available_width();
+    let filter = if state.page_filter_open {
+        state.page_filter_query.trim().to_owned()
+    } else {
+        String::new()
+    };
+    let mut matched_any = false;
+
+    for (idx, tr) in mix.tracks.iter().enumerate() {
+        if !widgets::matches_filter(&filter, &[&tr.name, &tr.artist_line(), &tr.album_name]) {
+            continue;
+        }
+        matched_any = true;
+        let is_cur = tr.uri == current_uri;
+        let is_saved = !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id);
+        let row = widgets::track_row(
+            ui,
+            covers,
+            ("mix_tr", &mix.id, idx, &tr.uri),
+            width,
+            Some(idx),
+            &tr.cover_url,
+            &tr.name,
+            &tr.artist_line(),
+            (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
+            tr.duration_ms,
+            is_cur,
+            is_playing,
+            is_saved,
+            accent,
+            true,
+        );
+        if row.play {
+            if is_cur {
+                if is_playing {
+                    reqs.push(UiRequest::Pause);
+                } else {
+                    reqs.push(UiRequest::Play);
+                }
+            } else {
+                reqs.push(UiRequest::PlayTrackList {
+                    uris: uris.clone(),
+                    start_index: idx,
+                });
+            }
+        } else if row.toggle_save && !tr.id.is_empty() {
+            reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
+        } else if row.artist_clicked
+            && let Some(aid) = tr.artist_ids.first().filter(|s| !s.is_empty())
+        {
+            state.loading_detail = true;
+            state.navigate(Route::Artist(aid.clone()));
+            reqs.push(UiRequest::LoadArtist(aid.clone()));
+        } else if row.album_clicked && !tr.album_id.is_empty() {
+            state.loading_detail = true;
+            state.navigate(Route::Album(tr.album_id.clone()));
+            reqs.push(UiRequest::LoadAlbum(tr.album_id.clone()));
+        } else if row.menu {
+            let pos = row
+                .menu_pos
+                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                .unwrap_or(row.rect.center());
+            state.open_context_menu(
+                ui.ctx(),
+                pos,
+                ContextMenuTarget::Track {
+                    track: tr.clone(),
+                    playlist_ctx: None,
+                },
+            );
+        }
+    }
+    if !matched_any && !filter.is_empty() {
+        home::empty_panel(ui, &format!("No mix tracks match \"{filter}\"."));
+    }
+}
+
+fn format_album_runtime(total_ms: u64) -> String {
+    let total_secs = total_ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours} hr {mins} min")
+    } else if mins > 0 {
+        format!("{mins} min {secs} sec")
+    } else {
+        format!("{secs} sec")
     }
 }
 
@@ -880,6 +1167,7 @@ fn hero_header(
         .inner_margin(Margin::same(18));
 
     frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.horizontal_top(|ui| {
             let art_dim = 176.0;
             let (rect, resp) = ui.allocate_exact_size(vec2(art_dim, art_dim), egui::Sense::hover());

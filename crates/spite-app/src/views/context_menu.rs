@@ -31,7 +31,9 @@ pub fn draw(
         ContextMenuTarget::Track { playlist_ctx, .. } => {
             if playlist_ctx.is_some() { 456.0 } else { 408.0 }
         }
-        ContextMenuTarget::Playlist(_) => 188.0,
+        ContextMenuTarget::Playlist(_) => {
+            244.0 + (state.playlist_folders.len().min(8) as f32 * 28.0) + 56.0
+        }
         ContextMenuTarget::Album(_) => 188.0,
         ContextMenuTarget::Artist(_) => 260.0,
     };
@@ -327,6 +329,57 @@ pub fn draw(
                             }
                             state.app.settings.pinned_playlists = next.clone();
                             reqs.push(UiRequest::SetPinnedPlaylists(next));
+                            close = true;
+                        }
+                        menu_divider(ui, row_w);
+                        ui.label(fonts::rich_semibold(
+                            "Move to Folder",
+                            11.0,
+                            theme::text_faint(),
+                        ));
+                        let folders = state.playlist_folders.clone();
+                        let mut in_any_folder = false;
+                        for folder in &folders {
+                            let is_here = folder.playlist_ids.iter().any(|id| id == &pl.id);
+                            if is_here {
+                                in_any_folder = true;
+                            }
+                            let icon_ch = if is_here {
+                                icon::CHECK
+                            } else {
+                                icon::FOLDER_OPEN
+                            };
+                            if menu_item(ui, row_w, icon_ch, &folder.name, false, accent).clicked()
+                            {
+                                reqs.push(UiRequest::MovePlaylistToFolder {
+                                    playlist_id: pl.id.clone(),
+                                    folder_id: Some(folder.id.clone()),
+                                });
+                                close = true;
+                            }
+                        }
+                        if in_any_folder
+                            && menu_item(
+                                ui,
+                                row_w,
+                                icon::X,
+                                "Remove from Folder",
+                                false,
+                                accent,
+                            )
+                            .clicked()
+                        {
+                            reqs.push(UiRequest::MovePlaylistToFolder {
+                                playlist_id: pl.id.clone(),
+                                folder_id: None,
+                            });
+                            close = true;
+                        }
+                        if menu_item(ui, row_w, icon::PLUS, "New Folder…", false, accent)
+                            .clicked()
+                        {
+                            state.create_folder_open = true;
+                            state.new_folder_name.clear();
                             close = true;
                         }
                         menu_divider(ui, row_w);

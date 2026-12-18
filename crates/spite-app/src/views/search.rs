@@ -23,12 +23,22 @@ pub fn draw(
 
     widgets::row_wrapped_centered(ui, 36.0, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        let edit = widgets::text_input(
+        let (edit, cleared) = widgets::text_input_clearable(
             ui,
             &mut state.search_input,
             400.0,
             "Search tracks, albums, artists, or playlists…",
         );
+        if edit.changed() {
+            state.title_search_input = state.search_input.clone();
+        }
+        if cleared {
+            state.search_input.clear();
+            state.title_search_input.clear();
+            state.active_search_query.clear();
+            state.loading_search = false;
+            state.search = spite_core::SearchBundle::default();
+        }
         let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if (widgets::primary_btn(ui, "Search", accent).clicked() || enter)
             && !state.search_input.trim().is_empty()

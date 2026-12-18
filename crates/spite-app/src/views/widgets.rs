@@ -117,10 +117,16 @@ pub fn row_wrapped_centered<R>(
     min_h: f32,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
-        ui.spacing_mut().interact_size.y = min_h;
-        add_contents(ui)
-    })
+    let init = vec2(ui.available_size_before_wrap().x.max(1.0), min_h);
+    ui.allocate_ui_with_layout(
+        init,
+        Layout::left_to_right(Align::Center).with_main_wrap(true),
+        |ui| {
+            ui.set_min_height(min_h);
+            ui.spacing_mut().interact_size.y = min_h;
+            add_contents(ui)
+        },
+    )
     .inner
 }
 
@@ -128,7 +134,6 @@ pub fn text_input(ui: &mut Ui, value: &mut String, width: f32, hint: &str) -> Re
     text_input_inner(ui, value, width, hint, false, false).0
 }
 
-#[allow(dead_code)]
 pub fn text_input_clearable(
     ui: &mut Ui,
     value: &mut String,
@@ -773,6 +778,45 @@ pub fn track_row(
         accent,
         show_like,
         false,
+        true,
+    )
+}
+
+/// Borderless album track row without repeated album artwork thumbnail.
+#[allow(clippy::too_many_arguments)]
+pub fn album_track_row(
+    ui: &mut Ui,
+    covers: &mut CoverCache,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    width: f32,
+    track_number: usize,
+    title: &str,
+    artist: &str,
+    duration_ms: u32,
+    is_current: bool,
+    is_playing: bool,
+    is_saved: bool,
+    accent: Color32,
+    show_like: bool,
+) -> RowResponse {
+    track_row_inner(
+        ui,
+        covers,
+        id_salt,
+        width,
+        Some(track_number.saturating_sub(1)),
+        "",
+        title,
+        artist,
+        None,
+        duration_ms,
+        is_current,
+        is_playing,
+        is_saved,
+        accent,
+        show_like,
+        false,
+        false,
     )
 }
 
@@ -812,6 +856,7 @@ pub fn track_row_reorderable(
         accent,
         show_like,
         true,
+        true,
     )
 }
 
@@ -833,6 +878,7 @@ fn track_row_inner(
     accent: Color32,
     show_like: bool,
     reorderable: bool,
+    show_thumb: bool,
 ) -> RowResponse {
     let app = &preset::active().app;
     let look = &app.row_look;
@@ -925,33 +971,38 @@ fn track_row_inner(
             x += 30.0;
         }
 
-        let thumb_rect = Rect::from_center_size(
-            pos2(x + thumb_px * 0.5, rect.center().y),
-            vec2(thumb_px, thumb_px),
-        );
-        let tr = look.thumb_radius.unwrap_or(theme::thumb_radius());
-        paint_cover(
-            ui,
-            covers,
-            thumb_url,
-            thumb_rect,
-            tr,
-            false,
-            if is_current { 1.0 } else { h },
-            look.image_zoom,
-            if is_current || hovered { look.image_dim } else { 0.0 },
-            Color32::WHITE,
-        );
-        if (hovered || is_current) && index.is_none() {
-            let play_glyph = if show_pause { icon::PAUSE } else { icon::PLAY };
-            p.text(
-                thumb_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                play_glyph.to_string(),
-                fonts::icon_font(15.0),
+        let text_left = if show_thumb {
+            let thumb_rect = Rect::from_center_size(
+                pos2(x + thumb_px * 0.5, rect.center().y),
+                vec2(thumb_px, thumb_px),
+            );
+            let tr = look.thumb_radius.unwrap_or(theme::thumb_radius());
+            paint_cover(
+                ui,
+                covers,
+                thumb_url,
+                thumb_rect,
+                tr,
+                false,
+                if is_current { 1.0 } else { h },
+                look.image_zoom,
+                if is_current || hovered { look.image_dim } else { 0.0 },
                 Color32::WHITE,
             );
-        }
+            if (hovered || is_current) && index.is_none() {
+                let play_glyph = if show_pause { icon::PAUSE } else { icon::PLAY };
+                p.text(
+                    thumb_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    play_glyph.to_string(),
+                    fonts::icon_font(15.0),
+                    Color32::WHITE,
+                );
+            }
+            thumb_rect.right() + 12.0
+        } else {
+            x + 6.0
+        };
 
         // Right-side controls: [duration] [heart] [3-dot menu]
         let mut right_x = rect.right() - look.pad;
@@ -1019,7 +1070,6 @@ fn track_row_inner(
         }
 
         // Title + Artist (+ optional Album column on wide rows)
-        let text_left = thumb_rect.right() + 12.0;
         let show_album = album.is_some_and(|a| !a.is_empty()) && width > 620.0;
         let album_w = if show_album { (width * 0.24).clamp(110.0, 220.0) } else { 0.0 };
         let main_w = (right_x - text_left - album_w - 12.0).max(80.0);

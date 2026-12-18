@@ -2,7 +2,7 @@
 
 use egui::{Color32, CornerRadius, Frame, Margin, Stroke, Ui, vec2};
 use spite_api::TimeRange;
-use spite_core::{AlbumSummary, PlaybackStatus, PlaylistSummary, TrackRef};
+use spite_core::{AlbumSummary, PersonalMix, PlaybackStatus, PlaylistSummary, TrackRef};
 
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
@@ -88,7 +88,7 @@ pub fn draw(
         String::new()
     };
 
-    // Section 0: Quick Playlists shelf
+    // Section 0: Recently Played Playlists shelf
     let a0 = arrive::step(ui, entered, now, 0);
     if a0.alpha > 0.01 {
         let all_pls = &state.home.quick_playlists;
@@ -99,18 +99,28 @@ pub fn draw(
             .cloned()
             .collect();
         if all_pls.is_empty() {
-            widgets::section_heading(ui, "Quick Playlists", None);
+            widgets::section_heading(
+                ui,
+                "Recently Played Playlists",
+                Some("Playlists from your listening history"),
+            );
             ui.add_space(6.0);
-            empty_panel(ui, "No playlists yet. Create one in Library!");
+            empty_panel(
+                ui,
+                "No recently played playlists yet. Play any playlist to see it here!",
+            );
         } else if pls.is_empty() {
-            widgets::section_heading(ui, "Quick Playlists", Some("Jump back in"));
+            widgets::section_heading(ui, "Recently Played Playlists", Some("Jump back in"));
             ui.add_space(6.0);
-            empty_panel(ui, &format!("No Quick Playlists match \"{filter}\"."));
+            empty_panel(
+                ui,
+                &format!("No Recently Played Playlists match \"{filter}\"."),
+            );
         } else {
             widgets::horizontal_shelf(
                 ui,
                 "home_quick_playlists",
-                "Quick Playlists",
+                "Recently Played Playlists",
                 Some("Jump back in"),
                 192.0,
                 |ui| {
@@ -150,6 +160,21 @@ pub fn draw(
             );
         }
     }
+    ui.add_space(16.0);
+
+    // Section 0b: Personalized "Made For You" mixes (Daylist, Daily Mix, On Repeat, Repeat Rewind)
+    let made_mixes = state.home.made_for_you.clone();
+    draw_made_for_you_shelf(
+        ui,
+        &made_mixes,
+        state.made_for_you_loading,
+        &filter,
+        state,
+        covers,
+        "home_made_for_you",
+        accent,
+        reqs,
+    );
     ui.add_space(16.0);
 
     // Section 1: Quick Picks / Recently Played (3-4 column compact horizontal-paging grid)
@@ -599,6 +624,124 @@ fn handle_compact_track_row(
             },
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_made_for_you_shelf(
+    ui: &mut Ui,
+    mixes: &[PersonalMix],
+    loading: bool,
+    filter: &str,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    salt: &str,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let current_uri = state
+        .app
+        .playback
+        .current_track
+        .as_ref()
+        .map(|t| t.uri.clone())
+        .unwrap_or_default();
+    let filtered: Vec<&PersonalMix> = mixes
+        .iter()
+        .filter(|m| widgets::matches_filter(filter, &[&m.title, &m.subtitle, &m.description]))
+        .collect();
+
+    if mixes.is_empty() {
+        widgets::section_heading(
+            ui,
+            "Made For You",
+            Some("Daylist & Daily Mixes tailored from your listening"),
+        );
+        ui.add_space(6.0);
+        if loading {
+            widgets::row_centered(ui, 24.0, |ui| {
+                let r = ui
+                    .allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover())
+                    .0;
+                widgets::paint_loader(ui, r.center(), 7.0, accent);
+                ui.label(fonts::rich_regular(
+                    "Building your personalized mixes…",
+                    13.0,
+                    theme::text_dim(),
+                ));
+            });
+        } else {
+            Frame::NONE
+                .fill(theme::glass(0.04))
+                .stroke(Stroke::new(1.0, theme::glass(0.08)))
+                .corner_radius(CornerRadius::same(theme::panel_radius()))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    widgets::row_wrapped_centered(ui, 34.0, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+                        ui.label(fonts::rich_regular(
+                            "Generate Daylist, Daily Mixes, On Repeat & Repeat Rewind from your listening history.",
+                            13.0,
+                            theme::text_dim(),
+                        ));
+                        if widgets::primary_btn(ui, "Build Mixes", accent).clicked() {
+                            state.made_for_you_loading = true;
+                            reqs.push(UiRequest::LoadMadeForYou {
+                                force_refresh: false,
+                            });
+                        }
+                    });
+                });
+        }
+        return;
+    }
+
+    if filtered.is_empty() {
+        widgets::section_heading(
+            ui,
+            "Made For You",
+            Some("Daylist & Daily Mixes tailored from your listening"),
+        );
+        ui.add_space(6.0);
+        empty_panel(ui, &format!("No Made For You mixes match \"{filter}\"."));
+        return;
+    }
+
+    widgets::horizontal_shelf(
+        ui,
+        salt,
+        "Made For You",
+        Some("Daylist & Daily Mixes from your listening"),
+        192.0,
+        |ui| {
+            for mix in filtered {
+                let art_url = mix.cover_urls.first().map(String::as_str).unwrap_or("");
+                let is_playing = !current_uri.is_empty()
+                    && mix.tracks.iter().any(|t| t.uri == current_uri);
+                let card = widgets::media_card(
+                    ui,
+                    covers,
+                    (salt, &mix.id),
+                    148.0,
+                    &mix.title,
+                    &mix.subtitle,
+                    art_url,
+                    false,
+                    is_playing,
+                    accent,
+                );
+                if card.play && !mix.tracks.is_empty() {
+                    let uris: Vec<String> = mix.tracks.iter().map(|t| t.uri.clone()).collect();
+                    reqs.push(UiRequest::PlayTrackList {
+                        uris,
+                        start_index: 0,
+                    });
+                } else if card.open {
+                    state.active_mix = Some(mix.clone());
+                    state.navigate(Route::Mix(mix.id.clone()));
+                }
+            }
+        },
+    );
 }
 
 pub fn empty_panel(ui: &mut Ui, message: &str) {

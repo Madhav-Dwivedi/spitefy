@@ -68,7 +68,11 @@ impl SpiteApp {
         if state.app.auth.connected {
             state.loading_home = true;
             state.loading_library = true;
+            state.made_for_you_loading = true;
             bridge.send(UiRequest::LoadHome(state.top_tracks_range));
+            bridge.send(UiRequest::LoadMadeForYou {
+                force_refresh: false,
+            });
             bridge.send(UiRequest::LoadLibrary);
             bridge.send(UiRequest::LoadPlaylistFolders);
             bridge.send(UiRequest::RefreshDevices);
@@ -116,7 +120,11 @@ impl SpiteApp {
                         self.state.set_toast("Signed in to Spotify.");
                         self.state.loading_home = true;
                         self.state.loading_library = true;
+                        self.state.made_for_you_loading = true;
                         reqs.push(UiRequest::LoadHome(self.state.top_tracks_range));
+                        reqs.push(UiRequest::LoadMadeForYou {
+                            force_refresh: false,
+                        });
                         reqs.push(UiRequest::LoadLibrary);
                         reqs.push(UiRequest::LoadPlaylistFolders);
                         reqs.push(UiRequest::RefreshDevices);
@@ -1698,7 +1706,7 @@ impl eframe::App for SpiteApp {
                                         accent,
                                         &mut reqs,
                                     ),
-                                    Route::Mix(id) => draw_mix_placeholder(
+                                    Route::Mix(id) => detail::draw_mix(
                                         ui,
                                         id,
                                         &mut self.state,
@@ -1950,9 +1958,51 @@ impl SpiteApp {
                                 self.state.navigate(Route::Playlist(pl.id));
                             }
                         }
+                        "album" => {
+                            if self.state.album_detail.is_none() {
+                                self.qa_seed_demo();
+                            }
+                            let id = self
+                                .state
+                                .album_detail
+                                .as_ref()
+                                .map(|a| a.id.clone())
+                                .unwrap_or_else(|| "qa-alb-1".to_owned());
+                            self.state.loading_detail = false;
+                            self.state.navigate(Route::Album(id));
+                        }
+                        "mix" => {
+                            if self.state.home.made_for_you.is_empty() {
+                                self.qa_seed_demo();
+                            }
+                            if let Some(mix) = self.state.home.made_for_you.first().cloned() {
+                                let id = mix.id.clone();
+                                self.state.active_mix = Some(mix);
+                                self.state.navigate(Route::Mix(id));
+                            }
+                        }
                         _ => {}
                     }
                     self.sync_route_load(reqs);
+                }
+                "sidebar:collapsed" => {
+                    self.state.sidebar_collapsed = true;
+                    self.state.app.settings.sidebar_collapsed = true;
+                    self.state.sidebar_drag_width = None;
+                }
+                "sidebar:expanded" => {
+                    self.state.sidebar_collapsed = false;
+                    self.state.app.settings.sidebar_collapsed = false;
+                    self.state.sidebar_drag_width = None;
+                }
+                _ if token.starts_with("centered_search:") => {
+                    let on = &token["centered_search:".len()..] == "on";
+                    self.state.app.settings.centered_search = on;
+                }
+                _ if token.starts_with("search_text:") => {
+                    let q = token["search_text:".len()..].to_owned();
+                    self.state.search_input = q.clone();
+                    self.state.title_search_input = q;
                 }
                 _ if token.starts_with("edit_playlist:") => {
                     let on = &token["edit_playlist:".len()..] == "on";
@@ -2275,14 +2325,14 @@ impl SpiteApp {
     fn qa_seed_demo(&mut self) {
         use spite_core::{
             AlbumSummary, ArtistSummary, AutoplayState, AutoplayStatus, HomeDiscoveryMix,
-            PlaylistSummary, TrackRef, TrackSource,
+            PersonalMix, PlaylistSummary, TrackRef, TrackSource,
         };
         use spite_discovery::{
-            CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, RadioSeed, RadioSource,
-            SimilarArtist,
+            CreatedForPlaylist, DiscoveryPopularity, FreshRelease, MadeForYouKind, RadioMixResult,
+            RadioSeed, RadioSource, ResolvedAlbum, SimilarArtist,
         };
         use spite_lyrics::{LyricLine, Lyrics, LyricsProvider, SyncKind};
-        use spite_store::BlocklistEntry;
+        use spite_store::{BlocklistEntry, PlaylistFolder};
 
         self.state.app.auth.connected = true;
         self.state.home_loaded = true;
@@ -2418,6 +2468,158 @@ impl SpiteApp {
         if self.state.home.quick_playlists.is_empty() {
             self.state.home.quick_playlists = self.state.library.playlists.clone();
         }
+        if self.state.playlist_folders.is_empty() {
+            self.state.folders_loaded = true;
+            self.state.playlist_folders = vec![PlaylistFolder {
+                id: "qa-fld-1".into(),
+                name: "Chill & Atmospheric".into(),
+                sort_order: 0,
+                collapsed: false,
+                playlist_ids: vec!["qa-pl-1".into(), "qa-pl-2".into()],
+            }];
+        }
+        if self.state.home.made_for_you.is_empty() {
+            let mixes = vec![
+                PersonalMix {
+                    id: "daylist".into(),
+                    kind: MadeForYouKind::Daylist,
+                    title: "daylist · alt-pop afternoon".into(),
+                    subtitle: "Twenty One Pilots, Tame Impala & M83".into(),
+                    description: "Updated for your afternoon listening vibe".into(),
+                    accent_hint: "#5c9ce6".into(),
+                    cover_urls: vec![],
+                    tracks: vec![
+                        make_track("qa-dl-1", "Shy Away", "Twenty One Pilots", "Scaled And Icy", 175_000),
+                        make_track("qa-dl-2", "Let It Happen", "Tame Impala", "Currents", 467_000),
+                        make_track("qa-dl-3", "Midnight City", "M83", "Hurry Up, We're Dreaming", 243_000),
+                    ],
+                    updated_at: 1_700_000_000,
+                },
+                PersonalMix {
+                    id: "daily-mix-1".into(),
+                    kind: MadeForYouKind::DailyMix,
+                    title: "Daily Mix 1".into(),
+                    subtitle: "Twenty One Pilots, Foster The People, Cage The Elephant".into(),
+                    description: "A daily blend built from your top tracks".into(),
+                    accent_hint: "#e06c75".into(),
+                    cover_urls: vec![],
+                    tracks: vec![
+                        make_track("qa-dm-1", "Chlorine", "Twenty One Pilots", "Trench", 324_000),
+                        make_track("qa-dm-2", "Pumped Up Kicks", "Foster The People", "Torches", 239_000),
+                    ],
+                    updated_at: 1_700_000_000,
+                },
+                PersonalMix {
+                    id: "on-repeat".into(),
+                    kind: MadeForYouKind::OnRepeat,
+                    title: "On Repeat".into(),
+                    subtitle: "Songs you can't stop playing right now".into(),
+                    description: "Your current heavy rotation".into(),
+                    accent_hint: "#61afef".into(),
+                    cover_urls: vec![],
+                    tracks: vec![
+                        make_track("qa-or-1", "Jumpsuit", "Twenty One Pilots", "Trench", 238_000),
+                        make_track("qa-or-2", "Borderline", "Tame Impala", "The Slow Rush", 237_000),
+                    ],
+                    updated_at: 1_700_000_000,
+                },
+            ];
+            self.state.home.made_for_you = mixes.clone();
+            self.state.discover.made_for_you = mixes;
+        }
+        if self.state.discover.fresh_releases.is_empty() {
+            self.state.discover.fresh_releases = vec![
+                ResolvedAlbum {
+                    release: FreshRelease {
+                        release_name: "Clancy".into(),
+                        artist_credit_name: "Twenty One Pilots".into(),
+                        release_date: "2026-12-12".into(),
+                        release_mbid: "qa-rel-1".into(),
+                        ..Default::default()
+                    },
+                    spotify_album: Some(spite_api::SimpleAlbum {
+                        id: "qa-alb-1".into(),
+                        uri: "spotify:album:qa-alb-1".into(),
+                        name: "Trench (Deluxe Release)".into(),
+                        release_date: "2026-12-12".into(),
+                        total_tracks: 14,
+                        ..Default::default()
+                    }),
+                },
+                ResolvedAlbum {
+                    release: FreshRelease {
+                        release_name: "Deadbeat".into(),
+                        artist_credit_name: "Tame Impala".into(),
+                        release_date: "2026-12-10".into(),
+                        release_mbid: "qa-rel-2".into(),
+                        ..Default::default()
+                    },
+                    spotify_album: Some(spite_api::SimpleAlbum {
+                        id: "qa-alb-2".into(),
+                        uri: "spotify:album:qa-alb-2".into(),
+                        name: "Currents B-Sides".into(),
+                        release_date: "2026-12-10".into(),
+                        total_tracks: 8,
+                        ..Default::default()
+                    }),
+                },
+            ];
+        }
+        if self.state.album_detail.is_none() {
+            let make_st = |num: u32, disc: u32, id: &str, name: &str, dur_ms: u32| {
+                spite_api::SimpleTrack {
+                    id: id.into(),
+                    uri: format!("spotify:track:{id}"),
+                    name: name.into(),
+                    duration_ms: dur_ms,
+                    track_number: num,
+                    disc_number: disc,
+                    explicit: false,
+                    is_local: false,
+                    artists: vec![spite_api::SimpleArtist {
+                        id: "qa-art-1".into(),
+                        uri: "spotify:artist:qa-art-1".into(),
+                        name: "Twenty One Pilots".into(),
+                    }],
+                }
+            };
+            let album_tracks = vec![
+                make_st(1, 1, "qa-t1", "Jumpsuit", 238_000),
+                make_st(2, 1, "qa-t2", "Levitate", 145_000),
+                make_st(3, 1, "qa-t3", "Morph", 259_000),
+                make_st(4, 1, "qa-t4", "My Blood", 229_000),
+                make_st(5, 1, "qa-t5", "Chlorine", 324_000),
+                make_st(6, 1, "qa-t6", "Smithereens", 177_000),
+                make_st(7, 1, "qa-t7", "Neon Gravestones", 240_000),
+                make_st(8, 1, "qa-t8", "The Hype", 265_000),
+                make_st(9, 1, "qa-t9", "Nico and the Niners", 227_000),
+                make_st(10, 1, "qa-t10", "Bandito", 330_000),
+            ];
+            self.state.album_detail = Some(spite_api::Album {
+                id: "qa-alb-1".into(),
+                uri: "spotify:album:qa-alb-1".into(),
+                name: "Trench".into(),
+                album_type: "album".into(),
+                release_date: "2018-10-05".into(),
+                total_tracks: album_tracks.len() as u32,
+                images: vec![],
+                artists: vec![spite_api::SimpleArtist {
+                    id: "qa-art-1".into(),
+                    uri: "spotify:artist:qa-art-1".into(),
+                    name: "Twenty One Pilots".into(),
+                }],
+                tracks: Some(spite_api::Paging {
+                    items: album_tracks,
+                    total: 10,
+                    limit: 50,
+                    offset: 0,
+                    next: None,
+                    previous: None,
+                }),
+                label: Some("Fueled By Ramen".into()),
+            });
+            self.state.album_saved = true;
+        }
         if self.state.home.recently_played.is_empty() {
             self.state.home.recently_played = vec![
                 make_track("qa-rec-1", "Shy Away", "Twenty One Pilots", "Scaled And Icy", 175_000),
@@ -2494,7 +2696,7 @@ impl SpiteApp {
                 },
             ];
         }
-        let needs_demo_queue = self.state.app.queue.upcoming.is_empty()
+        let needs_demo_queue = self.state.app.queue.upcoming.len() < 12
             || self
                 .state
                 .app
@@ -2504,13 +2706,27 @@ impl SpiteApp {
                 .any(|t| t.name.trim().is_empty())
             || self.state.app.queue.autoplay_uris.is_empty();
         if needs_demo_queue {
-            let man = make_track("qa-q-man-1", "Chlorine", "Twenty One Pilots", "Trench", 324_000);
+            let man1 = make_track("qa-q-man-1", "Chlorine", "Twenty One Pilots", "Trench", 324_000);
+            let man2 = make_track("qa-q-man-2", "Shy Away", "Twenty One Pilots", "Scaled And Icy", 175_000);
+            let mut upcoming = vec![man1, man2];
+            for i in 1..=20 {
+                upcoming.push(make_track(
+                    &format!("qa-q-ctx-{i}"),
+                    &format!("Album Track {i}"),
+                    "Twenty One Pilots",
+                    "Trench",
+                    200_000 + i * 3_000,
+                ));
+            }
             let auto1 = make_track("qa-q-auto-1", "The Less I Know The Better", "Tame Impala", "Currents", 216_000);
             let auto2 = make_track("qa-q-auto-2", "Midnight City", "M83", "Hurry Up, We're Dreaming", 243_000);
             let a1_uri = auto1.uri.clone();
             let a2_uri = auto2.uri.clone();
+            upcoming.push(auto1);
+            upcoming.push(auto2);
             self.state.connect_queue = None;
-            self.state.app.queue.upcoming = vec![man, auto1, auto2];
+            self.state.app.queue.upcoming = upcoming;
+            self.state.app.queue.context_lookahead_count = 20;
             self.state.app.queue.autoplay_uris = vec![a1_uri, a2_uri];
             self.state.app.settings.autoplay_enabled = true;
             self.state.app.autoplay = AutoplayState {
@@ -3242,73 +3458,6 @@ fn draw_search_pill(
     }
 
     box_rect
-}
-
-fn draw_mix_placeholder(
-    ui: &mut Ui,
-    id: &str,
-    state: &mut UiState,
-    covers: &mut CoverCache,
-    accent: Color32,
-    reqs: &mut Vec<UiRequest>,
-) {
-    let mix = state
-        .active_mix
-        .as_ref()
-        .filter(|m| m.id == id)
-        .cloned()
-        .or_else(|| state.home.made_for_you.iter().find(|m| m.id == id).cloned());
-    let Some(mix) = mix else {
-        ui.label(fonts::rich_regular(
-            if state.made_for_you_loading {
-                "Building personal mix…"
-            } else {
-                "Mix not loaded yet."
-            },
-            14.0,
-            theme::text_dim(),
-        ));
-        return;
-    };
-    ui.label(fonts::rich_bold(&mix.title, 26.0, theme::text()));
-    if !mix.subtitle.is_empty() {
-        ui.label(fonts::rich_regular(&mix.subtitle, 13.5, theme::text_dim()));
-    }
-    ui.add_space(10.0);
-    let uris: Vec<String> = mix.tracks.iter().map(|t| t.uri.clone()).collect();
-    if !uris.is_empty() && widgets::primary_btn(ui, "Play Mix", accent).clicked() {
-        reqs.push(UiRequest::PlayTrackList {
-            uris: uris.clone(),
-            start_index: 0,
-        });
-    }
-    ui.add_space(12.0);
-    let w = ui.available_width().max(260.0);
-    for (idx, tr) in mix.tracks.iter().enumerate() {
-        let row = widgets::track_row(
-            ui,
-            covers,
-            ("mix_tmp", id, idx, &tr.uri),
-            w,
-            Some(idx + 1),
-            &tr.cover_url,
-            &tr.name,
-            &tr.artist_line(),
-            Some(&tr.album_name),
-            tr.duration_ms,
-            false,
-            false,
-            !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id),
-            accent,
-            false,
-        );
-        if row.play {
-            reqs.push(UiRequest::PlayTrackList {
-                uris: uris.clone(),
-                start_index: idx,
-            });
-        }
-    }
 }
 
 fn draw_toast(ctx: &egui::Context, state: &mut UiState, accent: Color32, bar_h: f32) {

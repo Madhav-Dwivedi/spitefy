@@ -40,9 +40,10 @@ pub fn effective_floating(state: &UiState) -> bool {
 
 pub fn floating_capsule_rect(screen: Rect) -> Rect {
     let ch = &preset::active().chrome;
-    let max_w = ch.bar_max_px.unwrap_or(1140.0);
+    let max_w = ch.bar_max_px.unwrap_or(960.0);
+    let target_w = (screen.width() * 0.76).clamp(620.0, max_w);
     let pad_x = ch.bar_margin[0].max(12.0);
-    let w = (screen.width() - pad_x * 2.0).min(max_w).max(380.0);
+    let w = (screen.width() - pad_x * 2.0).min(target_w).max(380.0);
     let h = ch.bar_height.max(66.0);
     Rect::from_center_size(
         pos2(screen.center().x, screen.bottom() - ch.bar_margin[1].max(10.0) - h * 0.5),
@@ -119,19 +120,23 @@ pub fn draw(
         } else {
             app.bar_alpha
         };
-        let alpha = if no_glass_fallback {
-            raw_alpha.max(0.86)
+        let alpha = if floating && !on_now_playing {
+            raw_alpha.max(0.96)
+        } else if no_glass_fallback {
+            raw_alpha.max(0.88)
         } else {
             raw_alpha
         };
         theme::with_alpha(base, alpha)
     } else if floating {
-        theme::panel(if theme::light() {
-            0.90
+        theme::panel(if !on_now_playing {
+            if theme::light() { 0.97 } else { 0.96 }
+        } else if theme::light() {
+            0.92
         } else if no_glass_fallback {
-            0.86
+            0.90
         } else {
-            0.74
+            0.80
         })
     } else {
         theme::panel(if theme::light() {
@@ -144,8 +149,9 @@ pub fn draw(
     };
     painter.rect_filled(bar_rect, bar_r, bg_col);
 
-    if floating && ch.bar_np_border {
-        let ba = ch.bar_border_alpha.unwrap_or(0.12);
+    if floating && (ch.bar_np_border || !on_now_playing) {
+        let default_ba = if theme::light() { 0.14 } else { 0.12 };
+        let ba = ch.bar_border_alpha.unwrap_or(default_ba);
         painter.rect_stroke(
             bar_rect,
             bar_r,
@@ -247,7 +253,7 @@ pub fn draw(
     let total_w = content_rect.width().max(320.0);
     let show_vol = !ch.hide_volume && total_w >= 760.0;
     let base_right_w: f32 = if show_vol { 320.0 } else { 206.0 };
-    let allow_time = total_w >= 960.0;
+    let allow_time = total_w >= 880.0;
 
     match ch.bar_layout {
         BarLayout::SongLeft => {
@@ -651,7 +657,7 @@ fn draw_transport_buttons(
     let dis = &state.app.jam.disallows;
     let shuf_locked = jam_participant && dis.toggling_shuffle;
     let prev_locked = jam_participant && dis.skipping_prev;
-    let play_locked = jam_participant && if is_playing { dis.pausing } else { dis.resuming };
+    let play_locked = is_play_pause_locked(state.app.jam.role, dis, is_playing);
     let next_locked = jam_participant && dis.skipping_next;
     let rep_locked = jam_participant && dis.toggling_repeat_context && dis.toggling_repeat_track;
 
@@ -1253,6 +1259,10 @@ fn paint_hover_time_tip(ui: &Ui, scrub: &widgets::ScrubberResult) {
     }
 }
 
+fn is_play_pause_locked(role: JamRole, dis: &spite_api::ConnectDisallows, is_playing: bool) -> bool {
+    role == JamRole::Participant && if is_playing { dis.pausing } else { dis.resuming }
+}
+
 fn paint_rotated_disc(ui: &Ui, rect: Rect, tex_id: egui::TextureId, angle: f32) {
     let center = rect.center();
     let radius = rect.width().min(rect.height()) * 0.5;
@@ -1283,4 +1293,33 @@ fn paint_rotated_disc(ui: &Ui, rect: Rect, tex_id: egui::TextureId, angle: f32) 
         mesh.indices.push((i + 1) as u32);
     }
     ui.painter().add(mesh);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floating_capsule_rect_centers_and_respects_screen_margins() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let cap = floating_capsule_rect(screen);
+        assert!((cap.center().x - 640.0).abs() < 0.5);
+        assert!(cap.bottom() < screen.bottom());
+        assert!(cap.width() <= 960.0 && cap.width() >= 620.0);
+        assert!(cap.height() >= 66.0);
+    }
+
+    #[test]
+    fn play_pause_disallows_applies_only_to_jam_participant() {
+        let host_locked = spite_api::ConnectDisallows {
+            pausing: true,
+            resuming: true,
+            ..Default::default()
+        };
+        assert!(!is_play_pause_locked(JamRole::HostOutput, &host_locked, true));
+        assert!(!is_play_pause_locked(JamRole::HostOutput, &host_locked, false));
+        assert!(!is_play_pause_locked(JamRole::default(), &host_locked, true));
+        assert!(is_play_pause_locked(JamRole::Participant, &host_locked, true));
+        assert!(is_play_pause_locked(JamRole::Participant, &host_locked, false));
+    }
 }

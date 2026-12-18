@@ -49,7 +49,6 @@ pub enum Route {
     Playlist(String),
     Album(String),
     Artist(String),
-    #[allow(dead_code)]
     Mix(String),
     Settings,
 }
@@ -604,5 +603,17 @@ mod tests {
         assert_eq!(format_ms(0), "0:00");
         assert_eq!(format_ms(185_000), "3:05");
         assert_eq!(format_ms(3_725_000), "1:02:05");
+    }
+
+    #[test]
+    fn reset_page_transient_clears_sidebar_and_playlist_drags() {
+        let mut st = UiState::new(AppState::default(), None);
+        st.sidebar_drag_playlist_id = Some("pl-1".into());
+        st.page_filter_open = true;
+        st.page_filter_query = "filter".into();
+        st.navigate(Route::Home);
+        assert!(st.sidebar_drag_playlist_id.is_none());
+        assert!(!st.page_filter_open);
+        assert!(st.page_filter_query.is_empty());
     }
 }

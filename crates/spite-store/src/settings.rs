@@ -48,6 +48,14 @@ pub struct AppSettings {
     pub discord_rpc_enabled: bool,
     #[serde(default)]
     pub scrobble_listenbrainz: bool,
+    #[serde(default)]
+    pub scrobble_lastfm: bool,
+    #[serde(default)]
+    pub discord_client_id: String,
+    #[serde(default)]
+    pub local_music_dirs: Vec<String>,
+    #[serde(default = "default_true")]
+    pub smtc_enabled: bool,
 }
 
 fn default_true() -> bool {
@@ -86,6 +94,10 @@ impl Default for AppSettings {
             close_to_tray: false,
             discord_rpc_enabled: false,
             scrobble_listenbrainz: false,
+            scrobble_lastfm: false,
+            discord_client_id: String::new(),
+            local_music_dirs: Vec::new(),
+            smtc_enabled: default_true(),
         }
     }
 }
@@ -186,6 +198,10 @@ mod tests {
             close_to_tray: true,
             discord_rpc_enabled: true,
             scrobble_listenbrainz: true,
+            scrobble_lastfm: true,
+            discord_client_id: "1346782940123456789".into(),
+            local_music_dirs: vec![r"C:\Music".into()],
+            smtc_enabled: false,
         };
         original.save_atomic(&path).unwrap();
         let loaded = AppSettings::load_or_default(&path);

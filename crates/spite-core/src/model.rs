@@ -5,6 +5,9 @@ use spite_api::{
     Album as ApiAlbum, AuthStatus, ConnectDevice, SimpleAlbum, SimplePlaylist,
     SimpleTrack as ApiSimpleTrack, Track as ApiTrack,
 };
+use crate::discord::DiscordRpcStatus;
+use crate::scrobble::ScrobbleStatus;
+use spite_audio::LocalTrackMeta;
 use spite_discovery::{
     CreatedForPlaylist, GenreShelf, MadeForYouKind, MadeForYouMix, RadioSource, ResolvedAlbum,
 };
@@ -113,6 +116,26 @@ impl TrackRef {
             } else {
                 TrackSource::Spotify
             },
+        }
+    }
+
+    pub fn from_local_meta(meta: &LocalTrackMeta) -> Self {
+        Self {
+            id: meta.uri.clone(),
+            uri: meta.uri.clone(),
+            name: meta.title.clone(),
+            artists: vec![meta.artist.clone()],
+            artist_ids: Vec::new(),
+            album_id: String::new(),
+            album_name: meta.album.clone(),
+            cover_url: meta
+                .cover_path
+                .as_ref()
+                .map(|p| format!("local_art:{}", p.to_string_lossy()))
+                .unwrap_or_default(),
+            duration_ms: meta.duration_ms,
+            explicit: false,
+            source: TrackSource::Local(meta.path.clone()),
         }
     }
 }
@@ -421,4 +444,8 @@ pub struct AppState {
     pub autoplay: AutoplayState,
     #[serde(default)]
     pub jam: JamSessionState,
+    #[serde(default)]
+    pub scrobble: ScrobbleStatus,
+    #[serde(default)]
+    pub discord: DiscordRpcStatus,
 }

@@ -22,6 +22,7 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::autoplay::AutoplayCoordinator;
+use crate::discord::DiscordRpcManager;
 use crate::jam::JamCoordinator;
 use crate::model::{
     AlbumSummary, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HistoryEntry, HomeDashboard,
@@ -29,6 +30,7 @@ use crate::model::{
     PlaylistSummary, SearchBundle, TrackRef, TrackSource,
 };
 use crate::playback::{LocalPlaybackBackend, PlaybackController, PlaybackError};
+use crate::scrobble::ScrobbleManager;
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -90,6 +92,10 @@ pub enum AppCommand {
         uris: Vec<String>,
         start_index: usize,
     },
+    PlayLocalTracks {
+        tracks: Vec<TrackRef>,
+        start_index: usize,
+    },
     Pause,
     Next,
     Prev,
@@ -125,6 +131,8 @@ pub struct AppEngine {
     playback: Arc<PlaybackController>,
     autoplay: Arc<AutoplayCoordinator>,
     jam: Arc<JamCoordinator>,
+    scrobble: Arc<ScrobbleManager>,
+    discord: Arc<DiscordRpcManager>,
     home_mix_lock: AsyncMutex<()>,
     state_tx: watch::Sender<AppState>,
     events_tx: broadcast::Sender<AppEvent>,
@@ -165,6 +173,15 @@ impl AppEngine {
         );
         let autoplay = Arc::new(AutoplayCoordinator::new(settings.autoplay_enabled));
         let jam = Arc::new(JamCoordinator::new());
+        let scrobble = ScrobbleManager::new(
+            settings.scrobble_listenbrainz,
+            settings.scrobble_lastfm,
+            settings.lastfm_api_key.clone(),
+        );
+        let discord = DiscordRpcManager::new(
+            settings.discord_rpc_enabled,
+            settings.discord_client_id.clone(),
+        );
 
         let pb_snap = playback.snapshot();
         let sol_snap = soloist.status();
@@ -179,6 +196,8 @@ impl AppEngine {
             store_stats: store.stats().unwrap_or_default(),
             autoplay: autoplay.state(),
             jam: initial_jam,
+            scrobble: scrobble.status(),
+            discord: discord.status(),
         };
         let (state_tx, _) = watch::channel(initial_state);
         let (events_tx, _) = broadcast::channel(128);
@@ -194,6 +213,8 @@ impl AppEngine {
             playback,
             autoplay,
             jam,
+            scrobble,
+            discord,
             home_mix_lock: AsyncMutex::new(()),
             state_tx,
             events_tx,
@@ -267,6 +288,7 @@ impl AppEngine {
     pub async fn restore(&self) -> AppState {
         let _ = self.auth.restore_session().await;
         let _ = self.soloist.refresh_probe().await;
+        self.scrobble.restore_secrets().await;
         self.sync_state();
         self.state()
     }
@@ -352,6 +374,13 @@ impl AppEngine {
                 self.on_manual_play_reset();
                 self.playback
                     .play_track_list(&uris, start_index)
+                    .await
+                    .map_err(AppError::from)
+            }
+            AppCommand::PlayLocalTracks { tracks, start_index } => {
+                self.on_manual_play_reset();
+                self.playback
+                    .play_local_track_list(tracks, start_index)
                     .await
                     .map_err(AppError::from)
             }
@@ -1188,7 +1217,208 @@ impl AppEngine {
 
     pub async fn save_lastfm_api_key(&self, key: &str) -> Result<(), AppError> {
         let trimmed = key.trim().to_owned();
-        self.save_settings(|s| s.lastfm_api_key = trimmed)?;
+        let updated = self.save_settings(|s| s.lastfm_api_key = trimmed)?;
+        self.scrobble.update_config(
+            updated.scrobble_listenbrainz,
+            updated.scrobble_lastfm,
+            updated.lastfm_api_key,
+        );
+        self.sync_state();
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 6: Local Files, Scrobbling, Discord RPC, Tray & SMTC
+    // -----------------------------------------------------------------------
+
+    pub fn local_music_dirs(&self) -> Vec<String> {
+        self.settings.lock().local_music_dirs.clone()
+    }
+
+    pub fn add_local_music_dir(&self, dir: &str) -> Result<Vec<String>, AppError> {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Message("Folder path cannot be empty.".to_owned()));
+        }
+        let path = std::path::PathBuf::from(trimmed);
+        if !path.is_dir() {
+            return Err(AppError::Message(format!(
+                "Directory does not exist: {}",
+                path.display()
+            )));
+        }
+        let canonical = path.to_string_lossy().to_string();
+        let updated = self.save_settings(|s| {
+            let exists = s
+                .local_music_dirs
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&canonical));
+            if !exists {
+                s.local_music_dirs.push(canonical.clone());
+            }
+        })?;
+        Ok(updated.local_music_dirs)
+    }
+
+    pub fn remove_local_music_dir(&self, dir: &str) -> Result<Vec<String>, AppError> {
+        let target = dir.trim().to_owned();
+        let updated = self.save_settings(|s| {
+            s.local_music_dirs
+                .retain(|d| !d.eq_ignore_ascii_case(&target));
+        })?;
+        Ok(updated.local_music_dirs)
+    }
+
+    pub async fn scan_local_files(
+        &self,
+        override_dirs: Option<Vec<String>>,
+    ) -> Result<Vec<TrackRef>, AppError> {
+        let dirs: Vec<std::path::PathBuf> = override_dirs
+            .unwrap_or_else(|| self.settings.lock().local_music_dirs.clone())
+            .into_iter()
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+        if dirs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cover_dir = self.paths.cache_dir.join("local_covers");
+        let metas = tokio::task::spawn_blocking(move || {
+            spite_audio::scan_directories(&dirs, Some(&cover_dir))
+        })
+        .await
+        .map_err(|e| AppError::Message(format!("local scan task failed: {e}")))?;
+
+        Ok(metas.iter().map(TrackRef::from_local_meta).collect())
+    }
+
+    pub async fn play_local_tracks(
+        &self,
+        tracks: Vec<TrackRef>,
+        start_index: usize,
+    ) -> Result<(), AppError> {
+        self.on_manual_play_reset();
+        self.playback
+            .play_local_track_list(tracks, start_index)
+            .await
+            .map_err(AppError::from)
+    }
+
+    pub async fn save_listenbrainz_token(&self, token: &str) -> Result<(), AppError> {
+        self.scrobble
+            .save_listenbrainz_token(token)
+            .await
+            .map_err(AppError::Message)?;
+        self.sync_state();
+        Ok(())
+    }
+
+    pub async fn clear_listenbrainz_token(&self) -> Result<(), AppError> {
+        self.scrobble
+            .clear_listenbrainz_token()
+            .await
+            .map_err(AppError::Message)?;
+        self.sync_state();
+        Ok(())
+    }
+
+    pub fn set_scrobble_listenbrainz(&self, enabled: bool) -> Result<(), AppError> {
+        let updated = self.save_settings(|s| s.scrobble_listenbrainz = enabled)?;
+        self.scrobble.update_config(
+            updated.scrobble_listenbrainz,
+            updated.scrobble_lastfm,
+            updated.lastfm_api_key,
+        );
+        self.sync_state();
+        Ok(())
+    }
+
+    pub async fn save_lastfm_api_secret(&self, secret: &str) -> Result<(), AppError> {
+        self.scrobble
+            .save_lastfm_api_secret(secret)
+            .await
+            .map_err(AppError::Message)?;
+        self.sync_state();
+        Ok(())
+    }
+
+    pub async fn clear_lastfm_api_secret(&self) -> Result<(), AppError> {
+        self.scrobble
+            .clear_lastfm_api_secret()
+            .await
+            .map_err(AppError::Message)?;
+        self.sync_state();
+        Ok(())
+    }
+
+    pub async fn start_lastfm_auth(&self) -> Result<String, AppError> {
+        let url = self
+            .scrobble
+            .start_lastfm_auth()
+            .await
+            .map_err(AppError::Message)?;
+        self.sync_state();
+        Ok(url)
+    }
+
+    pub async fn complete_lastfm_auth(&self) -> Result<String, AppError> {
+        let username = self
+            .scrobble
+            .complete_lastfm_auth()
+            .await
+            .map_err(AppError::Message)?;
+        self.sync_state();
+        Ok(username)
+    }
+
+    pub async fn disconnect_lastfm(&self) -> Result<(), AppError> {
+        self.scrobble
+            .disconnect_lastfm()
+            .await
+            .map_err(AppError::Message)?;
+        self.sync_state();
+        Ok(())
+    }
+
+    pub fn set_scrobble_lastfm(&self, enabled: bool) -> Result<(), AppError> {
+        let updated = self.save_settings(|s| s.scrobble_lastfm = enabled)?;
+        self.scrobble.update_config(
+            updated.scrobble_listenbrainz,
+            updated.scrobble_lastfm,
+            updated.lastfm_api_key,
+        );
+        self.sync_state();
+        Ok(())
+    }
+
+    pub fn set_discord_rpc_enabled(&self, enabled: bool) -> Result<(), AppError> {
+        self.save_settings(|s| s.discord_rpc_enabled = enabled)?;
+        self.discord.set_enabled(enabled);
+        self.sync_state();
+        Ok(())
+    }
+
+    pub fn set_discord_client_id(&self, client_id: &str) -> Result<(), AppError> {
+        let trimmed = client_id.trim().to_owned();
+        if !trimmed.is_empty() && !crate::discord::is_valid_discord_client_id(&trimmed) {
+            return Err(AppError::Message(
+                "Discord Application ID must be a 17–22 digit numeric snowflake.".to_owned(),
+            ));
+        }
+        self.save_settings(|s| s.discord_client_id = trimmed.clone())?;
+        self.discord.set_client_id(&trimmed);
+        self.sync_state();
+        Ok(())
+    }
+
+    pub fn set_close_to_tray(&self, enabled: bool) -> Result<(), AppError> {
+        self.save_settings(|s| s.close_to_tray = enabled)?;
+        Ok(())
+    }
+
+    pub fn set_smtc_enabled(&self, enabled: bool) -> Result<(), AppError> {
+        self.save_settings(|s| s.smtc_enabled = enabled)?;
         Ok(())
     }
 
@@ -1834,6 +2064,9 @@ impl AppEngine {
     }
 
     pub async fn shutdown(&self) {
+        self.discord.trigger_shutdown();
+        self.playback.stop_local_playback().await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
         self.soloist.shutdown().await;
         for handle in self.tasks.lock().drain(..) {
             handle.abort();
@@ -1945,6 +2178,8 @@ impl AppEngine {
             handles.push(tokio::spawn(async move {
                 while rx.changed().await.is_ok() {
                     let snap = rx.borrow().clone();
+                    engine.discord.update_snapshot(snap.clone());
+                    engine.scrobble.on_playback_snapshot(&snap).await;
                     let _ = engine.events_tx.send(AppEvent::PlaybackUpdated(snap));
                     engine.sync_state();
                 }
@@ -1958,6 +2193,68 @@ impl AppEngine {
             handles.push(tokio::spawn(async move {
                 while rx.changed().await.is_ok() {
                     engine.sync_state();
+                }
+            }));
+        }
+
+        // Watch LocalAudioEngine state & auto-advance local queue
+        if let Some(mut rx) = self.playback.local_audio_subscribe() {
+            let engine = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                while rx.changed().await.is_ok() {
+                    let st = rx.borrow().clone();
+                    engine.playback.handle_local_audio_state(&st).await;
+                    engine.sync_state();
+                }
+            }));
+        }
+
+        // Watch Scrobble & Discord RPC status
+        {
+            let engine = Arc::clone(self);
+            let mut rx = self.scrobble.subscribe_status();
+            handles.push(tokio::spawn(async move {
+                while rx.changed().await.is_ok() {
+                    engine.sync_state();
+                }
+            }));
+        }
+        {
+            let engine = Arc::clone(self);
+            let mut rx = self.discord.subscribe_status();
+            handles.push(tokio::spawn(async move {
+                while rx.changed().await.is_ok() {
+                    engine.sync_state();
+                }
+            }));
+        }
+
+        // Discord Rich Presence background IPC loop
+        {
+            let discord = Arc::clone(&self.discord);
+            handles.push(tokio::spawn(async move {
+                discord.run_loop().await;
+            }));
+        }
+
+        // Scrobble accumulation & retry flush ticker (every 5s while playing)
+        {
+            let engine = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                let start = tokio::time::Instant::now() + Duration::from_secs(5);
+                let mut ticker = tokio::time::interval_at(start, Duration::from_secs(5));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut tick_count: u64 = 0;
+                loop {
+                    ticker.tick().await;
+                    tick_count = tick_count.wrapping_add(1);
+                    let snap = engine.playback.snapshot();
+                    if snap.status == PlaybackStatus::Playing {
+                        engine.scrobble.on_playback_snapshot(&snap).await;
+                    }
+                    if tick_count.is_multiple_of(6) {
+                        engine.scrobble.flush_retries().await;
+                    }
                 }
             }));
         }
@@ -2230,6 +2527,8 @@ impl AppEngine {
             .jam
             .snapshot(&playback, &soloist, &self.playback.connect_meta());
         let autoplay = self.autoplay.set_jam_suppressed(jam.is_active());
+        let scrobble = self.scrobble.status();
+        let discord = self.discord.status();
         let maybe_stats = {
             let mut last = self.last_stats_refresh.lock();
             if last.elapsed() >= Duration::from_secs(30) {
@@ -2268,6 +2567,14 @@ impl AppEngine {
             }
             if s.jam != jam {
                 s.jam = jam;
+                changed = true;
+            }
+            if s.scrobble != scrobble {
+                s.scrobble = scrobble;
+                changed = true;
+            }
+            if s.discord != discord {
+                s.discord = discord;
                 changed = true;
             }
             if let Some(stats) = maybe_stats

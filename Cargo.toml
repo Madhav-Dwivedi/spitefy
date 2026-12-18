@@ -9,12 +9,13 @@ members = [
     "crates/spite-lyrics",
     "crates/spite-cli",
     "crates/spite-app",
+    "crates/spite-audio",
 ]
 
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.87"
 license = "GPL-3.0-only"
 publish = false
 
@@ -31,10 +32,12 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 keyring = { version = "3.6", default-features = false, features = ["windows-native", "apple-native"] }
 log = "0.4"
+lofty = "0.24"
 parking_lot = "0.12"
 rand = { version = "0.9", default-features = false, features = ["thread_rng"] }
 raw-window-handle = "0.6"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "native-tls-alpn", "http2", "system-proxy", "json"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "flac", "mp3", "mp4", "vorbis", "wav"] }
 roxmltree = "0.21"
 rusqlite = { version = "0.34", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -51,6 +54,7 @@ zip = { version = "4.6", default-features = false, features = ["deflate-flate2"]
 
 [profile.dev.package."*"]
 opt-level = 2
+debug = 0
 
 [profile.test]
 opt-level = 2

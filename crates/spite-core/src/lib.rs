@@ -3,12 +3,15 @@
 //! and reactive `AppEngine`.
 
 pub mod autoplay;
+pub mod discord;
 pub mod engine;
 pub mod jam;
 pub mod model;
 pub mod playback;
+pub mod scrobble;
 
 pub use autoplay::{AutoplayCoordinator, AutoplayDecision, AutoplayTriggerContext, should_trigger_autoplay};
+pub use discord::DiscordRpcStatus;
 pub use engine::{AppCommand, AppEngine, AppError, AppEvent, LibraryOverview, PagedList};
 pub use jam::{ConnectSessionMeta, JamCoordinator, validate_jam_invite_url};
 pub use model::{
@@ -17,5 +20,8 @@ pub use model::{
     PersonalMix, PlaybackSnapshot, PlaybackStatus, PlaybackTarget, PlaylistSummary, QueueSnapshot,
     SearchBundle, TrackRef, TrackSource,
 };
-pub use playback::{LocalPlaybackBackend, PlaybackController, RouteTarget, choose_route};
+pub use playback::{
+    CoreLocalAudioBackend, LocalPlaybackBackend, PlaybackController, RouteTarget, choose_route,
+};
+pub use scrobble::ScrobbleStatus;
 pub use spite_discovery::MadeForYouKind;

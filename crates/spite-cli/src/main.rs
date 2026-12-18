@@ -74,6 +74,9 @@ async fn run_command(engine: &Arc<AppEngine>, args: &[String]) -> Result<(), Str
         "discover" => cmd_discover(engine, &args[1..]).await,
         "radio" => cmd_radio(engine, &args[1..]).await,
         "blocklist" => cmd_blocklist(engine, &args[1..]),
+        "local" => cmd_local(engine, &args[1..]).await,
+        "scrobble" => cmd_scrobble(engine, &args[1..]),
+        "discord" => cmd_discord(engine, &args[1..]),
         other => Err(format!("unknown command '{other}'. Run 'spite-cli --help'.")),
     }
 }
@@ -734,6 +737,93 @@ fn cmd_blocklist(engine: &AppEngine, args: &[String]) -> Result<(), String> {
     }
 }
 
+async fn cmd_local(engine: &AppEngine, args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("scan");
+    match sub {
+        "scan" => {
+            let override_dirs = if args.len() > 1 {
+                Some(vec![args[1..].join(" ")])
+            } else {
+                None
+            };
+            let tracks = engine
+                .scan_local_files(override_dirs)
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("Local audio tracks found ({}):", tracks.len());
+            for (idx, tr) in tracks.iter().take(25).enumerate() {
+                let secs = tr.duration_ms / 1000;
+                println!(
+                    "  {:>2}. {} — {} [{}] ({}:{:02})",
+                    idx + 1,
+                    tr.name,
+                    tr.artist_line(),
+                    tr.album_name,
+                    secs / 60,
+                    secs % 60
+                );
+            }
+            if tracks.len() > 25 {
+                println!("  ... and {} more", tracks.len() - 25);
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown local subcommand '{other}' (expected scan [dir])")),
+    }
+}
+
+fn cmd_scrobble(engine: &AppEngine, args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    match sub {
+        "status" => {
+            let st = engine.state().scrobble;
+            println!("=== Scrobbling Status ===");
+            println!(
+                "  ListenBrainz: enabled={}, configured={}",
+                st.listenbrainz_enabled, st.listenbrainz_configured
+            );
+            println!(
+                "  Last.fm:      enabled={}, connected={}, user={}",
+                st.lastfm_enabled,
+                st.lastfm_connected,
+                st.lastfm_username.as_deref().unwrap_or("<none>")
+            );
+            println!("  Pending retries: {}", st.pending_retries);
+            println!("  Total scrobbled: {}", st.total_scrobbled);
+            if let Some(ref last) = st.last_scrobbled_track {
+                println!("  Last scrobbled:  {last}");
+            }
+            if let Some(ref err) = st.last_error {
+                println!("  Last error:      {err}");
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown scrobble subcommand '{other}' (expected status)")),
+    }
+}
+
+fn cmd_discord(engine: &AppEngine, args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    match sub {
+        "status" => {
+            let s = engine.state();
+            println!("=== Discord Rich Presence ===");
+            println!("  enabled:   {}", s.settings.discord_rpc_enabled);
+            println!(
+                "  client_id: {}",
+                if s.settings.discord_client_id.trim().is_empty() {
+                    "<not set>"
+                } else {
+                    s.settings.discord_client_id.as_str()
+                }
+            );
+            println!("  status:    {:?}", s.discord);
+            Ok(())
+        }
+        other => Err(format!("unknown discord subcommand '{other}' (expected status)")),
+    }
+}
+
 fn open_browser(url: &str) {
     #[cfg(windows)]
     {
@@ -817,6 +907,9 @@ fn print_usage() {
     println!("  discover fresh | radar | mixes | radio <artist>");
     println!("  radio <artist <name> | song <track> --artist <artist>> [--popularity mainstream|balanced|deep]");
     println!("  blocklist [list|add-track <uri> [name]|add-artist <name>|remove <kind> <key>|clear]");
+    println!("  local scan [dir]                   Scan configured folders or [dir] for local audio");
+    println!("  scrobble status                    Show ListenBrainz / Last.fm scrobbling status");
+    println!("  discord status                     Show Discord Rich Presence status");
 }
 
 #[cfg(test)]

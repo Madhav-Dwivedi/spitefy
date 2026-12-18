@@ -1,11 +1,14 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
+use rand::Rng as _;
 use spite_api::{ApiError, PlayOffset, SpotifyApiClient, Track as ApiTrack};
+use spite_audio::{LocalAudioEngine, LocalAudioState, LocalPlaybackStatus, path_from_local_uri, read_metadata};
 use spite_soloist::{
     RepeatMode, SoloistCommand, SoloistError, SoloistEvent, SoloistManager, SoloistPosition,
     SoloistState, SoloistStatus,
@@ -31,7 +34,7 @@ pub enum PlaybackError {
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Extension seam for Phase 4 Local Files audio engine (`spite-audio`).
+/// Extension seam for Local Files audio engine (`spite-audio`).
 pub trait LocalPlaybackBackend: Send + Sync {
     fn play_local(&self, uri_or_path: &str) -> BoxFuture<'_, Result<(), String>>;
     fn pause(&self) -> BoxFuture<'_, Result<(), String>>;
@@ -39,6 +42,69 @@ pub trait LocalPlaybackBackend: Send + Sync {
     fn seek(&self, position_ms: u32) -> BoxFuture<'_, Result<(), String>>;
     fn set_volume(&self, volume: u8) -> BoxFuture<'_, Result<(), String>>;
     fn stop(&self) -> BoxFuture<'_, Result<(), String>>;
+    fn subscribe_state(&self) -> Option<watch::Receiver<LocalAudioState>> {
+        None
+    }
+}
+
+pub struct CoreLocalAudioBackend {
+    engine: Arc<LocalAudioEngine>,
+    volume: AtomicU8,
+}
+
+impl Default for CoreLocalAudioBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CoreLocalAudioBackend {
+    pub fn new() -> Self {
+        Self {
+            engine: Arc::new(LocalAudioEngine::new()),
+            volume: AtomicU8::new(85),
+        }
+    }
+}
+
+impl LocalPlaybackBackend for CoreLocalAudioBackend {
+    fn play_local(&self, uri_or_path: &str) -> BoxFuture<'_, Result<(), String>> {
+        let engine = Arc::clone(&self.engine);
+        let uri = uri_or_path.to_owned();
+        let vol = self.volume.load(Ordering::Relaxed);
+        Box::pin(async move { engine.play(&uri, vol).await })
+    }
+
+    fn pause(&self) -> BoxFuture<'_, Result<(), String>> {
+        let engine = Arc::clone(&self.engine);
+        Box::pin(async move { engine.pause().await })
+    }
+
+    fn resume(&self) -> BoxFuture<'_, Result<(), String>> {
+        let engine = Arc::clone(&self.engine);
+        Box::pin(async move { engine.resume().await })
+    }
+
+    fn seek(&self, position_ms: u32) -> BoxFuture<'_, Result<(), String>> {
+        let engine = Arc::clone(&self.engine);
+        Box::pin(async move { engine.seek(position_ms).await })
+    }
+
+    fn set_volume(&self, volume: u8) -> BoxFuture<'_, Result<(), String>> {
+        let clamped = volume.min(100);
+        self.volume.store(clamped, Ordering::Relaxed);
+        let engine = Arc::clone(&self.engine);
+        Box::pin(async move { engine.set_volume(clamped) })
+    }
+
+    fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
+        let engine = Arc::clone(&self.engine);
+        Box::pin(async move { engine.stop() })
+    }
+
+    fn subscribe_state(&self) -> Option<watch::Receiver<LocalAudioState>> {
+        Some(self.engine.subscribe())
+    }
 }
 
 #[derive(Default)]
@@ -171,6 +237,11 @@ pub struct PlaybackController {
     extended_connect_tail: Mutex<Vec<TrackRef>>,
     context_lookahead: Mutex<(Option<String>, Vec<TrackRef>)>,
     last_local_play_at: Mutex<Option<Instant>>,
+    local_queue: Mutex<(Vec<TrackRef>, usize)>,
+    local_user_queue: Mutex<VecDeque<TrackRef>>,
+    local_shuffle: Mutex<bool>,
+    local_repeat: Mutex<RepeatMode>,
+    local_generation_handled: Mutex<u64>,
     cmd_lock: AsyncMutex<()>,
 }
 
@@ -187,7 +258,7 @@ impl PlaybackController {
             soloist,
             api,
             store,
-            local_backend: local_backend.unwrap_or_else(|| Arc::new(NoopLocalBackend)),
+            local_backend: local_backend.unwrap_or_else(|| Arc::new(CoreLocalAudioBackend::new())),
             snapshot_tx,
             queue_tx,
             preferred_remote_device_id: Mutex::new(None),
@@ -199,8 +270,17 @@ impl PlaybackController {
             extended_connect_tail: Mutex::new(Vec::new()),
             context_lookahead: Mutex::new((None, Vec::new())),
             last_local_play_at: Mutex::new(None),
+            local_queue: Mutex::new((Vec::new(), 0)),
+            local_user_queue: Mutex::new(VecDeque::new()),
+            local_shuffle: Mutex::new(false),
+            local_repeat: Mutex::new(RepeatMode::Off),
+            local_generation_handled: Mutex::new(0),
             cmd_lock: AsyncMutex::new(()),
         })
+    }
+
+    pub fn local_audio_subscribe(&self) -> Option<watch::Receiver<LocalAudioState>> {
+        self.local_backend.subscribe_state()
     }
 
     pub fn connect_meta(&self) -> ConnectSessionMeta {
@@ -916,7 +996,9 @@ impl PlaybackController {
         let soloist = self.soloist.status();
         let preferred = self.preferred_remote_device_id.lock().clone();
         let explicit_remote = *self.explicit_remote_device.lock();
-        let is_local = explicit_uri.is_some_and(|u| u.starts_with("local:") || u.contains("://") && !u.starts_with("spotify:"));
+        let is_local = explicit_uri.is_some_and(|u| {
+            u.starts_with("local:") || (u.contains("://") && !u.starts_with("spotify:"))
+        });
         choose_route(
             &cur.target,
             &soloist,
@@ -1027,12 +1109,289 @@ impl PlaybackController {
         )))
     }
 
+    pub async fn stop_local_playback(&self) {
+        self.stop_local_if_active().await;
+    }
+
+    async fn stop_local_if_active(&self) {
+        let was_local = matches!(self.snapshot_tx.borrow().target, PlaybackTarget::Local);
+        *self.local_queue.lock() = (Vec::new(), 0);
+        self.local_user_queue.lock().clear();
+        if was_local {
+            let _ = self.local_backend.stop().await;
+        }
+    }
+
+    fn rebuild_local_queue_snapshot(&self) {
+        const MAX_QUEUE_DEPTH: usize = 85;
+        let user_q: Vec<TrackRef> = self.local_user_queue.lock().iter().cloned().collect();
+        let (tracks, idx) = self.local_queue.lock().clone();
+        let shuffle = *self.local_shuffle.lock();
+        let repeat = *self.local_repeat.lock();
+
+        let mut upcoming = Vec::with_capacity(MAX_QUEUE_DEPTH);
+        let mut user_uris = Vec::with_capacity(user_q.len());
+        for t in user_q {
+            if upcoming.len() >= MAX_QUEUE_DEPTH {
+                break;
+            }
+            user_uris.push(t.uri.clone());
+            upcoming.push(t);
+        }
+
+        if !tracks.is_empty() && !shuffle {
+            let mut cursor = idx.saturating_add(1);
+            while upcoming.len() < MAX_QUEUE_DEPTH && cursor < tracks.len() {
+                upcoming.push(tracks[cursor].clone());
+                cursor += 1;
+            }
+            if repeat == RepeatMode::Context {
+                for t in tracks.iter().take(idx) {
+                    if upcoming.len() >= MAX_QUEUE_DEPTH {
+                        break;
+                    }
+                    upcoming.push(t.clone());
+                }
+            }
+        }
+
+        self.queue_tx.send_modify(|q| {
+            q.upcoming = upcoming;
+            q.autoplay_uris.clear();
+            q.local_queued_uris = user_uris;
+            q.context_lookahead_count = 0;
+        });
+    }
+
+    async fn start_local_track_unlocked(
+        &self,
+        track: TrackRef,
+    ) -> Result<(), PlaybackError> {
+        self.local_backend
+            .play_local(&track.uri)
+            .await
+            .map_err(PlaybackError::Unavailable)?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let shuffle = *self.local_shuffle.lock();
+        let repeat = *self.local_repeat.lock();
+        self.snapshot_tx.send_modify(|cur| {
+            cur.target = PlaybackTarget::Local;
+            cur.status = PlaybackStatus::Playing;
+            cur.current_track = Some(track);
+            cur.context_uri = Some("local:library".to_owned());
+            cur.context_name = Some("Local Files".to_owned());
+            cur.position = SoloistPosition {
+                position_ms: 0,
+                timestamp_ms: now_ms,
+                speed: 1.0,
+            };
+            cur.shuffle = shuffle;
+            cur.repeat = repeat;
+        });
+        self.rebuild_local_queue_snapshot();
+        Ok(())
+    }
+
+    pub async fn play_local_track_list(
+        &self,
+        tracks: Vec<TrackRef>,
+        start_index: usize,
+    ) -> Result<(), PlaybackError> {
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        let _cmd = self.cmd_lock.lock().await;
+        if self.soloist.status().is_active {
+            let _ = self.soloist.send_command(SoloistCommand::Pause).await;
+        }
+        *self.soloist_base_queue.lock() = Vec::new();
+        *self.remote_base_queue.lock() = Vec::new();
+        *self.extended_connect_tail.lock() = Vec::new();
+        *self.context_lookahead.lock() = (None, Vec::new());
+        *self.explicit_remote_device.lock() = false;
+        self.clear_connect_meta();
+
+        let idx = start_index.min(tracks.len().saturating_sub(1));
+        let chosen = tracks[idx].clone();
+        *self.local_queue.lock() = (tracks, idx);
+        self.local_user_queue.lock().clear();
+        self.start_local_track_unlocked(chosen).await
+    }
+
+    async fn step_local_unlocked(&self, advance: bool, is_auto_finish: bool) -> Result<(), PlaybackError> {
+        let repeat = *self.local_repeat.lock();
+        let shuffle = *self.local_shuffle.lock();
+
+        if is_auto_finish && repeat == RepeatMode::Track {
+            let current = {
+                let (tracks, idx) = self.local_queue.lock().clone();
+                tracks.get(idx).cloned()
+            }
+            .or_else(|| self.snapshot_tx.borrow().current_track.clone());
+            if let Some(track) = current {
+                return self.start_local_track_unlocked(track).await;
+            }
+            return Ok(());
+        }
+
+        if advance {
+            let queued_opt = self.local_user_queue.lock().pop_front();
+            if let Some(queued) = queued_opt {
+                return self.start_local_track_unlocked(queued).await;
+            }
+            let next_track: Option<TrackRef> = {
+                let mut q = self.local_queue.lock();
+                if q.0.is_empty() {
+                    None
+                } else if shuffle && q.0.len() > 1 {
+                    let cur = q.1;
+                    let mut rng = rand::rng();
+                    let mut picked = rng.random_range(0..q.0.len());
+                    if picked == cur {
+                        picked = (picked + 1) % q.0.len();
+                    }
+                    q.1 = picked;
+                    Some(q.0[picked].clone())
+                } else if q.1 + 1 < q.0.len() {
+                    q.1 += 1;
+                    Some(q.0[q.1].clone())
+                } else if repeat == RepeatMode::Context {
+                    q.1 = 0;
+                    Some(q.0[0].clone())
+                } else {
+                    None
+                }
+            };
+
+            if let Some(track) = next_track {
+                return self.start_local_track_unlocked(track).await;
+            }
+            let _ = self.local_backend.stop().await;
+            self.snapshot_tx.send_modify(|cur| {
+                if matches!(cur.target, PlaybackTarget::Local) {
+                    cur.status = PlaybackStatus::Idle;
+                    cur.position = SoloistPosition::default();
+                }
+            });
+            self.rebuild_local_queue_snapshot();
+            return Ok(());
+        }
+
+        // Previous track: restart if > 3s into track, else step back.
+        let snap = self.snapshot_tx.borrow().clone();
+        let dur = snap.current_track.as_ref().map_or(0, |t| t.duration_ms);
+        let projected = snap
+            .position
+            .projected_clamped(snap.status == PlaybackStatus::Playing, dur);
+        if projected > 3_000 {
+            self.local_backend
+                .seek(0)
+                .await
+                .map_err(PlaybackError::Unavailable)?;
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            self.snapshot_tx.send_modify(|cur| {
+                cur.position.position_ms = 0;
+                cur.position.timestamp_ms = if cur.status == PlaybackStatus::Playing {
+                    now_ms
+                } else {
+                    0
+                };
+            });
+            return Ok(());
+        }
+
+        let prev_track = {
+            let mut q = self.local_queue.lock();
+            if q.0.is_empty() {
+                None
+            } else if q.1 > 0 {
+                q.1 -= 1;
+                Some(q.0[q.1].clone())
+            } else if repeat == RepeatMode::Context {
+                q.1 = q.0.len() - 1;
+                Some(q.0[q.1].clone())
+            } else {
+                Some(q.0[0].clone())
+            }
+        };
+        if let Some(track) = prev_track {
+            return self.start_local_track_unlocked(track).await;
+        }
+        Ok(())
+    }
+
+    pub async fn handle_local_audio_state(&self, st: &LocalAudioState) {
+        if !matches!(self.snapshot_tx.borrow().target, PlaybackTarget::Local) {
+            return;
+        }
+
+        if st.finished_generation > 0
+            && st.finished_generation == st.generation
+            && st.status == LocalPlaybackStatus::Idle
+        {
+            let should_handle = {
+                let mut handled = self.local_generation_handled.lock();
+                if *handled < st.finished_generation {
+                    *handled = st.finished_generation;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_handle {
+                let _cmd = self.cmd_lock.lock().await;
+                if matches!(self.snapshot_tx.borrow().target, PlaybackTarget::Local) {
+                    let _ = self.step_local_unlocked(true, true).await;
+                }
+            }
+            return;
+        }
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.snapshot_tx.send_if_modified(|cur| {
+            if !matches!(cur.target, PlaybackTarget::Local) {
+                return false;
+            }
+            let next_status = match st.status {
+                LocalPlaybackStatus::Playing => PlaybackStatus::Playing,
+                LocalPlaybackStatus::Paused => PlaybackStatus::Paused,
+                LocalPlaybackStatus::Idle => PlaybackStatus::Idle,
+            };
+            let next_ts = if next_status == PlaybackStatus::Playing {
+                now_ms
+            } else {
+                0
+            };
+            if cur.status != next_status || cur.position.position_ms != st.position_ms {
+                cur.status = next_status;
+                cur.position = SoloistPosition {
+                    position_ms: st.position_ms,
+                    timestamp_ms: next_ts,
+                    speed: 1.0,
+                };
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     pub async fn play(&self) -> Result<(), PlaybackError> {
         let _cmd = self.cmd_lock.lock().await;
         self.wait_if_soloist_starting().await;
         let takeover = !matches!(self.snapshot().target, PlaybackTarget::RemoteConnect { .. });
         match self.resolve_route(None, takeover) {
             RouteTarget::Soloist { needs_activate } => {
+                self.stop_local_if_active().await;
                 if needs_activate {
                     self.ensure_soloist_active().await?;
                 }
@@ -1041,16 +1400,27 @@ impl PlaybackController {
                 Ok(())
             }
             RouteTarget::RemoteConnect { device_id } => {
+                self.stop_local_if_active().await;
                 self.api
                     .remote_play(device_id.as_deref(), None, None, None)
                     .await?;
                 Ok(())
             }
-            RouteTarget::Local => self
-                .local_backend
-                .resume()
-                .await
-                .map_err(PlaybackError::Unavailable),
+            RouteTarget::Local => {
+                self.local_backend
+                    .resume()
+                    .await
+                    .map_err(PlaybackError::Unavailable)?;
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                self.snapshot_tx.send_modify(|cur| {
+                    cur.status = PlaybackStatus::Playing;
+                    cur.position.timestamp_ms = now_ms;
+                });
+                Ok(())
+            }
             RouteTarget::Unavailable(msg) => Err(PlaybackError::Unavailable(msg.to_owned())),
         }
     }
@@ -1060,6 +1430,7 @@ impl PlaybackController {
         self.wait_if_soloist_starting().await;
         match self.resolve_route(Some(uri), true) {
             RouteTarget::Soloist { needs_activate } => {
+                self.stop_local_if_active().await;
                 if needs_activate {
                     self.ensure_soloist_active().await?;
                 }
@@ -1070,6 +1441,7 @@ impl PlaybackController {
                 Ok(())
             }
             RouteTarget::RemoteConnect { device_id } => {
+                self.stop_local_if_active().await;
                 if uri.starts_with("spotify:track:") {
                     let list = [uri];
                     self.api
@@ -1082,11 +1454,15 @@ impl PlaybackController {
                 }
                 Ok(())
             }
-            RouteTarget::Local => self
-                .local_backend
-                .play_local(uri)
-                .await
-                .map_err(PlaybackError::Unavailable),
+            RouteTarget::Local => {
+                if self.soloist.status().is_active {
+                    let _ = self.soloist.send_command(SoloistCommand::Pause).await;
+                }
+                let track = local_track_from_uri(uri);
+                *self.local_queue.lock() = (vec![track.clone()], 0);
+                self.local_user_queue.lock().clear();
+                self.start_local_track_unlocked(track).await
+            }
             RouteTarget::Unavailable(msg) => Err(PlaybackError::Unavailable(msg.to_owned())),
         }
     }
@@ -1118,6 +1494,7 @@ impl PlaybackController {
         self.wait_if_soloist_starting().await;
         match self.resolve_route(Some(context_uri), true) {
             RouteTarget::Soloist { needs_activate } => {
+                self.stop_local_if_active().await;
                 if needs_activate {
                     self.ensure_soloist_active().await?;
                 }
@@ -1166,6 +1543,7 @@ impl PlaybackController {
                 Ok(())
             }
             RouteTarget::RemoteConnect { device_id } => {
+                self.stop_local_if_active().await;
                 self.api
                     .remote_play_with_offset(
                         device_id.as_deref(),
@@ -1178,11 +1556,14 @@ impl PlaybackController {
                 Ok(())
             }
             RouteTarget::Local => {
-                if let Some(fb) = fallback_uris.get(start_index).or_else(|| fallback_uris.first()) {
-                    self.local_backend
-                        .play_local(fb)
-                        .await
-                        .map_err(PlaybackError::Unavailable)
+                if !fallback_uris.is_empty() {
+                    let tracks: Vec<TrackRef> =
+                        fallback_uris.iter().map(|u| local_track_from_uri(u)).collect();
+                    let idx = start_index.min(tracks.len().saturating_sub(1));
+                    let chosen = tracks[idx].clone();
+                    *self.local_queue.lock() = (tracks, idx);
+                    self.local_user_queue.lock().clear();
+                    self.start_local_track_unlocked(chosen).await
                 } else {
                     Err(PlaybackError::Unavailable(
                         "Cannot play context URI on Local Files backend.".to_owned(),
@@ -1217,6 +1598,7 @@ impl PlaybackController {
         self.wait_if_soloist_starting().await;
         match self.resolve_route(Some(&uris[idx]), true) {
             RouteTarget::Soloist { needs_activate } => {
+                self.stop_local_if_active().await;
                 if needs_activate {
                     self.ensure_soloist_active().await?;
                 }
@@ -1253,6 +1635,7 @@ impl PlaybackController {
                 Ok(())
             }
             RouteTarget::RemoteConnect { device_id } => {
+                self.stop_local_if_active().await;
                 self.api
                     .remote_play_with_offset(
                         device_id.as_deref(),
@@ -1264,11 +1647,16 @@ impl PlaybackController {
                     .await?;
                 Ok(())
             }
-            RouteTarget::Local => self
-                .local_backend
-                .play_local(&uris[idx])
-                .await
-                .map_err(PlaybackError::Unavailable),
+            RouteTarget::Local => {
+                if self.soloist.status().is_active {
+                    let _ = self.soloist.send_command(SoloistCommand::Pause).await;
+                }
+                let tracks: Vec<TrackRef> = uris.iter().map(|u| local_track_from_uri(u)).collect();
+                let chosen = tracks[idx].clone();
+                *self.local_queue.lock() = (tracks, idx);
+                self.local_user_queue.lock().clear();
+                self.start_local_track_unlocked(chosen).await
+            }
             RouteTarget::Unavailable(msg) => Err(PlaybackError::Unavailable(msg.to_owned())),
         }
     }
@@ -1288,11 +1676,21 @@ impl PlaybackController {
                 self.api.remote_pause(device_id.as_deref()).await?;
                 Ok(())
             }
-            RouteTarget::Local => self
-                .local_backend
-                .pause()
-                .await
-                .map_err(PlaybackError::Unavailable),
+            RouteTarget::Local => {
+                self.local_backend
+                    .pause()
+                    .await
+                    .map_err(PlaybackError::Unavailable)?;
+                self.snapshot_tx.send_modify(|cur| {
+                    if cur.status == PlaybackStatus::Playing {
+                        let dur = cur.current_track.as_ref().map_or(0, |t| t.duration_ms);
+                        cur.position.position_ms = cur.position.projected_clamped(true, dur);
+                        cur.position.timestamp_ms = 0;
+                    }
+                    cur.status = PlaybackStatus::Paused;
+                });
+                Ok(())
+            }
             RouteTarget::Unavailable(msg) => Err(PlaybackError::Unavailable(msg.to_owned())),
         }
     }
@@ -1312,9 +1710,7 @@ impl PlaybackController {
                 self.api.remote_next(device_id.as_deref()).await?;
                 Ok(())
             }
-            RouteTarget::Local => Err(PlaybackError::Unavailable(
-                "Local queue advancement not wired yet.".to_owned(),
-            )),
+            RouteTarget::Local => self.step_local_unlocked(true, false).await,
             RouteTarget::Unavailable(msg) => Err(PlaybackError::Unavailable(msg.to_owned())),
         }
     }
@@ -1334,9 +1730,7 @@ impl PlaybackController {
                 self.api.remote_prev(device_id.as_deref()).await?;
                 Ok(())
             }
-            RouteTarget::Local => Err(PlaybackError::Unavailable(
-                "Local queue previous track not wired yet.".to_owned(),
-            )),
+            RouteTarget::Local => self.step_local_unlocked(false, false).await,
             RouteTarget::Unavailable(msg) => Err(PlaybackError::Unavailable(msg.to_owned())),
         }
     }
@@ -1360,11 +1754,25 @@ impl PlaybackController {
                     .await?;
                 Ok(())
             }
-            RouteTarget::Local => self
-                .local_backend
-                .seek(position_ms)
-                .await
-                .map_err(PlaybackError::Unavailable),
+            RouteTarget::Local => {
+                self.local_backend
+                    .seek(position_ms)
+                    .await
+                    .map_err(PlaybackError::Unavailable)?;
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                self.snapshot_tx.send_modify(|cur| {
+                    cur.position.position_ms = position_ms;
+                    cur.position.timestamp_ms = if cur.status == PlaybackStatus::Playing {
+                        now_ms
+                    } else {
+                        0
+                    };
+                });
+                Ok(())
+            }
             RouteTarget::Unavailable(msg) => Err(PlaybackError::Unavailable(msg.to_owned())),
         }
     }
@@ -1387,11 +1795,16 @@ impl PlaybackController {
                 self.api.remote_volume(device_id.as_deref(), vol).await?;
                 Ok(())
             }
-            RouteTarget::Local => self
-                .local_backend
-                .set_volume(vol)
-                .await
-                .map_err(PlaybackError::Unavailable),
+            RouteTarget::Local => {
+                self.local_backend
+                    .set_volume(vol)
+                    .await
+                    .map_err(PlaybackError::Unavailable)?;
+                self.snapshot_tx.send_modify(|cur| {
+                    cur.volume = vol;
+                });
+                Ok(())
+            }
             RouteTarget::Unavailable(msg) => Err(PlaybackError::Unavailable(msg.to_owned())),
         }
     }
@@ -1415,7 +1828,14 @@ impl PlaybackController {
                     .await?;
                 Ok(())
             }
-            RouteTarget::Local => Ok(()),
+            RouteTarget::Local => {
+                *self.local_shuffle.lock() = enabled;
+                self.snapshot_tx.send_modify(|cur| {
+                    cur.shuffle = enabled;
+                });
+                self.rebuild_local_queue_snapshot();
+                Ok(())
+            }
             RouteTarget::Unavailable(msg) => Err(PlaybackError::Unavailable(msg.to_owned())),
         }
     }
@@ -1439,7 +1859,14 @@ impl PlaybackController {
                     .await?;
                 Ok(())
             }
-            RouteTarget::Local => Ok(()),
+            RouteTarget::Local => {
+                *self.local_repeat.lock() = mode;
+                self.snapshot_tx.send_modify(|cur| {
+                    cur.repeat = mode;
+                });
+                self.rebuild_local_queue_snapshot();
+                Ok(())
+            }
             RouteTarget::Unavailable(msg) => Err(PlaybackError::Unavailable(msg.to_owned())),
         }
     }
@@ -1492,15 +1919,62 @@ impl PlaybackController {
                     .await?;
                 Ok(())
             }
-            RouteTarget::Local => Err(PlaybackError::Unavailable(
-                "Local queue insertion not wired yet.".to_owned(),
-            )),
+            RouteTarget::Local => {
+                if !uri.starts_with("local:") && uri.starts_with("spotify:") {
+                    return Err(PlaybackError::Unavailable(
+                        "Cannot insert a Spotify URI into the Local Files queue.".to_owned(),
+                    ));
+                }
+                let matched = self
+                    .local_queue
+                    .lock()
+                    .0
+                    .iter()
+                    .find(|t| t.uri == uri)
+                    .cloned()
+                    .unwrap_or_else(|| local_track_from_uri(uri));
+                self.local_user_queue.lock().push_back(matched);
+                self.rebuild_local_queue_snapshot();
+                Ok(())
+            }
             RouteTarget::Unavailable(msg) => Err(PlaybackError::Unavailable(msg.to_owned())),
         };
-        if res.is_ok() && !is_autoplay {
+        if res.is_ok() && !is_autoplay && !uri.starts_with("local:") {
             self.record_local_queued_uri(uri);
         }
         res
+    }
+}
+
+fn local_track_from_uri(uri: &str) -> TrackRef {
+    if let Some(path) = path_from_local_uri(uri) {
+        if let Some(meta) = read_metadata(&path, None) {
+            return TrackRef::from_local_meta(&meta);
+        }
+        let fallback_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Local Track")
+            .to_owned();
+        return TrackRef {
+            id: uri.to_owned(),
+            uri: uri.to_owned(),
+            name: fallback_name,
+            artists: vec!["Unknown Artist".to_owned()],
+            album_name: "Local Files".to_owned(),
+            source: TrackSource::Local(path),
+            ..TrackRef::default()
+        };
+    }
+    TrackRef {
+        id: uri.to_owned(),
+        uri: uri.to_owned(),
+        name: "Local Track".to_owned(),
+        artists: vec!["Unknown Artist".to_owned()],
+        album_name: "Local Files".to_owned(),
+        source: TrackSource::Local(std::path::PathBuf::new()),
+        ..TrackRef::default()
     }
 }
 
@@ -1895,6 +2369,113 @@ mod tests {
         let q_shuf = ctrl.queue();
         assert_eq!(q_shuf.upcoming.len(), 10);
         assert_eq!(q_shuf.context_lookahead_count, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct MockLocalBackend {
+        played: Mutex<Vec<String>>,
+        stopped: Mutex<usize>,
+    }
+
+    impl LocalPlaybackBackend for MockLocalBackend {
+        fn play_local(&self, uri_or_path: &str) -> BoxFuture<'_, Result<(), String>> {
+            self.played.lock().push(uri_or_path.to_owned());
+            Box::pin(async { Ok(()) })
+        }
+        fn pause(&self) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn resume(&self) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn seek(&self, _position_ms: u32) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn set_volume(&self, _volume: u8) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
+            *self.stopped.lock() += 1;
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn local_queue_playback_next_prev_repeat_and_auto_advance_work() {
+        use spite_api::SpotifyAuth;
+        use spite_soloist::SoloistConfig;
+
+        let dir = std::env::temp_dir().join(format!("spite_pb_local_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = spite_store::AppPaths::in_dir(dir.clone());
+        paths.ensure_dirs().unwrap();
+        let store = Store::open(&paths.db_path).unwrap();
+        let auth = SpotifyAuth::new(String::new());
+        let api = SpotifyApiClient::new(auth);
+        let soloist = SoloistManager::new(SoloistConfig::new(paths.soloist_root.clone()));
+        let mock = Arc::new(MockLocalBackend {
+            played: Mutex::new(Vec::new()),
+            stopped: Mutex::new(0),
+        });
+        let ctrl = PlaybackController::new(
+            soloist,
+            api,
+            Arc::clone(&store),
+            Some(mock.clone()),
+        );
+
+        let local_tracks: Vec<TrackRef> = (1..=3)
+            .map(|i| TrackRef {
+                id: format!("local:file:C:\\Music\\t{i}.flac"),
+                uri: format!("local:file:C:\\Music\\t{i}.flac"),
+                name: format!("Local {i}"),
+                artists: vec!["Local Artist".into()],
+                duration_ms: 180_000,
+                source: TrackSource::Local(std::path::PathBuf::from(format!("C:\\Music\\t{i}.flac"))),
+                ..TrackRef::default()
+            })
+            .collect();
+
+        ctrl.play_local_track_list(local_tracks.clone(), 0).await.unwrap();
+        assert_eq!(ctrl.snapshot().target, PlaybackTarget::Local);
+        assert_eq!(ctrl.snapshot().current_track.unwrap().name, "Local 1");
+        assert_eq!(ctrl.queue().upcoming.len(), 2);
+
+        // User queue track jumps ahead of album/folder track 2.
+        ctrl.add_to_queue("local:file:C:\\Music\\bonus.flac").await.unwrap();
+        assert_eq!(ctrl.queue().upcoming.len(), 3);
+        assert_eq!(ctrl.queue().upcoming[0].uri, "local:file:C:\\Music\\bonus.flac");
+
+        // Auto-finish plays bonus track, and only once per generation.
+        let finish_gen1 = LocalAudioState {
+            status: LocalPlaybackStatus::Idle,
+            path: None,
+            position_ms: 180_000,
+            generation: 1,
+            finished_generation: 1,
+        };
+        ctrl.handle_local_audio_state(&finish_gen1).await;
+        ctrl.handle_local_audio_state(&finish_gen1).await;
+        assert_eq!(
+            ctrl.snapshot().current_track.unwrap().uri,
+            "local:file:C:\\Music\\bonus.flac"
+        );
+
+        // Next resumes folder list at Local 2, then next goes to Local 3.
+        ctrl.next().await.unwrap();
+        assert_eq!(ctrl.snapshot().current_track.unwrap().name, "Local 2");
+        ctrl.next().await.unwrap();
+        assert_eq!(ctrl.snapshot().current_track.unwrap().name, "Local 3");
+
+        // Enable context repeat -> wraps back to Local 1.
+        ctrl.set_repeat(RepeatMode::Context).await.unwrap();
+        ctrl.next().await.unwrap();
+        assert_eq!(ctrl.snapshot().current_track.unwrap().name, "Local 1");
+
+        // Prev at start with context repeat wraps back to Local 3.
+        ctrl.prev().await.unwrap();
+        assert_eq!(ctrl.snapshot().current_track.unwrap().name, "Local 3");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

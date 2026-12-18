@@ -60,8 +60,12 @@ pub fn encode_commands(command: &SoloistCommand) -> Vec<String> {
             vec![json!({"type": "command", "command": "play", "uri": uri}).to_string()]
         }
         SoloistCommand::Pause => vec![json!({"type": "command", "command": "pause"}).to_string()],
-        SoloistCommand::Next => vec![json!({"type": "command", "command": "next"}).to_string()],
-        SoloistCommand::Prev => vec![json!({"type": "command", "command": "prev"}).to_string()],
+        SoloistCommand::Next => {
+            vec![json!({"type": "command", "command": "skip_next"}).to_string()]
+        }
+        SoloistCommand::Prev => {
+            vec![json!({"type": "command", "command": "skip_prev"}).to_string()]
+        }
         SoloistCommand::Seek(position_ms) => vec![json!({
             "type": "command",
             "command": "seek",
@@ -529,11 +533,11 @@ mod tests {
         );
         assert_eq!(
             encode_commands(&SoloistCommand::Next),
-            vec![r#"{"command":"next","type":"command"}"#]
+            vec![r#"{"command":"skip_next","type":"command"}"#]
         );
         assert_eq!(
             encode_commands(&SoloistCommand::Prev),
-            vec![r#"{"command":"prev","type":"command"}"#]
+            vec![r#"{"command":"skip_prev","type":"command"}"#]
         );
         assert_eq!(
             encode_commands(&SoloistCommand::Seek(42_500)),

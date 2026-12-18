@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use spite_api::{ApiError, SpotifyApiClient};
@@ -84,6 +85,7 @@ pub fn choose_route(
     explicit_spotify_uri: bool,
     is_local_uri: bool,
     preferred_remote_device_id: Option<&str>,
+    explicit_remote_selected: bool,
 ) -> RouteTarget {
     if is_local_uri || matches!(current_target, PlaybackTarget::Local) {
         return RouteTarget::Local;
@@ -95,18 +97,28 @@ pub fn choose_route(
         };
     }
 
+    if soloist.logged_in && soloist.state == SoloistState::Ready {
+        if !explicit_spotify_uri
+            && explicit_remote_selected
+            && matches!(current_target, PlaybackTarget::RemoteConnect { .. })
+        {
+            let dev = match current_target {
+                PlaybackTarget::RemoteConnect { device_id, .. } => Some(device_id.clone()),
+                _ => preferred_remote_device_id.map(str::to_owned),
+            };
+            return RouteTarget::RemoteConnect { device_id: dev };
+        }
+        return RouteTarget::Soloist {
+            needs_activate: !soloist.is_active,
+        };
+    }
+
     if matches!(current_target, PlaybackTarget::RemoteConnect { .. }) && !explicit_spotify_uri {
         let dev = match current_target {
             PlaybackTarget::RemoteConnect { device_id, .. } => Some(device_id.clone()),
             _ => preferred_remote_device_id.map(str::to_owned),
         };
         return RouteTarget::RemoteConnect { device_id: dev };
-    }
-
-    if soloist.logged_in && soloist.state == SoloistState::Ready {
-        return RouteTarget::Soloist {
-            needs_activate: !soloist.is_active,
-        };
     }
 
     if let Some(id) = preferred_remote_device_id {
@@ -128,6 +140,7 @@ pub struct PlaybackController {
     snapshot_tx: watch::Sender<PlaybackSnapshot>,
     queue_tx: watch::Sender<QueueSnapshot>,
     preferred_remote_device_id: Mutex<Option<String>>,
+    explicit_remote_device: Mutex<bool>,
 }
 
 impl PlaybackController {
@@ -147,6 +160,7 @@ impl PlaybackController {
             snapshot_tx,
             queue_tx,
             preferred_remote_device_id: Mutex::new(None),
+            explicit_remote_device: Mutex::new(false),
         })
     }
 
@@ -170,6 +184,14 @@ impl PlaybackController {
         *self.preferred_remote_device_id.lock() = device_id;
     }
 
+    pub fn set_explicit_remote_device(&self, explicit: bool) {
+        *self.explicit_remote_device.lock() = explicit;
+    }
+
+    pub fn is_explicit_remote(&self) -> bool {
+        *self.explicit_remote_device.lock()
+    }
+
     /// Updates internal playback and queue snapshots from one inbound Soloist
     /// WebSocket event, returning `Some(TrackRef)` when a new track starts.
     pub fn apply_soloist_event(&self, event: &SoloistEvent) -> Option<TrackRef> {
@@ -188,6 +210,9 @@ impl PlaybackController {
                     && prev_uri.as_deref() != Some(t.uri.as_str())
                 {
                     new_track = Some(t.clone());
+                }
+                if snap.is_active {
+                    *self.explicit_remote_device.lock() = false;
                 }
                 self.snapshot_tx.send_modify(|cur| {
                     if snap.is_active {
@@ -232,6 +257,9 @@ impl PlaybackController {
                 });
             }
             SoloistEvent::DeviceChanged { is_active, .. } => {
+                if *is_active {
+                    *self.explicit_remote_device.lock() = false;
+                }
                 self.snapshot_tx.send_modify(|cur| {
                     if *is_active {
                         cur.target = PlaybackTarget::Soloist;
@@ -271,6 +299,7 @@ impl PlaybackController {
                 is_active, ..
             } => {
                 if *is_active {
+                    *self.explicit_remote_device.lock() = false;
                     self.snapshot_tx.send_modify(|cur| {
                         cur.target = PlaybackTarget::Soloist;
                     });
@@ -334,6 +363,7 @@ impl PlaybackController {
         let cur = self.snapshot();
         let soloist = self.soloist.status();
         let preferred = self.preferred_remote_device_id.lock().clone();
+        let explicit_remote = *self.explicit_remote_device.lock();
         let is_local = explicit_uri.is_some_and(|u| u.starts_with("local:") || u.contains("://") && !u.starts_with("spotify:"));
         choose_route(
             &cur.target,
@@ -341,14 +371,91 @@ impl PlaybackController {
             explicit_uri.is_some(),
             is_local,
             preferred.as_deref(),
+            explicit_remote,
         )
     }
 
+    async fn wait_if_soloist_starting(&self) {
+        let state = self.soloist.status().state;
+        if !matches!(
+            state,
+            SoloistState::Starting | SoloistState::Downloading | SoloistState::Updating
+        ) {
+            return;
+        }
+        let mut rx = self.soloist.subscribe_status();
+        let _ = tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let s = rx.borrow_and_update().state;
+                if !matches!(
+                    s,
+                    SoloistState::Starting | SoloistState::Downloading | SoloistState::Updating
+                ) {
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn ensure_soloist_active(&self) -> Result<(), PlaybackError> {
+        if self.soloist.status().is_active {
+            return Ok(());
+        }
+        if self
+            .soloist
+            .activate_and_wait(Duration::from_secs(4))
+            .await?
+        {
+            *self.explicit_remote_device.lock() = false;
+            return Ok(());
+        }
+
+        let target_name = self.soloist.status().device_name;
+        let mut dev_id = self.soloist.device_id();
+        if dev_id.is_none()
+            && let Ok(devices) = self.api.devices().await
+        {
+            dev_id = devices
+                .into_iter()
+                .find(|d| d.name.eq_ignore_ascii_case(&target_name))
+                .and_then(|d| d.id);
+        }
+        if let Some(id) = dev_id {
+            let mut status_rx = self.soloist.subscribe_status();
+            self.api.transfer_playback(&id, false).await?;
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if status_rx.borrow_and_update().is_active {
+                        return;
+                    }
+                    if status_rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+            })
+            .await;
+            if self.soloist.status().is_active {
+                *self.explicit_remote_device.lock() = false;
+                return Ok(());
+            }
+        }
+
+        Err(PlaybackError::Unavailable(format!(
+            "Could not activate local \"{}\" Connect device. Open Spotify and check Connect devices.",
+            self.soloist.status().device_name
+        )))
+    }
+
     pub async fn play(&self) -> Result<(), PlaybackError> {
+        self.wait_if_soloist_starting().await;
         match self.resolve_route(None) {
             RouteTarget::Soloist { needs_activate } => {
                 if needs_activate {
-                    self.soloist.send_command(SoloistCommand::Activate).await?;
+                    self.ensure_soloist_active().await?;
                 }
                 self.soloist.send_command(SoloistCommand::Play).await?;
                 Ok(())
@@ -369,10 +476,11 @@ impl PlaybackController {
     }
 
     pub async fn play_uri(&self, uri: &str) -> Result<(), PlaybackError> {
+        self.wait_if_soloist_starting().await;
         match self.resolve_route(Some(uri)) {
             RouteTarget::Soloist { needs_activate } => {
                 if needs_activate {
-                    self.soloist.send_command(SoloistCommand::Activate).await?;
+                    self.ensure_soloist_active().await?;
                 }
                 self.soloist
                     .send_command(SoloistCommand::PlayUri(uri.to_owned()))
@@ -402,8 +510,12 @@ impl PlaybackController {
     }
 
     pub async fn pause(&self) -> Result<(), PlaybackError> {
+        self.wait_if_soloist_starting().await;
         match self.resolve_route(None) {
-            RouteTarget::Soloist { .. } => {
+            RouteTarget::Soloist { needs_activate } => {
+                if needs_activate {
+                    self.ensure_soloist_active().await?;
+                }
                 self.soloist.send_command(SoloistCommand::Pause).await?;
                 Ok(())
             }
@@ -421,8 +533,12 @@ impl PlaybackController {
     }
 
     pub async fn next(&self) -> Result<(), PlaybackError> {
+        self.wait_if_soloist_starting().await;
         match self.resolve_route(None) {
-            RouteTarget::Soloist { .. } => {
+            RouteTarget::Soloist { needs_activate } => {
+                if needs_activate {
+                    self.ensure_soloist_active().await?;
+                }
                 self.soloist.send_command(SoloistCommand::Next).await?;
                 Ok(())
             }
@@ -438,8 +554,12 @@ impl PlaybackController {
     }
 
     pub async fn prev(&self) -> Result<(), PlaybackError> {
+        self.wait_if_soloist_starting().await;
         match self.resolve_route(None) {
-            RouteTarget::Soloist { .. } => {
+            RouteTarget::Soloist { needs_activate } => {
+                if needs_activate {
+                    self.ensure_soloist_active().await?;
+                }
                 self.soloist.send_command(SoloistCommand::Prev).await?;
                 Ok(())
             }
@@ -455,8 +575,12 @@ impl PlaybackController {
     }
 
     pub async fn seek(&self, position_ms: u32) -> Result<(), PlaybackError> {
+        self.wait_if_soloist_starting().await;
         match self.resolve_route(None) {
-            RouteTarget::Soloist { .. } => {
+            RouteTarget::Soloist { needs_activate } => {
+                if needs_activate {
+                    self.ensure_soloist_active().await?;
+                }
                 self.soloist
                     .send_command(SoloistCommand::Seek(position_ms))
                     .await?;
@@ -478,9 +602,13 @@ impl PlaybackController {
     }
 
     pub async fn set_volume(&self, volume: u8) -> Result<(), PlaybackError> {
+        self.wait_if_soloist_starting().await;
         let vol = volume.min(100);
         match self.resolve_route(None) {
-            RouteTarget::Soloist { .. } => {
+            RouteTarget::Soloist { needs_activate } => {
+                if needs_activate {
+                    self.ensure_soloist_active().await?;
+                }
                 self.soloist
                     .send_command(SoloistCommand::SetVolume(vol))
                     .await?;
@@ -500,8 +628,12 @@ impl PlaybackController {
     }
 
     pub async fn set_shuffle(&self, enabled: bool) -> Result<(), PlaybackError> {
+        self.wait_if_soloist_starting().await;
         match self.resolve_route(None) {
-            RouteTarget::Soloist { .. } => {
+            RouteTarget::Soloist { needs_activate } => {
+                if needs_activate {
+                    self.ensure_soloist_active().await?;
+                }
                 self.soloist
                     .send_command(SoloistCommand::SetShuffle(enabled))
                     .await?;
@@ -519,8 +651,12 @@ impl PlaybackController {
     }
 
     pub async fn set_repeat(&self, mode: RepeatMode) -> Result<(), PlaybackError> {
+        self.wait_if_soloist_starting().await;
         match self.resolve_route(None) {
-            RouteTarget::Soloist { .. } => {
+            RouteTarget::Soloist { needs_activate } => {
+                if needs_activate {
+                    self.ensure_soloist_active().await?;
+                }
                 self.soloist
                     .send_command(SoloistCommand::SetRepeat(mode))
                     .await?;
@@ -538,8 +674,12 @@ impl PlaybackController {
     }
 
     pub async fn add_to_queue(&self, uri: &str) -> Result<(), PlaybackError> {
+        self.wait_if_soloist_starting().await;
         match self.resolve_route(Some(uri)) {
-            RouteTarget::Soloist { .. } => {
+            RouteTarget::Soloist { needs_activate } => {
+                if needs_activate {
+                    self.ensure_soloist_active().await?;
+                }
                 self.soloist
                     .send_command(SoloistCommand::AddToQueue(uri.to_owned()))
                     .await?;
@@ -582,7 +722,14 @@ mod tests {
     fn choose_route_prefers_active_soloist_and_activates_on_ready_play() {
         let active = soloist_status(true, true, SoloistState::Ready);
         assert_eq!(
-            choose_route(&PlaybackTarget::None, &active, false, false, Some("dev1")),
+            choose_route(
+                &PlaybackTarget::None,
+                &active,
+                false,
+                false,
+                Some("dev1"),
+                false
+            ),
             RouteTarget::Soloist {
                 needs_activate: false
             }
@@ -590,7 +737,7 @@ mod tests {
 
         let ready_inactive = soloist_status(true, false, SoloistState::Ready);
         assert_eq!(
-            choose_route(&PlaybackTarget::None, &ready_inactive, true, false, None),
+            choose_route(&PlaybackTarget::None, &ready_inactive, true, false, None, false),
             RouteTarget::Soloist {
                 needs_activate: true
             }
@@ -600,8 +747,16 @@ mod tests {
             device_id: "speaker-1".into(),
             device_name: "Kitchen".into(),
         };
+        // Passive RemoteConnect (not explicitly selected) prefers ready Soloist.
         assert_eq!(
-            choose_route(&remote_target, &ready_inactive, false, false, None),
+            choose_route(&remote_target, &ready_inactive, false, false, None, false),
+            RouteTarget::Soloist {
+                needs_activate: true
+            }
+        );
+        // Explicitly selected RemoteConnect stays on the remote speaker until explicit URI or user switch.
+        assert_eq!(
+            choose_route(&remote_target, &ready_inactive, false, false, None, true),
             RouteTarget::RemoteConnect {
                 device_id: Some("speaker-1".into())
             }
@@ -609,7 +764,7 @@ mod tests {
 
         let unpaired = soloist_status(false, false, SoloistState::NeedsPairing);
         assert!(matches!(
-            choose_route(&PlaybackTarget::None, &unpaired, true, false, None),
+            choose_route(&PlaybackTarget::None, &unpaired, true, false, None, false),
             RouteTarget::Unavailable(_)
         ));
     }

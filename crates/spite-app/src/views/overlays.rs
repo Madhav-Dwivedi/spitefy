@@ -109,11 +109,11 @@ pub fn draw_command_palette(
                     ui.set_width(inner_w);
 
                     // Top search input row
-                    ui.horizontal(|ui| {
+                    widgets::row_centered(ui, 34.0, |ui| {
                         ui.label(
                             egui::RichText::new(icon::SEARCH.to_string())
                                 .font(fonts::icon_font(16.0))
-                                .color(accent),
+                                .color(theme::accent_fg(accent)),
                         );
                         ui.add_space(4.0);
                         let prev_q = state.command_palette_query.clone();
@@ -217,7 +217,11 @@ pub fn draw_command_palette(
                                             egui::Align2::CENTER_CENTER,
                                             entry.glyph.to_string(),
                                             fonts::icon_font(15.5),
-                                            if selected { accent } else { theme::text_dim() },
+                                            if selected {
+                                                theme::accent_fg(accent)
+                                            } else {
+                                                theme::text_dim()
+                                            },
                                         );
 
                                         let text_x = rect.left() + 38.0;
@@ -269,7 +273,11 @@ pub fn draw_command_palette(
                                             egui::Align2::RIGHT_CENTER,
                                             entry.badge,
                                             fonts::mono(10.5),
-                                            if selected { accent } else { theme::text_faint() },
+                                            if selected {
+                                                theme::accent_fg(accent)
+                                            } else {
+                                                theme::text_faint()
+                                            },
                                         );
                                     }
 
@@ -277,6 +285,7 @@ pub fn draw_command_palette(
                                         chosen_action = Some(entry.action.clone());
                                     }
                                 }
+                                ui.add_space(4.0);
                             });
                     }
 
@@ -350,7 +359,7 @@ fn build_palette_entries(state: &UiState) -> Vec<PaletteEntry> {
             PaletteAction::ToggleNowPlaying,
         ),
         (
-            icon::MAXIMIZE_2,
+            icon::MINIMIZE_2,
             "Toggle Mini Player",
             "Compact floating mini window (Ctrl+M)",
             "View",
@@ -658,12 +667,12 @@ pub fn draw_page_filter_bar(ctx: &egui::Context, state: &mut UiState, accent: Co
             widgets::popover_frame(&ctx.global_style())
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    widgets::row_centered(ui, 28.0, |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(
                             egui::RichText::new(icon::SEARCH.to_string())
                                 .font(fonts::icon_font(14.0))
-                                .color(accent),
+                                .color(theme::accent_fg(accent)),
                         );
                         let edit = ui.add_sized(
                             vec2(204.0, 24.0),
@@ -751,7 +760,7 @@ pub fn draw_settings_overlay(
                     ui.set_width(body_w);
                     ui.set_height((modal_h - 38.0).max(240.0));
 
-                    ui.horizontal(|ui| {
+                    widgets::row_centered(ui, 34.0, |ui| {
                         ui.label(fonts::rich_bold("Quick Settings", 18.0, theme::text()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if widgets::ghost_icon_btn(ui, icon::X, 15.0, 28.0, "Close (Esc)")
@@ -783,7 +792,7 @@ pub fn draw_settings_overlay(
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            settings::draw(ui, state, covers, themes_dir, accent, reqs);
+                            settings::draw_embedded(ui, state, covers, themes_dir, accent, reqs);
                         });
                 });
         });

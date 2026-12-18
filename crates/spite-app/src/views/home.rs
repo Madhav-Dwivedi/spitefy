@@ -62,7 +62,7 @@ pub fn draw(
     }
 
     if state.loading_home && !state.home_loaded {
-        ui.horizontal(|ui| {
+        widgets::row_centered(ui, 24.0, |ui| {
             let r = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover()).0;
             widgets::paint_loader(ui, r.center(), 8.0, accent);
             ui.add_space(6.0);
@@ -184,9 +184,10 @@ pub fn draw(
     // Section 2: Top Tracks with range chips
     let a2 = arrive::step(ui, entered, now, 2);
     if a2.alpha > 0.01 {
-        ui.horizontal(|ui| {
+        widgets::row_wrapped_centered(ui, 34.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             widgets::section_heading(ui, "Your Top Tracks", None);
-            ui.add_space(12.0);
+            ui.add_space(4.0);
             for (range, label) in [
                 (TimeRange::ShortTerm, "4 Weeks"),
                 (TimeRange::MediumTerm, "6 Months"),

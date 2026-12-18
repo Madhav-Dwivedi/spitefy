@@ -186,7 +186,7 @@ pub fn draw(
                     }
                     if widgets::ghost_icon_btn(
                         &mut b_ui,
-                        icon::EXPAND,
+                        icon::MAXIMIZE_2,
                         13.5,
                         24.0,
                         "Expand to full window (Ctrl+M)",
@@ -200,8 +200,9 @@ pub fn draw(
                     } else {
                         icon::PIN_OFF
                     };
+                    let accent_fg = theme::accent_fg(accent);
                     let pin_col = if state.mini_always_on_top {
-                        accent
+                        accent_fg
                     } else {
                         theme::text_dim()
                     };
@@ -238,19 +239,25 @@ pub fn draw(
                         .as_ref()
                         .map(|t| t.artist_line())
                         .unwrap_or_else(|| "Spotify".to_owned());
-                    ui.add(
-                        egui::Label::new(fonts::rich_regular(
-                            widgets::ellipsis(&artist, 34),
-                            12.5,
-                            theme::text_dim(),
-                        ))
-                        .selectable(false),
+                    let a_gal = widgets::truncate_to_width(
+                        ui.painter(),
+                        &artist,
+                        fonts::regular(12.5),
+                        theme::text_dim(),
+                        right_w,
                     );
+                    let (a_rect, _) = ui.allocate_exact_size(
+                        vec2(a_gal.size().x.min(right_w), a_gal.size().y),
+                        Sense::hover(),
+                    );
+                    if ui.is_rect_visible(a_rect) {
+                        ui.painter().galley(a_rect.min, a_gal, theme::text_dim());
+                    }
 
                     ui.add_space(6.0);
 
                     // Transport buttons + Like
-                    ui.horizontal(|ui| {
+                    widgets::row_centered(ui, 34.0, |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if widgets::ghost_icon_btn(ui, icon::SKIP_BACK, 16.5, 28.0, "Previous")
                             .clicked()
@@ -308,8 +315,8 @@ pub fn draw(
                                 icon::HEART,
                                 15.5,
                                 28.0,
-                                if saved { accent } else { theme::text_dim() },
-                                accent,
+                                if saved { accent_fg } else { theme::text_dim() },
+                                accent_fg,
                                 if saved {
                                     "Remove from Liked Songs"
                                 } else {
@@ -329,14 +336,22 @@ pub fn draw(
 
     content.add_space(6.0);
     // Compact scrubber row
-    content.horizontal(|ui| {
+    widgets::row_centered(&mut content, 18.0, |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(fonts::rich_mono(
-            theme::format_ms(pos_ms),
-            10.5,
-            theme::text_faint(),
-        ));
-        let scrub_w = (inner.width() - 88.0).max(80.0);
+        let pos_str = theme::format_ms(pos_ms);
+        let dur_str = theme::format_ms(duration_ms);
+        let pos_w = ui
+            .painter()
+            .layout_no_wrap(pos_str.clone(), fonts::mono(10.5), theme::text_faint())
+            .size()
+            .x;
+        let dur_w = ui
+            .painter()
+            .layout_no_wrap(dur_str.clone(), fonts::mono(10.5), theme::text_faint())
+            .size()
+            .x;
+        ui.label(fonts::rich_mono(pos_str, 10.5, theme::text_faint()));
+        let scrub_w = (inner.width() - pos_w - dur_w - 14.0).max(60.0);
         let scrub = widgets::scrubber(
             ui,
             "mini_scrub",
@@ -353,11 +368,7 @@ pub fn draw(
         if let Some(seek_to) = scrub.committed {
             reqs.push(UiRequest::Seek(seek_to));
         }
-        ui.label(fonts::rich_mono(
-            theme::format_ms(duration_ms),
-            10.5,
-            theme::text_faint(),
-        ));
+        ui.label(fonts::rich_mono(dur_str, 10.5, theme::text_faint()));
     });
 
     let _ = pos2(0.0, 0.0);

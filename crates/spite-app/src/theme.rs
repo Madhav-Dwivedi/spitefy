@@ -169,10 +169,6 @@ pub fn glass(a: f32) -> Color32 {
     glass_at(a * glass_scale().max(1.0))
 }
 
-pub fn glass_panel(a: f32) -> Color32 {
-    glass_at(a * glass_scale())
-}
-
 pub fn shade(a: f32) -> Color32 {
     Color32::from_black_alpha((a.clamp(0.0, 1.0) * 255.0) as u8)
 }
@@ -963,16 +959,29 @@ pub fn format_ms(ms: u32) -> String {
     }
 }
 
+pub fn accent_fg(accent: Color32) -> Color32 {
+    if light() {
+        deepen(accent, bg(), 3.2)
+    } else {
+        accent
+    }
+}
+
 pub fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
-    let bg = with_alpha(color, 0.12);
-    let border = with_alpha(color, 0.45);
+    let fg = if light() {
+        deepen(color, bg(), 4.5)
+    } else {
+        color
+    };
+    let fill = with_alpha(fg, 0.12);
+    let border = with_alpha(fg, 0.45);
     egui::Frame::NONE
-        .fill(bg)
+        .fill(fill)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(255))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(fonts::rich_semibold(label, 11.0, color));
+            ui.label(fonts::rich_semibold(label, 11.0, fg));
         })
         .response
 }

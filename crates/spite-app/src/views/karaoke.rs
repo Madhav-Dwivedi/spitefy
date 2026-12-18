@@ -12,6 +12,7 @@ use crate::fonts;
 use crate::preset::{self, AgentAlign, LyricStyle};
 use crate::state::UiState;
 use crate::theme;
+use crate::views::widgets;
 
 #[derive(Default)]
 pub struct KaraokeState {
@@ -67,7 +68,10 @@ pub fn draw(
         None if loading => {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
-                    ui.spinner();
+                    let r = ui
+                        .allocate_exact_size(vec2(28.0, 28.0), Sense::hover())
+                        .0;
+                    widgets::paint_loader(ui, r.center(), 10.0, accent);
                     ui.add_space(8.0);
                     ui.label(fonts::rich_regular(
                         "Fetching lyrics",
@@ -186,7 +190,7 @@ fn draw_loaded_lyrics(
     };
     let centered = !compact && matches!(style.agent_align, AgentAlign::Same);
 
-    let footer_h = 34.0;
+    let footer_h = if compact { 52.0 } else { 34.0 };
     let scroll_h = (ui.available_height() - footer_h - 8.0).max(80.0);
     let scroll_rect = egui::Rect::from_min_size(ui.cursor().min, vec2(avail_w, scroll_h));
     ui.allocate_space(vec2(avail_w, scroll_h));
@@ -224,6 +228,7 @@ fn draw_loaded_lyrics(
                     centered,
                     font_size,
                     max_w,
+                    on_dark_stage,
                     style,
                     fg_bright,
                     fg_dim,
@@ -260,8 +265,8 @@ fn draw_loaded_lyrics(
 
     // Quiet footer with provider, sync kind, offset nudge, and sync resume
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+    widgets::row_wrapped_centered(ui, 24.0, |ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
         let meta_col = if on_dark_stage {
             Color32::from_rgba_unmultiplied(230, 232, 240, 145)
         } else {
@@ -271,7 +276,6 @@ fn draw_loaded_lyrics(
         ui.label(fonts::rich_regular(badge, 11.5, meta_col));
 
         if lyrics.sync_kind != SyncKind::Unsynced {
-            ui.add_space(6.0);
             if small_chip(ui, "-100ms", on_dark_stage).clicked() {
                 let off = lyrics.offset_ms.saturating_sub(100);
                 updated_offset = Some(off);
@@ -328,6 +332,7 @@ fn draw_lyric_line(
     centered: bool,
     font_size: f32,
     max_w: f32,
+    on_dark_stage: bool,
     style: &LyricStyle,
     fg_bright: Color32,
     fg_dim: Color32,
@@ -471,11 +476,12 @@ fn draw_lyric_line(
 
     if ui.is_rect_visible(rect) {
         if timed && resp.hovered() && !is_active {
-            ui.painter().rect_filled(
-                rect,
-                CornerRadius::same(8),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-            );
+            let hover_fill = if on_dark_stage {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+            } else {
+                theme::glass(0.08)
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(8), hover_fill);
         }
         let x = if centered {
             rect.left() + (rect.width() - size.x) * 0.5

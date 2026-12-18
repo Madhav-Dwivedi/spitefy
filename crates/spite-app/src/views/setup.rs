@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use egui::{Color32, CornerRadius, Frame, Margin, Stroke, TextEdit, Ui};
+use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Stroke, Ui, vec2};
 use spite_soloist::SoloistState;
 
 use crate::bridge::UiRequest;
@@ -20,9 +20,9 @@ pub fn draw(
 ) {
     ui.set_max_width(800.0);
 
-    ui.horizontal(|ui| {
+    widgets::row_centered(ui, 34.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
         theme::draw_spotify_mark(ui, 28.0);
-        ui.add_space(6.0);
         ui.label(fonts::rich_bold("Welcome to spite-fy", 26.0, theme::text()));
     });
     ui.add_space(6.0);
@@ -33,6 +33,8 @@ pub fn draw(
     ));
     ui.add_space(20.0);
 
+    let label_w = 124.0;
+
     // Step 1: Spotify Web API (Personal Tier BYOK + PKCE)
     Frame::NONE
         .fill(theme::glass(0.05))
@@ -40,13 +42,13 @@ pub fn draw(
         .corner_radius(CornerRadius::same(theme::panel_radius()))
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            widgets::row_centered(ui, 28.0, |ui| {
                 ui.label(fonts::rich_semibold(
                     "1. Spotify Web API (Personal Tier)",
                     16.5,
                     theme::text(),
                 ));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if state.app.auth.connected {
                         theme::status_pill(ui, "Connected", accent);
                     } else if state.app.auth.authorization_pending {
@@ -63,15 +65,12 @@ pub fn draw(
             ui.add_space(10.0);
 
             ui.horizontal_wrapped(|ui| {
-                ui.label(fonts::rich_regular(
-                    "Open the",
-                    13.0,
-                    theme::text_dim(),
-                ));
+                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                ui.label(fonts::rich_regular("Open the ", 13.0, theme::text_dim()));
                 if widgets::link_label(
                     ui,
                     "Spotify Developer Dashboard",
-                    accent,
+                    theme::accent_fg(accent),
                     13.0,
                 )
                 .clicked()
@@ -84,24 +83,43 @@ pub fn draw(
                     theme::text_dim(),
                 ));
             });
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            ui.horizontal(|ui| {
-                ui.label(fonts::rich_regular("Redirect URI:", 13.0, theme::text_dim()));
+            widgets::row_wrapped_centered(ui, 34.0, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                ui.allocate_ui_with_layout(
+                    vec2(label_w, 30.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(fonts::rich_regular("Redirect URI:", 13.0, theme::text_dim()));
+                    },
+                );
                 ui.label(fonts::rich_mono(spite_api::REDIRECT_URI, 12.5, theme::text()));
                 if widgets::secondary_btn(ui, "Copy URI").clicked() {
                     ui.ctx().copy_text(spite_api::REDIRECT_URI.to_owned());
                     state.set_toast("Copied Redirect URI to clipboard.");
                 }
             });
-            ui.add_space(10.0);
+            ui.add_space(8.0);
 
-            ui.horizontal(|ui| {
-                ui.label(fonts::rich_regular("Spotify Client ID:", 13.0, theme::text_dim()));
-                ui.add(
-                    TextEdit::singleline(&mut state.setup_client_id_input)
-                        .desired_width(310.0)
-                        .hint_text("32-character hex Client ID"),
+            widgets::row_wrapped_centered(ui, 36.0, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                ui.allocate_ui_with_layout(
+                    vec2(label_w, 34.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(fonts::rich_regular(
+                            "Spotify Client ID:",
+                            13.0,
+                            theme::text_dim(),
+                        ));
+                    },
+                );
+                widgets::text_input(
+                    ui,
+                    &mut state.setup_client_id_input,
+                    310.0,
+                    "32-character hex Client ID",
                 );
                 if widgets::secondary_btn(ui, "Save ID").clicked() {
                     reqs.push(UiRequest::ConfigureClientId(
@@ -120,8 +138,8 @@ pub fn draw(
             }
 
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            widgets::row_wrapped_centered(ui, 34.0, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 if state.app.auth.connected {
                     let who = state
                         .app
@@ -130,7 +148,11 @@ pub fn draw(
                         .as_deref()
                         .or(state.app.auth.user_id.as_deref())
                         .unwrap_or("Unknown");
-                    ui.label(fonts::rich_semibold(format!("Signed in as {who}"), 13.5, accent));
+                    ui.label(fonts::rich_semibold(
+                        format!("Signed in as {who}"),
+                        13.5,
+                        theme::accent_fg(accent),
+                    ));
                     if widgets::secondary_btn(ui, "Disconnect").clicked() {
                         reqs.push(UiRequest::DisconnectAuth);
                     }
@@ -161,13 +183,13 @@ pub fn draw(
         .corner_radius(CornerRadius::same(theme::panel_radius()))
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            widgets::row_centered(ui, 28.0, |ui| {
                 ui.label(fonts::rich_semibold(
                     "2. Spotify Soloist (Local Audio Playback)",
                     16.5,
                     theme::text(),
                 ));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (lbl, col) = match state.app.soloist.state {
                         SoloistState::Ready => ("Ready", accent),
                         SoloistState::NeedsPairing => {
@@ -188,9 +210,10 @@ pub fn draw(
                 13.0,
                 theme::text_dim(),
             ));
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            ui.horizontal(|ui| {
+            widgets::row_wrapped_centered(ui, 34.0, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 let installed_txt = if state.app.soloist.installed {
                     format!("Installed ({})", state.app.soloist.version)
                 } else {
@@ -203,17 +226,28 @@ pub fn draw(
             });
             ui.add_space(8.0);
 
-            ui.horizontal(|ui| {
-                ui.label(fonts::rich_regular("Soloist API Key:", 13.0, theme::text_dim()));
-                ui.add(
-                    TextEdit::singleline(&mut state.soloist_key_input)
-                        .password(true)
-                        .desired_width(280.0)
-                        .hint_text(if state.app.soloist.has_api_key {
-                            "Key saved securely in OS credential vault"
-                        } else {
-                            "Paste Soloist API key"
-                        }),
+            widgets::row_wrapped_centered(ui, 36.0, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                ui.allocate_ui_with_layout(
+                    vec2(label_w, 34.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(fonts::rich_regular(
+                            "Soloist API Key:",
+                            13.0,
+                            theme::text_dim(),
+                        ));
+                    },
+                );
+                widgets::text_input_password(
+                    ui,
+                    &mut state.soloist_key_input,
+                    280.0,
+                    if state.app.soloist.has_api_key {
+                        "Key saved securely in OS credential vault"
+                    } else {
+                        "Paste Soloist API key"
+                    },
                 );
                 if widgets::secondary_btn(ui, "Save Key").clicked()
                     && !state.soloist_key_input.trim().is_empty()
@@ -238,7 +272,8 @@ pub fn draw(
             }
 
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            widgets::row_wrapped_centered(ui, 34.0, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 if widgets::secondary_btn(ui, "Start Soloist").clicked() {
                     reqs.push(UiRequest::SetSoloistEnabled(true));
                 }
@@ -256,7 +291,8 @@ pub fn draw(
         });
 
     ui.add_space(20.0);
-    ui.horizontal(|ui| {
+    widgets::row_wrapped_centered(ui, 36.0, |ui| {
+        ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
         let can_continue = state.app.auth.connected;
         ui.add_enabled_ui(can_continue, |ui| {
             if widgets::primary_btn(ui, "Continue to spite-fy", accent).clicked() {

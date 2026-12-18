@@ -54,8 +54,14 @@ pub fn draw(
             } else {
                 CornerRadius::ZERO
             };
-            ui.painter()
-                .rect_filled(rect, r, theme::glass_panel(app.sidebar_alpha));
+            let alpha = if theme::light() {
+                app.sidebar_alpha.clamp(0.38, 0.72)
+            } else {
+                app.sidebar_alpha.clamp(0.0, 0.72)
+            };
+            if alpha > 0.01 {
+                ui.painter().rect_filled(rect, r, theme::panel(alpha));
+            }
         }
         SidebarStyle::Transparent => {}
     }
@@ -155,7 +161,7 @@ pub fn draw(
                 } else {
                     &app.nav_item.playlists_label
                 };
-                ui.horizontal(|ui| {
+                widgets::row_centered(ui, 26.0, |ui| {
                     ui.add_space(6.0);
                     ui.label(fonts::rich_semibold(label, 12.5, theme::text_dim()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -215,7 +221,6 @@ pub fn draw(
                         return;
                     }
 
-                    let mut pin_toggle: Option<(String, bool)> = None;
                     for (pinned, pl) in ordered {
                         let selected =
                             matches!(&state.route, Route::Playlist(id) if *id == pl.id);
@@ -291,25 +296,17 @@ pub fn draw(
                                 } else {
                                     theme::lerp_color(theme::text_dim(), theme::text(), hv)
                                 };
-                                let g = p.layout_no_wrap(
-                                    widgets::ellipsis(&pl.name, 26),
-                                    if selected {
-                                        fonts::semibold(13.0)
-                                    } else {
-                                        fonts::regular(13.0)
-                                    },
-                                    col,
-                                );
+                                let font = if selected {
+                                    fonts::semibold(13.0)
+                                } else {
+                                    fonts::regular(13.0)
+                                };
+                                let g = widgets::truncate_to_width(p, &pl.name, font, col, max_w);
                                 let text_pos = pos2(
                                     thumb_r.right() + 10.0,
                                     row_rect.center().y - g.size().y * 0.5,
                                 );
-                                let mut clipped = p.clone();
-                                clipped.set_clip_rect(p.clip_rect().intersect(Rect::from_min_size(
-                                    pos2(thumb_r.right() + 8.0, row_rect.top()),
-                                    vec2(max_w + 4.0, row_rect.height()),
-                                )));
-                                clipped.galley(text_pos, g, col);
+                                p.galley(text_pos, g, col);
 
                                 if pinned {
                                     p.text(
@@ -332,42 +329,27 @@ pub fn draw(
                             reqs.push(UiRequest::LoadPlaylist(pl.id.clone()));
                         }
 
-                        let resp = if collapsed {
-                            resp.on_hover_text(&pl.name)
-                        } else {
-                            resp
-                        };
-                        resp.context_menu(|ui| {
-                            if !pl.uri.is_empty() && ui.button("Play playlist").clicked() {
-                                reqs.push(UiRequest::PlayUri(pl.uri.clone()));
-                                ui.close();
-                            }
-                            if ui
-                                .button(if pinned { "Unpin from top" } else { "Pin to top" })
-                                .clicked()
-                            {
-                                pin_toggle = Some((pl.id.clone(), pinned));
-                                ui.close();
-                            }
-                        });
-                    }
-
-                    if let Some((pid, was_pinned)) = pin_toggle {
-                        if was_pinned {
-                            state.app.settings.pinned_playlists.retain(|id| id != &pid);
-                        } else if !state.app.settings.pinned_playlists.contains(&pid) {
-                            state.app.settings.pinned_playlists.push(pid);
+                        if resp.secondary_clicked() {
+                            let pos = resp
+                                .interact_pointer_pos()
+                                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                                .unwrap_or(row_rect.center());
+                            state.open_context_menu(
+                                ui.ctx(),
+                                pos,
+                                crate::state::ContextMenuTarget::Playlist(pl.clone()),
+                            );
                         }
-                        reqs.push(UiRequest::SetPinnedPlaylists(
-                            state.app.settings.pinned_playlists.clone(),
-                        ));
+                        if collapsed {
+                            resp.on_hover_text(&pl.name);
+                        }
                     }
                 });
 
             // Footer: Settings button + official Spotify attribution
             ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                 ui.add_space(2.0);
-                ui.horizontal(|ui| {
+                widgets::row_centered(ui, 22.0, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if collapsed {
                         ui.add_space((ui.available_width() - 18.0).max(0.0) * 0.5);
@@ -463,7 +445,7 @@ fn nav_item(
                 p.rect_filled(bar, CornerRadius::same(2), accent);
                 (theme::glass(item.selected), theme::text())
             }
-            (NavStyle::Text, true) => (Color32::TRANSPARENT, accent),
+            (NavStyle::Text, true) => (Color32::TRANSPARENT, theme::accent_fg(accent)),
             (_, true) => {
                 let f = if !item.selected_fill.is_empty() {
                     preset::paint(&item.selected_fill, accent)

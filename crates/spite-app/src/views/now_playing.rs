@@ -61,11 +61,12 @@ pub fn paint_page_backdrop(
                     && let Some(tex) = covers.get(ui.ctx(), &track.cover_url)
                 {
                     paint_cover_fill(ui, rect, tex, 1.0);
-                    ui.painter().rect_filled(
-                        rect,
-                        0.0,
-                        theme::shade((1.0 - dim_val.clamp(0.08, 0.85)).clamp(0.25, 0.92)),
-                    );
+                    let veil = if theme::light() {
+                        theme::with_alpha(p.solid(), 0.84)
+                    } else {
+                        theme::shade((1.0 - dim_val.clamp(0.08, 0.85)).clamp(0.25, 0.92))
+                    };
+                    ui.painter().rect_filled(rect, 0.0, veil);
                 }
             } else {
                 let speed = state.app.settings.bg_speed.clamp(0.0, 2.5);
@@ -94,6 +95,11 @@ pub fn paint_page_backdrop(
                         alpha: if crate::win_backdrop::shows() { 0.55 } else { 1.0 },
                     },
                 );
+                if theme::light() {
+                    let light_alpha = if crate::win_backdrop::shows() { 0.72 } else { 0.86 };
+                    ui.painter()
+                        .rect_filled(rect, 0.0, theme::with_alpha(p.solid(), light_alpha));
+                }
             }
         }
     }
@@ -227,7 +233,7 @@ pub fn draw(
     let mut content = stage.new_child(egui::UiBuilder::new().max_rect(inner));
 
     // 2. Stage Top Bar (Back + Segmented Tabs on left; quick Preset selector + Close clear of window notch)
-    content.horizontal(|ui| {
+    widgets::row_centered(&mut content, 34.0, |ui| {
         let r_gap = titlebar::right_gap(ui.ctx(), inner, 8.0);
         ui.spacing_mut().item_spacing.x = 10.0;
         if stage_btn(ui, Some(icon::CHEVRON_DOWN), "Back", false).clicked() {
@@ -436,10 +442,26 @@ fn draw_cover_and_meta(
     if np.show_title {
         ui.add_space(18.0);
         let ctrl_w = art_dim.clamp(220.0, 380.0);
-        let (meta_rect, _) = ui.allocate_exact_size(vec2(ctrl_w, 72.0), Sense::hover());
         if let Some(track) = &track_opt {
+            let title_font = if np.title_lyric_font {
+                fonts::lyric_font(&p.lyrics.font, np.title_weight, np.title_px.clamp(16.0, 28.0))
+            } else {
+                fonts::weighted(np.title_weight, np.title_px.clamp(16.0, 28.0))
+            };
+            let title_col = Color32::WHITE.gamma_multiply(np.title_alpha);
+            let art_px = np.artist_px.clamp(12.5, 19.0);
             let heart_w = if track.id.is_empty() { 0.0 } else { 40.0 };
             let text_w = (ctrl_w - heart_w - 4.0).max(120.0);
+            let t_gal = widgets::truncate_to_width(
+                ui.painter(),
+                &track.name,
+                title_font,
+                title_col,
+                text_w,
+            );
+            let meta_h = (t_gal.size().y + 3.0 + art_px * 1.35).max(40.0);
+            let (meta_rect, _) = ui.allocate_exact_size(vec2(ctrl_w, meta_h), Sense::hover());
+
             let text_rect = Rect::from_min_size(meta_rect.min, vec2(text_w, meta_rect.height()));
             let mut text_ui = ui.new_child(
                 egui::UiBuilder::new()
@@ -448,19 +470,6 @@ fn draw_cover_and_meta(
             );
             text_ui.set_clip_rect(ui.clip_rect().intersect(text_rect));
             text_ui.spacing_mut().item_spacing.y = 3.0;
-            let title_font = if np.title_lyric_font {
-                fonts::lyric_font(&p.lyrics.font, np.title_weight, np.title_px.clamp(16.0, 28.0))
-            } else {
-                fonts::weighted(np.title_weight, np.title_px.clamp(16.0, 28.0))
-            };
-            let title_col = Color32::WHITE.gamma_multiply(np.title_alpha);
-            let t_gal = widgets::truncate_to_width(
-                text_ui.painter(),
-                &track.name,
-                title_font,
-                title_col,
-                text_w,
-            );
             let (t_r, _) = text_ui.allocate_exact_size(
                 vec2(t_gal.size().x.min(text_w), t_gal.size().y),
                 Sense::hover(),
@@ -469,7 +478,6 @@ fn draw_cover_and_meta(
 
             let artist_text = track.artist_line();
             let artist_col = Color32::from_gray(205).gamma_multiply(np.artist_alpha);
-            let art_px = np.artist_px.clamp(12.5, 19.0);
             if let Some(aid) = track.artist_ids.first().filter(|s| !s.is_empty()) {
                 if widgets::link_label(&mut text_ui, &artist_text, artist_col, art_px).clicked() {
                     state.now_playing_open = false;
@@ -522,7 +530,13 @@ fn draw_cover_and_meta(
                 }
             }
         } else {
-            ui.label(fonts::rich_semibold("Nothing playing", 20.0, Color32::WHITE));
+            let (meta_rect, _) = ui.allocate_exact_size(vec2(ctrl_w, 40.0), Sense::hover());
+            let mut empty_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(meta_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            empty_ui.label(fonts::rich_semibold("Nothing playing", 20.0, Color32::WHITE));
         }
     }
 }
@@ -538,7 +552,16 @@ fn draw_stage_queue(
     ui.add_space(10.0);
 
     if state.loading_queue {
-        ui.spinner();
+        widgets::row_centered(ui, 24.0, |ui| {
+            let r = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover()).0;
+            widgets::paint_loader(ui, r.center(), 8.0, accent);
+            ui.add_space(6.0);
+            ui.label(fonts::rich_regular(
+                "Loading Connect queue…",
+                13.5,
+                Color32::from_gray(185),
+            ));
+        });
         return;
     }
 

@@ -1,6 +1,6 @@
 //! Right-side Queue / Lyrics / Devices sheet matching `ytm-rs` styling.
 
-use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, ScrollArea, Stroke, Ui};
+use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, ScrollArea, Stroke, Ui, vec2};
 use spite_core::{PlaybackTarget, TrackRef};
 
 use crate::bridge::UiRequest;
@@ -37,7 +37,7 @@ pub fn draw(
         })
         .show(ui, |ui| {
             // Tab strip: Queue | Lyrics | Devices + Close X
-            ui.horizontal(|ui| {
+            widgets::row_centered(ui, 32.0, |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for (tab, label) in [
                     (DrawerTab::Queue, "Queue"),
@@ -96,7 +96,7 @@ fn draw_queue(
     q_look: &preset::QueueLook,
     reqs: &mut Vec<UiRequest>,
 ) {
-    ui.horizontal(|ui| {
+    widgets::row_centered(ui, 34.0, |ui| {
         ui.label(fonts::rich_semibold("Now Playing", 13.0, theme::text_dim()));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if widgets::secondary_btn(ui, "Refresh").clicked() {
@@ -159,8 +159,10 @@ fn draw_queue(
     ui.add_space(6.0);
 
     if state.loading_queue {
-        ui.horizontal(|ui| {
-            ui.spinner();
+        widgets::row_centered(ui, 24.0, |ui| {
+            let r = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover()).0;
+            widgets::paint_loader(ui, r.center(), 7.0, accent);
+            ui.add_space(4.0);
             ui.label(fonts::rich_regular(
                 "Loading Connect queue…",
                 12.5,
@@ -241,7 +243,7 @@ fn draw_queue(
 }
 
 fn draw_devices(ui: &mut Ui, state: &UiState, accent: Color32, reqs: &mut Vec<UiRequest>) {
-    ui.horizontal(|ui| {
+    widgets::row_centered(ui, 34.0, |ui| {
         ui.label(fonts::rich_semibold(
             "Playback Routing",
             13.5,
@@ -263,7 +265,7 @@ fn draw_devices(ui: &mut Ui, state: &UiState, accent: Color32, reqs: &mut Vec<Ui
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             let soloist = &state.app.soloist;
-            ui.horizontal(|ui| {
+            widgets::row_centered(ui, 24.0, |ui| {
                 ui.label(fonts::rich_semibold("Local Soloist Engine", 14.0, theme::text()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (lbl, col) = match soloist.state {
@@ -285,8 +287,9 @@ fn draw_devices(ui: &mut Ui, state: &UiState, accent: Color32, reqs: &mut Vec<Ui
                     theme::status_pill(ui, lbl, col);
                 });
             });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            widgets::row_wrapped_centered(ui, 34.0, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 if soloist.state == spite_soloist::SoloistState::Ready
                     && state.app.playback.target != PlaybackTarget::Soloist
                     && widgets::primary_btn(ui, "Use Soloist", accent).clicked()
@@ -339,14 +342,23 @@ fn draw_devices(ui: &mut Ui, state: &UiState, accent: Color32, reqs: &mut Vec<Ui
                         .corner_radius(CornerRadius::same(theme::panel_radius()))
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            widgets::row_centered(ui, 34.0, |ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
                                 ui.label(
                                     egui::RichText::new(icon::MONITOR_SPEAKER.to_string())
                                         .font(fonts::icon_font(16.0))
-                                        .color(if is_cur { accent } else { theme::text_dim() }),
+                                        .color(if is_cur {
+                                            theme::accent_fg(accent)
+                                        } else {
+                                            theme::text_dim()
+                                        }),
                                 );
                                 ui.vertical(|ui| {
-                                    ui.label(fonts::rich_semibold(&dev.name, 13.5, theme::text()));
+                                    ui.label(fonts::rich_semibold(
+                                        widgets::ellipsis(&dev.name, 22),
+                                        13.5,
+                                        theme::text(),
+                                    ));
                                     ui.label(fonts::rich_regular(
                                         &dev.kind,
                                         11.5,

@@ -110,24 +110,124 @@ pub fn truncate_to_width(
     painter.layout_no_wrap(out, font, color)
 }
 
+pub fn row_centered<R>(ui: &mut Ui, min_h: f32, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.horizontal(|ui| {
+        ui.set_min_height(min_h);
+        ui.spacing_mut().interact_size.y = min_h;
+        ui.with_layout(Layout::left_to_right(Align::Center), add_contents)
+            .inner
+    })
+    .inner
+}
+
+pub fn row_wrapped_centered<R>(
+    ui: &mut Ui,
+    min_h: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().interact_size.y = min_h;
+        add_contents(ui)
+    })
+    .inner
+}
+
+pub fn text_input(ui: &mut Ui, value: &mut String, width: f32, hint: &str) -> Response {
+    text_input_inner(ui, value, width, hint, false)
+}
+
+pub fn text_input_password(ui: &mut Ui, value: &mut String, width: f32, hint: &str) -> Response {
+    text_input_inner(ui, value, width, hint, true)
+}
+
+fn text_input_inner(
+    ui: &mut Ui,
+    value: &mut String,
+    width: f32,
+    hint: &str,
+    password: bool,
+) -> Response {
+    let p = preset::active();
+    let r_px = p
+        .app
+        .input
+        .map_or(p.chrome.radius, |i| i.radius)
+        .clamp(6.0, 20.0) as u8;
+    let fill_a = p.app.input.map_or(0.08, |i| i.fill.max(0.07));
+    let w = width.max(60.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
+
+    let inner_rect = rect.shrink2(vec2(12.0, 6.0));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let mut te = egui::TextEdit::singleline(value)
+        .frame(Frame::NONE)
+        .hint_text(hint)
+        .font(fonts::regular(13.5))
+        .desired_width(inner_rect.width());
+    if password {
+        te = te.password(true);
+    }
+    let resp = child.add_sized(inner_rect.size(), te);
+
+    if ui.is_rect_visible(rect) {
+        let hv = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+        let focused = resp.has_focus();
+        let stroke_a = if focused {
+            0.32
+        } else if theme::light() {
+            0.16 + 0.08 * hv
+        } else {
+            0.10 + 0.08 * hv
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(r_px), theme::glass(fill_a + 0.02 * hv));
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(r_px),
+            Stroke::new(1.0, theme::glass(stroke_a)),
+            StrokeKind::Inside,
+        );
+    }
+    resp
+}
+
 pub fn section_heading(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
     let app = &preset::active().app;
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::left_to_right(Align::BOTTOM), |ui| {
-            ui.label(fonts::rich_weighted(
-                title,
-                app.heading_weight,
-                app.heading_px,
-                theme::text(),
-            ));
-            if let Some(sub) = subtitle
-                && !sub.is_empty()
-            {
-                ui.add_space(6.0);
-                ui.add(egui::Label::new(fonts::rich_regular(sub, 13.0, theme::text_dim())).selectable(false));
-            }
+    let title_font = fonts::weighted(app.heading_weight, app.heading_px);
+    let title_col = theme::text();
+    let title_gal = ui
+        .painter()
+        .layout_no_wrap(title.to_owned(), title_font, title_col);
+
+    let sub_col = theme::text_dim();
+    let sub_gal = subtitle
+        .filter(|s| !s.is_empty())
+        .map(|sub| {
+            ui.painter()
+                .layout_no_wrap(sub.to_owned(), fonts::regular(13.0), sub_col)
         });
-    });
+
+    let gap = if sub_gal.is_some() { 10.0 } else { 0.0 };
+    let total_w = title_gal.size().x + sub_gal.as_ref().map_or(0.0, |g| gap + g.size().x);
+    let total_h = title_gal.size().y.max(sub_gal.as_ref().map_or(0.0, |g| g.size().y));
+    let (rect, _) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let title_pos = rect.min;
+        let title_h = title_gal.size().y;
+        let title_w = title_gal.size().x;
+        p.galley(title_pos, title_gal, title_col);
+        if let Some(sub) = sub_gal {
+            // Align typographic baselines (~78% down the font box across sizes).
+            let sub_y = title_pos.y + (title_h - sub.size().y) * 0.78;
+            p.galley(pos2(rect.left() + title_w + gap, sub_y), sub, sub_col);
+        }
+    }
 }
 
 /// Paints rounded or circular art (or themed placeholder) with smooth hover zoom & dim.
@@ -478,8 +578,8 @@ pub fn horizontal_shelf(
     }
 
     let scroll = area.show(ui, |ui| {
-        ui.set_min_height(height + 8.0);
-        ui.add_space(6.0);
+        ui.set_min_height(height + 14.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             add_contents(ui);
@@ -610,6 +710,7 @@ fn track_row_inner(
         let row_r = CornerRadius::same(look.radius.clamp(0.0, 24.0) as u8);
 
         if is_current {
+            let accent_fg = theme::accent_fg(accent);
             let cur_col = if !look.current_color.is_empty() {
                 preset::paint(&look.current_color, accent)
             } else {
@@ -621,7 +722,7 @@ fn track_row_inner(
                     pos2(rect.left() + 2.0, rect.top() + 8.0),
                     vec2(look.current_bar, rect.height() - 16.0),
                 );
-                p.rect_filled(bar, CornerRadius::same(2), accent);
+                p.rect_filled(bar, CornerRadius::same(2), accent_fg);
             }
         } else if h > 0.01 {
             p.rect_filled(rect, row_r, theme::glass(look.hover * h * theme::hover_k()));
@@ -643,6 +744,7 @@ fn track_row_inner(
             );
         }
 
+        let accent_fg = theme::accent_fg(accent);
         let mut x = rect.left() + look.pad;
         if let Some(idx) = index {
             let num_rect = Rect::from_center_size(
@@ -655,10 +757,10 @@ fn track_row_inner(
                     egui::Align2::CENTER_CENTER,
                     if is_current { icon::PAUSE } else { icon::PLAY }.to_string(),
                     fonts::icon_font(13.5),
-                    if is_current { accent } else { theme::text() },
+                    if is_current { accent_fg } else { theme::text() },
                 );
             } else {
-                let num_col = if is_current { accent } else { theme::text_faint() };
+                let num_col = if is_current { accent_fg } else { theme::text_faint() };
                 p.text(
                     num_rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -967,7 +1069,7 @@ pub fn primary_btn(ui: &mut Ui, label: &str, accent: Color32) -> Response {
         .painter()
         .layout_no_wrap(label.to_owned(), fonts::semibold(13.5), fg);
     let (rect, resp) = ui.allocate_exact_size(
-        vec2((galley.size().x + 30.0).max(76.0), 36.0),
+        vec2((galley.size().x + 30.0).max(76.0), 34.0),
         Sense::click(),
     );
     let hv = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
@@ -1001,11 +1103,18 @@ pub fn secondary_btn(ui: &mut Ui, label: &str) -> Response {
             r,
             theme::glass(ctrl.button_fill + ctrl.button_hover * hv),
         );
-        if ctrl.ghost_outline > 0.0 {
+        let outline = if ctrl.ghost_outline > 0.0 {
+            ctrl.ghost_outline
+        } else if theme::light() {
+            0.14
+        } else {
+            0.0
+        };
+        if outline > 0.0 {
             ui.painter().rect_stroke(
                 rect,
                 r,
-                Stroke::new(1.0, theme::glass(ctrl.ghost_outline)),
+                Stroke::new(1.0, theme::glass(outline)),
                 StrokeKind::Inside,
             );
         }
@@ -1158,7 +1267,8 @@ pub fn scrubber(
         );
         if enabled && thumb_px > 0.0 && (hv > 0.05 || thumb_px >= 6.0) {
             let r = thumb_px * (0.42 + 0.18 * hv);
-            p.circle_filled(pos2(bar.left() + fill_w, bar.center().y), r, thumb_col);
+            let thumb_x = (bar.left() + fill_w).clamp(bar.left() + r, (bar.right() - r).max(bar.left() + r));
+            p.circle_filled(pos2(thumb_x, bar.center().y), r, thumb_col);
         }
     }
 
@@ -1212,20 +1322,29 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool, accent: Color32) -> Response {
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let r = CornerRadius::same((size.y * 0.5).ceil() as u8);
-        let fill = theme::lerp_color(theme::glass(0.18), accent, t);
+        let fill = theme::lerp_color(
+            theme::glass(if theme::light() { 0.24 } else { 0.18 }),
+            accent,
+            t,
+        );
         p.rect_filled(rect, r, fill);
-        if look.outline || (*on && look.on_outline) {
+        if look.outline || (*on && look.on_outline) || (theme::light() && !*on) {
             p.rect_stroke(
                 rect,
                 r,
-                Stroke::new(1.0, theme::glass(0.24)),
+                Stroke::new(1.0, theme::glass(if theme::light() { 0.18 } else { 0.24 })),
                 StrokeKind::Inside,
             );
         }
         let knob_d = look.knob.unwrap_or(size.y - 6.0);
         let pad = (size.y - knob_d) * 0.5;
         let x = egui::lerp(rect.left() + pad + knob_d * 0.5..=rect.right() - pad - knob_d * 0.5, t);
-        let knob_col = theme::lerp_color(Color32::from_gray(230), theme::on_fill(accent), t);
+        let off_knob = if theme::light() {
+            Color32::WHITE
+        } else {
+            Color32::from_gray(230)
+        };
+        let knob_col = theme::lerp_color(off_knob, theme::on_fill(accent), t);
         p.circle_filled(pos2(x, rect.center().y), knob_d * 0.5, knob_col);
     }
     if resp.hovered() {

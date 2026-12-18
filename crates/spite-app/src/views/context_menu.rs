@@ -27,7 +27,7 @@ pub fn draw(
     let screen = ctx.content_rect();
     let est_h = match &menu.target {
         ContextMenuTarget::Track { playlist_ctx, .. } => {
-            if playlist_ctx.is_some() { 290.0 } else { 250.0 }
+            if playlist_ctx.is_some() { 316.0 } else { 268.0 }
         }
         ContextMenuTarget::Playlist(_) => 156.0,
         ContextMenuTarget::Album(_) => 156.0,
@@ -342,7 +342,7 @@ fn menu_item(
         let icon_col = if danger && hv > 0.2 {
             Color32::from_rgb(240, 100, 100)
         } else if hv > 0.3 {
-            accent
+            theme::accent_fg(accent)
         } else {
             theme::text_dim()
         };

@@ -16,10 +16,11 @@ pub fn draw(
     accent: Color32,
     reqs: &mut Vec<UiRequest>,
 ) {
-    ui.horizontal(|ui| {
+    widgets::row_centered(ui, 36.0, |ui| {
         ui.label(fonts::rich_bold("Your Library", 26.0, theme::text()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().interact_size.y = 34.0;
             if state.app.auth.connected {
                 if widgets::secondary_btn(ui, "Refresh").clicked() {
                     state.loading_library = true;
@@ -36,8 +37,8 @@ pub fn draw(
     });
     ui.add_space(12.0);
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
+    widgets::row_wrapped_centered(ui, 34.0, |ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         for (tab, label) in [
             (LibraryTab::Playlists, "Playlists"),
             (LibraryTab::SavedTracks, "Liked Songs"),
@@ -57,7 +58,7 @@ pub fn draw(
     }
 
     if state.loading_library && !state.library_loaded {
-        ui.horizontal(|ui| {
+        widgets::row_centered(ui, 24.0, |ui| {
             let r = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover()).0;
             widgets::paint_loader(ui, r.center(), 8.0, accent);
             ui.add_space(6.0);

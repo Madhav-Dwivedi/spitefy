@@ -2,9 +2,7 @@
 
 use std::path::PathBuf;
 
-use egui::{
-    Color32, CornerRadius, Frame, Margin, Order, Rect, Stroke, TextEdit, Ui, pos2, vec2,
-};
+use egui::{Color32, CornerRadius, Frame, Margin, Order, Rect, Stroke, Ui, pos2, vec2};
 use spite_core::{TrackRef, TrackSource};
 
 use crate::bridge::UiRequest;
@@ -70,8 +68,8 @@ pub fn draw_playlist(
                 theme::text_faint(),
             ));
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            widgets::row_wrapped_centered(ui, 34.0, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 if widgets::primary_btn(ui, "Play", accent).clicked() {
                     reqs.push(UiRequest::PlayUri(pl.uri.clone()));
                 }
@@ -112,21 +110,52 @@ pub fn draw_playlist(
                     15.0,
                     theme::text(),
                 ));
+                ui.add_space(10.0);
+                let label_w = 92.0;
+                let input_w = (ui.available_width() - label_w - 16.0).clamp(180.0, 360.0);
+                widgets::row_centered(ui, 36.0, |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.allocate_ui_with_layout(
+                        vec2(label_w, 34.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.label(fonts::rich_regular("Name", 13.0, theme::text_dim()));
+                        },
+                    );
+                    widgets::text_input(
+                        ui,
+                        &mut state.edit_playlist_name,
+                        input_w,
+                        "Playlist name",
+                    );
+                });
+                ui.add_space(6.0);
+                widgets::row_centered(ui, 36.0, |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.allocate_ui_with_layout(
+                        vec2(label_w, 34.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.label(fonts::rich_regular("Description", 13.0, theme::text_dim()));
+                        },
+                    );
+                    widgets::text_input(
+                        ui,
+                        &mut state.edit_playlist_desc,
+                        input_w,
+                        "Optional description",
+                    );
+                });
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(fonts::rich_regular("Name:", 13.0, theme::text_dim()));
-                    ui.add(TextEdit::singleline(&mut state.edit_playlist_name).desired_width(300.0));
-                });
-                ui.horizontal(|ui| {
-                    ui.label(fonts::rich_regular("Description:", 13.0, theme::text_dim()));
-                    ui.add(TextEdit::singleline(&mut state.edit_playlist_desc).desired_width(360.0));
-                });
-                ui.horizontal(|ui| {
+                widgets::row_centered(ui, 28.0, |ui| {
+                    ui.add_space(label_w + 10.0);
                     widgets::toggle_switch(ui, &mut state.edit_playlist_public, accent);
+                    ui.add_space(6.0);
                     ui.label(fonts::rich_regular("Public playlist", 13.0, theme::text()));
                 });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                widgets::row_centered(ui, 34.0, |ui| {
+                    ui.add_space(label_w + 10.0);
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if widgets::primary_btn(ui, "Save", accent).clicked()
                         && !state.edit_playlist_name.trim().is_empty()
@@ -401,10 +430,11 @@ pub fn draw_album(
             theme::text_dim(),
         ));
         ui.label(fonts::rich_bold(&album.name, 30.0, theme::text()));
-        ui.horizontal_wrapped(|ui| {
+        widgets::row_wrapped_centered(ui, 22.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
             for (i, artist) in album.artists.iter().enumerate() {
                 if i > 0 {
-                    ui.label(fonts::rich_regular(",", 13.5, theme::text_dim()));
+                    ui.label(fonts::rich_regular(", ", 14.0, theme::text_dim()));
                 }
                 if !artist.id.is_empty() {
                     if widgets::link_label(ui, &artist.name, theme::text(), 14.0).clicked() {
@@ -432,8 +462,8 @@ pub fn draw_album(
             theme::text_faint(),
         ));
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+        widgets::row_wrapped_centered(ui, 34.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             if widgets::primary_btn(ui, "Play Album", accent).clicked() {
                 reqs.push(UiRequest::PlayUri(album.uri.clone()));
             }
@@ -581,8 +611,8 @@ pub fn draw_artist(
                 ));
             }
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            widgets::row_wrapped_centered(ui, 34.0, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 if widgets::primary_btn(ui, "Play Artist", accent).clicked() {
                     reqs.push(UiRequest::PlayUri(detail.artist.uri.clone()));
                 }
@@ -788,7 +818,7 @@ fn hero_header(
 }
 
 fn loading_row(ui: &mut Ui, msg: &str, accent: Color32) {
-    ui.horizontal(|ui| {
+    widgets::row_centered(ui, 24.0, |ui| {
         let r = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover()).0;
         widgets::paint_loader(ui, r.center(), 8.0, accent);
         ui.add_space(6.0);

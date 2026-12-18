@@ -909,6 +909,8 @@ impl SpotifyApiClient {
             }
             if let Some(payload) = body {
                 req = req.json(payload);
+            } else if matches!(method, Method::POST | Method::PUT) {
+                req = req.header(reqwest::header::CONTENT_LENGTH, 0);
             }
             let resp = req
                 .send()

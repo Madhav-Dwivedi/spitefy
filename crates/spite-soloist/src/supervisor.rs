@@ -19,8 +19,8 @@ use crate::install::{
     save_api_key_sync, vault_blocking,
 };
 use crate::process::{
-    SoloistJob, cleanup_stale_soloist_sync, configure_hidden, stderr_has_api_key_error,
-    stderr_has_lock_conflict, summarize_stderr,
+    SoloistJob, cleanup_stale_soloist_sync, configure_hidden, send_graceful_stop,
+    stderr_has_api_key_error, stderr_has_lock_conflict, summarize_stderr,
 };
 use crate::protocol::{
     DEFAULT_DEVICE_NAME, SoloistCommand, SoloistEvent, encode_commands, parse_event,
@@ -330,6 +330,34 @@ impl SoloistManager {
 
     pub fn session_id(&self) -> u64 {
         self.control.lock().session_id
+    }
+
+    pub fn device_id(&self) -> Option<String> {
+        std::fs::read_to_string(self.paths.data_dir.join(".device_id"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub async fn activate_and_wait(&self, timeout: Duration) -> Result<bool, SoloistError> {
+        if self.status().is_active {
+            return Ok(true);
+        }
+        let mut status_rx = self.subscribe_status();
+        self.send_command(SoloistCommand::Activate).await?;
+        let activated = tokio::time::timeout(timeout, async {
+            loop {
+                if status_rx.borrow_and_update().is_active {
+                    return true;
+                }
+                if status_rx.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        Ok(activated)
     }
 
     /// Probes version and checks the OS credential vault asynchronously so initial
@@ -707,18 +735,20 @@ impl SoloistManager {
         {
             let mut ctl = self.control.lock();
             ctl.closed = true;
-            self.request_stop(&mut ctl);
+            self.request_stop_graceful(&mut ctl);
         }
         let mut task = self.supervisor_task.lock().await;
         if let Some(handle) = task.take() {
             let _ = handle.await;
+        } else {
+            self.kill_child().await;
         }
     }
 
     pub fn shutdown_sync(&self) {
         let mut ctl = self.control.lock();
         ctl.closed = true;
-        self.request_stop(&mut ctl);
+        self.request_stop_immediate(&mut ctl);
         let _ = std::fs::remove_file(self.paths.ws_addr_path());
         let _ = std::fs::remove_file(self.paths.ws_port_path());
         let _ = std::fs::remove_file(self.paths.pid_path());
@@ -735,7 +765,14 @@ impl SoloistManager {
             .is_some()
     }
 
-    fn request_stop(&self, ctl: &mut ControlState) {
+    fn request_stop_graceful(&self, ctl: &mut ControlState) {
+        if let Some(tx) = &ctl.stop_tx {
+            tx.send_replace(true);
+        }
+        self.end_session(ctl);
+    }
+
+    fn request_stop_immediate(&self, ctl: &mut ControlState) {
         if let Some(tx) = &ctl.stop_tx {
             tx.send_replace(true);
         }
@@ -764,10 +801,12 @@ impl SoloistManager {
     }
 
     async fn stop_locked(&self) {
-        self.request_stop(&mut self.control.lock());
+        self.request_stop_graceful(&mut self.control.lock());
         let mut task = self.supervisor_task.lock().await;
         if let Some(handle) = task.take() {
             let _ = handle.await;
+        } else {
+            self.kill_child().await;
         }
         let _install = self.binary_install.lock().await;
     }
@@ -1176,17 +1215,26 @@ impl SoloistManager {
     async fn kill_child(&self) {
         let (job, child) = {
             let mut ctl = self.control.lock();
-            let job = ctl.job.take();
-            if let Some(ref j) = job {
-                j.terminate();
-            }
-            if let Some(proc) = ctl.child.as_mut() {
-                let _ = proc.start_kill();
-            }
-            (job, ctl.child.take())
+            (ctl.job.take(), ctl.child.take())
         };
         if let Some(mut proc) = child {
-            let _ = proc.wait().await;
+            let signaled = proc.id().is_some_and(send_graceful_stop);
+            let exited_gracefully = if signaled {
+                tokio::time::timeout(Duration::from_millis(2500), proc.wait())
+                    .await
+                    .is_ok_and(|res| res.is_ok())
+            } else {
+                false
+            };
+            if !exited_gracefully {
+                if let Some(ref j) = job {
+                    j.terminate();
+                }
+                let _ = proc.start_kill();
+                let _ = proc.wait().await;
+            }
+        } else if let Some(ref j) = job {
+            j.terminate();
         }
         drop(job);
         let _ = tokio::fs::remove_file(self.paths.ws_addr_path()).await;

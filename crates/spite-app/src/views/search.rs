@@ -1,6 +1,6 @@
 //! Search results view with borderless Songs list and Artists/Albums/Playlists shelves.
 
-use egui::{Color32, TextEdit, Ui, vec2};
+use egui::{Color32, Ui, vec2};
 
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
@@ -19,11 +19,13 @@ pub fn draw(
     ui.label(fonts::rich_bold("Search", 26.0, theme::text()));
     ui.add_space(10.0);
 
-    ui.horizontal(|ui| {
-        let edit = ui.add(
-            TextEdit::singleline(&mut state.search_input)
-                .desired_width(400.0)
-                .hint_text("Search tracks, albums, artists, or playlists…"),
+    widgets::row_wrapped_centered(ui, 36.0, |ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        let edit = widgets::text_input(
+            ui,
+            &mut state.search_input,
+            400.0,
+            "Search tracks, albums, artists, or playlists…",
         );
         let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if (widgets::primary_btn(ui, "Search", accent).clicked() || enter)
@@ -35,7 +37,7 @@ pub fn draw(
             reqs.push(UiRequest::Search(q));
         }
         if state.loading_search {
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             let r = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover()).0;
             widgets::paint_loader(ui, r.center(), 7.0, accent);
             ui.label(fonts::rich_regular("Searching…", 13.0, theme::text_dim()));

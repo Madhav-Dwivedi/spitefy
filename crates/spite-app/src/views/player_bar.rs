@@ -170,8 +170,8 @@ pub fn draw(
     if ch.progress_at == ProgressAt::Top {
         let inset = if floating { ch.progress_inset.max(12.0) } else { 0.0 };
         let scrub_rect = Rect::from_min_size(
-            pos2(bar_rect.left() + inset, bar_rect.top() - 6.0),
-            vec2((bar_rect.width() - inset * 2.0).max(40.0), 14.0),
+            pos2(bar_rect.left() + inset, bar_rect.top() - 7.0),
+            vec2((bar_rect.width() - inset * 2.0).max(40.0), 16.0),
         );
         let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(scrub_rect));
         let scrub = widgets::scrubber(
@@ -194,8 +194,8 @@ pub fn draw(
     } else if ch.progress_at == ProgressAt::Bottom {
         let inset = if floating { ch.progress_inset.max(14.0) } else { 12.0 };
         let scrub_rect = Rect::from_min_size(
-            pos2(bar_rect.left() + inset, bar_rect.bottom() - 11.0),
-            vec2((bar_rect.width() - inset * 2.0).max(40.0), 12.0),
+            pos2(bar_rect.left() + inset, bar_rect.bottom() - 14.0),
+            vec2((bar_rect.width() - inset * 2.0).max(40.0), 16.0),
         );
         let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(scrub_rect));
         let scrub = widgets::scrubber(
@@ -215,12 +215,12 @@ pub fn draw(
         if let Some(seek_to) = scrub.committed {
             reqs.push(UiRequest::Seek(seek_to));
         }
-        content_rect = content_rect.with_max_y(bar_rect.bottom() - 10.0);
+        content_rect = content_rect.with_max_y(bar_rect.bottom() - 12.0);
     }
 
     let total_w = content_rect.width().max(320.0);
     let show_vol = !ch.hide_volume && total_w >= 760.0;
-    let base_right_w: f32 = if show_vol { 276.0 } else { 166.0 };
+    let base_right_w: f32 = if show_vol { 286.0 } else { 172.0 };
     let allow_time = total_w >= 960.0;
 
     match ch.bar_layout {
@@ -281,6 +281,7 @@ pub fn draw(
                 pos_ms,
                 duration_ms,
                 mid_rect.width(),
+                mid_rect.height(),
                 ch,
                 prog_track_col,
                 prog_fill_col,
@@ -306,7 +307,7 @@ pub fn draw(
             );
         }
         BarLayout::SongMiddle => {
-            let left_w = 204.0_f32.min(total_w * 0.28);
+            let left_w = 218.0_f32.min(total_w * 0.30);
             let show_time = allow_time && total_w >= 980.0;
             let right_w = (base_right_w + if show_time { 94.0 } else { 0.0 }).min(total_w * 0.42);
             let left_rect = Rect::from_min_max(
@@ -317,9 +318,15 @@ pub fn draw(
                 pos2(content_rect.right() - right_w, content_rect.top()),
                 content_rect.max,
             );
+            let min_mid_x0 = left_rect.right() + 12.0;
+            let max_mid_x1 = (right_rect.left() - 12.0).max(min_mid_x0 + 120.0);
+            let avail_mid_w = (max_mid_x1 - min_mid_x0).max(120.0);
+            let pill_w = avail_mid_w.min(360.0);
+            let ideal_x0 = content_rect.center().x - pill_w * 0.5;
+            let mid_x0 = ideal_x0.clamp(min_mid_x0, (max_mid_x1 - pill_w).max(min_mid_x0));
             let mid_rect = Rect::from_min_max(
-                pos2((left_rect.right() + 12.0).min(right_rect.left() - 80.0), content_rect.top()),
-                pos2((right_rect.left() - 12.0).max(left_rect.right() + 12.0), content_rect.bottom()),
+                pos2(mid_x0, content_rect.top()),
+                pos2(mid_x0 + pill_w, content_rect.bottom()),
             );
 
             let mut left_ui = ui.new_child(
@@ -330,13 +337,19 @@ pub fn draw(
             left_ui.set_clip_rect(ui.clip_rect().intersect(left_rect));
             draw_transport_buttons(&mut left_ui, state, accent, is_playing, ch, reqs);
 
+            ui.painter().rect_filled(
+                mid_rect.shrink2(vec2(0.0, 4.0)),
+                CornerRadius::same(10),
+                theme::glass(0.06),
+            );
+            let track_inner = mid_rect.shrink2(vec2(10.0, 0.0));
             let mut mid_ui = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(mid_rect)
+                    .max_rect(track_inner)
                     .layout(Layout::left_to_right(Align::Center)),
             );
-            mid_ui.set_clip_rect(ui.clip_rect().intersect(mid_rect));
-            draw_track_block(&mut mid_ui, state, covers, accent, mid_rect.width(), reqs);
+            mid_ui.set_clip_rect(ui.clip_rect().intersect(track_inner));
+            draw_track_block(&mut mid_ui, state, covers, accent, track_inner.width(), reqs);
 
             let mut right_ui = ui.new_child(
                 egui::UiBuilder::new()
@@ -422,9 +435,9 @@ fn draw_track_block(
     }
 
     ui.add_space(10.0);
-    let heart_w = if track.id.is_empty() { 0.0 } else { 36.0 };
-    let info_w = (max_w - thumb_sz - 14.0 - heart_w).max(56.0);
-    let (info_rect, _) = ui.allocate_exact_size(vec2(info_w, 44.0), Sense::hover());
+    let heart_w = if track.id.is_empty() { 0.0 } else { 38.0 };
+    let info_w = (max_w - thumb_sz - 28.0 - heart_w).max(56.0);
+    let (info_rect, _) = ui.allocate_exact_size(vec2(info_w, thumb_sz), Sense::hover());
     let mut info_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(info_rect)
@@ -436,8 +449,14 @@ fn draw_track_block(
     let title_font = fonts::weighted(ch.bar_title_weight, ch.bar_title_px);
     let title_galley =
         widgets::truncate_to_width(info_ui.painter(), &track.name, title_font, theme::text(), info_w);
+    let title_h = title_galley.size().y.max(18.0);
+    let est_byline_h = ch.bar_byline_px * 1.25 + 2.0;
+    let pad_y = ((thumb_sz - (title_h + 2.0 + est_byline_h)) * 0.5).max(0.0);
+    if pad_y > 0.5 {
+        info_ui.add_space(pad_y);
+    }
     let (t_rect, title_resp) =
-        info_ui.allocate_exact_size(vec2(title_galley.size().x.min(info_w), title_galley.size().y.max(18.0)), Sense::click());
+        info_ui.allocate_exact_size(vec2(title_galley.size().x.min(info_w), title_h), Sense::click());
     if info_ui.is_rect_visible(t_rect) {
         info_ui.painter().galley(t_rect.min, title_galley, theme::text());
     }
@@ -511,22 +530,53 @@ fn draw_transport_center(
     pos_ms: u32,
     duration_ms: u32,
     mid_w: f32,
+    mid_h: f32,
     ch: &preset::Chrome,
     prog_track: Color32,
     prog_fill: Color32,
     thumb_px: f32,
     reqs: &mut Vec<UiRequest>,
 ) {
+    let play_sz = (38.0 * ch.play_scale).clamp(34.0, 48.0);
+    let total_content_h = if ch.progress_at == ProgressAt::AboveTransport {
+        18.0 + 2.0 + play_sz
+    } else {
+        play_sz
+    };
+    let top_pad = ((mid_h - total_content_h) * 0.5).max(0.0);
+    if top_pad > 0.5 {
+        ui.add_space(top_pad);
+    }
+
     if ch.progress_at == ProgressAt::AboveTransport {
         let scrub_w = (mid_w * ch.progress_width_frac.unwrap_or(0.88)).clamp(160.0, 560.0);
-        ui.horizontal(|ui| {
-            ui.label(fonts::rich_mono(theme::format_ms(pos_ms), 11.0, theme::text_faint()));
+        let pos_text = theme::format_ms(pos_ms);
+        let dur_text = theme::format_ms(duration_ms);
+        let pos_w = ui
+            .painter()
+            .layout_no_wrap(pos_text.clone(), fonts::mono(11.0), theme::text_faint())
+            .size()
+            .x;
+        let dur_w = ui
+            .painter()
+            .layout_no_wrap(dur_text.clone(), fonts::mono(11.0), theme::text_faint())
+            .size()
+            .x;
+        let bar_w = (scrub_w - pos_w - dur_w - 18.0).max(80.0);
+        let row_w = pos_w + dur_w + bar_w + 16.0;
+        let side_pad = ((mid_w - row_w) * 0.5).max(0.0);
+        widgets::row_centered(ui, 18.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if side_pad > 0.5 {
+                ui.add_space(side_pad - 8.0);
+            }
+            ui.label(fonts::rich_mono(pos_text, 11.0, theme::text_faint()));
             let scrub = widgets::scrubber(
                 ui,
                 "bar_scrub_mid",
                 pos_ms,
                 duration_ms.max(1),
-                (scrub_w - 86.0).max(80.0),
+                bar_w,
                 ch.progress_px.max(3.0),
                 prog_track,
                 prog_fill,
@@ -538,11 +588,7 @@ fn draw_transport_center(
             if let Some(seek_to) = scrub.committed {
                 reqs.push(UiRequest::Seek(seek_to));
             }
-            ui.label(fonts::rich_mono(
-                theme::format_ms(duration_ms),
-                11.0,
-                theme::text_faint(),
-            ));
+            ui.label(fonts::rich_mono(dur_text, 11.0, theme::text_faint()));
         });
         ui.add_space(2.0);
     }
@@ -558,15 +604,24 @@ fn draw_transport_buttons(
     ch: &preset::Chrome,
     reqs: &mut Vec<UiRequest>,
 ) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0 * ch.transport_gap.clamp(0.7, 1.5);
+    let play_sz = (38.0 * ch.play_scale).clamp(34.0, 48.0);
+    let gap = 6.0 * ch.transport_gap.clamp(0.7, 1.5);
+    let cluster_w = 30.0 + 32.0 + play_sz + 32.0 + 30.0 + gap * 4.0;
+    let center_pad = ((ui.available_width() - cluster_w) * 0.5).max(0.0);
+    let accent_fg = theme::accent_fg(accent);
+
+    widgets::row_centered(ui, play_sz, |ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        if center_pad > 0.5 {
+            ui.add_space(center_pad - gap);
+        }
         let shuf = state.app.playback.shuffle;
         if widgets::ghost_icon_btn_colored(
             ui,
             icon::SHUFFLE,
             16.0,
             30.0,
-            if shuf { accent } else { theme::text_dim() },
+            if shuf { accent_fg } else { theme::text_dim() },
             theme::text(),
             "Shuffle",
         )
@@ -580,7 +635,6 @@ fn draw_transport_buttons(
         }
 
         // Play/Pause primary control styled by PlayButton variant
-        let play_sz = (38.0 * ch.play_scale).clamp(34.0, 48.0);
         let (play_rect, play_resp) = ui.allocate_exact_size(vec2(play_sz, play_sz), Sense::click());
         let ph = theme::anim_bool(ui.ctx(), play_resp.id.with("h"), play_resp.hovered(), 0.1);
         if ui.is_rect_visible(play_rect) {
@@ -630,7 +684,7 @@ fn draw_transport_buttons(
         let rep_col = if rep == RepeatMode::Off {
             theme::text_dim()
         } else {
-            accent
+            accent_fg
         };
         if widgets::ghost_icon_btn_colored(ui, rep_glyph, 16.0, 30.0, rep_col, theme::text(), "Repeat")
             .clicked()
@@ -657,14 +711,16 @@ fn draw_right_actions(
     reqs: &mut Vec<UiRequest>,
 ) {
     ui.spacing_mut().item_spacing.x = 4.0;
+    ui.spacing_mut().interact_size.y = 30.0;
+    let accent_fg = theme::accent_fg(accent);
 
     // Mini Player toggle
     if widgets::ghost_icon_btn_colored(
         ui,
-        icon::MAXIMIZE_2,
+        icon::MINIMIZE_2,
         15.0,
         30.0,
-        if state.mini_player { accent } else { theme::text_dim() },
+        if state.mini_player { accent_fg } else { theme::text_dim() },
         theme::text(),
         "Mini Player (Ctrl+M)",
     )
@@ -684,7 +740,7 @@ fn draw_right_actions(
         np_glyph,
         15.5,
         30.0,
-        if state.now_playing_open { accent } else { theme::text_dim() },
+        if state.now_playing_open { accent_fg } else { theme::text_dim() },
         theme::text(),
         if state.now_playing_open { "Exit Now Playing (Esc)" } else { "Now Playing (L)" },
     )
@@ -762,7 +818,7 @@ fn draw_right_actions(
     // Devices / Soloist button
     let dev_active = state.drawer_open && state.drawer_tab == DrawerTab::Devices;
     let route_col = if dev_active || state.app.playback.target != PlaybackTarget::None {
-        accent
+        accent_fg
     } else {
         theme::text_dim()
     };
@@ -793,7 +849,7 @@ fn draw_right_actions(
         icon::MIC_VOCAL,
         15.5,
         30.0,
-        if lyr_active { accent } else { theme::text_dim() },
+        if lyr_active { accent_fg } else { theme::text_dim() },
         theme::text(),
         "Lyrics drawer",
     )
@@ -814,7 +870,7 @@ fn draw_right_actions(
         icon::LIST_MUSIC,
         16.0,
         30.0,
-        if q_active { accent } else { theme::text_dim() },
+        if q_active { accent_fg } else { theme::text_dim() },
         theme::text(),
         "Queue",
     )
@@ -847,14 +903,20 @@ fn draw_right_actions(
 fn paint_hover_time_tip(ui: &Ui, scrub: &widgets::ScrubberResult) {
     if let (Some(ms), Some(hx)) = (scrub.hover_ms, scrub.hover_x) {
         let label = theme::format_ms(ms);
-        let tip_rect = Rect::from_center_size(
-            pos2(hx.clamp(scrub.rect.left() + 24.0, scrub.rect.right() - 24.0), scrub.rect.top() - 16.0),
-            vec2(46.0, 20.0),
-        );
         let p = ui.ctx().layer_painter(egui::LayerId::new(
             egui::Order::Tooltip,
             egui::Id::unique("player_bar_scrub_tip"),
         ));
+        let galley = p.layout_no_wrap(label, fonts::mono(11.0), theme::text());
+        let tip_w = (galley.size().x + 14.0).max(46.0);
+        let half_w = tip_w * 0.5 + 2.0;
+        let tip_rect = Rect::from_center_size(
+            pos2(
+                hx.clamp(scrub.rect.left() + half_w, scrub.rect.right() - half_w),
+                scrub.rect.top() - 16.0,
+            ),
+            vec2(tip_w, 20.0),
+        );
         p.rect_filled(tip_rect, CornerRadius::same(6), theme::menu_fill_solid());
         p.rect_stroke(
             tip_rect,
@@ -862,13 +924,7 @@ fn paint_hover_time_tip(ui: &Ui, scrub: &widgets::ScrubberResult) {
             Stroke::new(1.0, theme::glass(0.14)),
             StrokeKind::Inside,
         );
-        p.text(
-            tip_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            fonts::mono(11.0),
-            theme::text(),
-        );
+        p.galley(tip_rect.center() - galley.size() * 0.5, galley, theme::text());
     }
 }
 

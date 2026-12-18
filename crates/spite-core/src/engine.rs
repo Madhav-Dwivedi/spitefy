@@ -7,7 +7,10 @@ use spite_api::{
     TimeRange,
 };
 use spite_discovery::{DiscoveryEngine, DiscoveryError};
-use spite_soloist::{RepeatMode, SoloistConfig, SoloistError, SoloistEvent, SoloistManager};
+use spite_soloist::{
+    RepeatMode, SoloistCommand, SoloistConfig, SoloistError, SoloistEvent, SoloistManager,
+    SoloistState,
+};
 use spite_store::{AppPaths, AppSettings, Store, StoreError};
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
@@ -15,7 +18,7 @@ use tokio::task::JoinHandle;
 
 use crate::model::{
     AlbumSummary, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HomeDashboard,
-    PlaybackSnapshot, PlaylistSummary, SearchBundle, TrackRef,
+    PlaybackSnapshot, PlaybackStatus, PlaylistSummary, SearchBundle, TrackRef,
 };
 use crate::playback::{LocalPlaybackBackend, PlaybackController, PlaybackError};
 
@@ -727,8 +730,10 @@ impl AppEngine {
 
     pub async fn transfer_device(&self, device_id: &str, play: bool) -> Result<(), AppError> {
         self.api.transfer_playback(device_id, play).await?;
+        let is_soloist = self.soloist.device_id().as_deref() == Some(device_id);
+        self.playback.set_explicit_remote_device(!is_soloist);
         self.playback
-            .set_preferred_remote_device(Some(device_id.to_owned()));
+            .set_preferred_remote_device((!is_soloist).then(|| device_id.to_owned()));
         let _ = self.playback.refresh_connect_state().await;
         Ok(())
     }
@@ -771,8 +776,22 @@ impl AppEngine {
             let engine = Arc::clone(self);
             let mut rx = self.soloist.subscribe_status();
             handles.push(tokio::spawn(async move {
+                let mut auto_activated_session: Option<u64> = None;
                 while rx.changed().await.is_ok() {
                     let status = rx.borrow().clone();
+                    if status.state == SoloistState::Ready && status.logged_in && !status.is_active {
+                        let sid = engine.soloist.session_id();
+                        if Some(sid) != auto_activated_session
+                            && !engine.playback.is_explicit_remote()
+                            && engine.playback.snapshot().status != PlaybackStatus::Playing
+                        {
+                            auto_activated_session = Some(sid);
+                            let soloist = Arc::clone(&engine.soloist);
+                            tokio::spawn(async move {
+                                let _ = soloist.send_command(SoloistCommand::Activate).await;
+                            });
+                        }
+                    }
                     let _ = engine.events_tx.send(AppEvent::SoloistUpdated(status));
                     engine.sync_state();
                 }

@@ -2,15 +2,57 @@ use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 pub(crate) fn configure_hidden(cmd: &mut tokio::process::Command) {
     #[cfg(windows)]
     {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     #[cfg(not(windows))]
     {
         let _ = cmd;
+    }
+}
+
+pub(crate) fn send_graceful_stop(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Console::{
+            AttachConsole, CTRL_BREAK_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
+            GetConsoleWindow, SetConsoleCtrlHandler,
+        };
+        use windows::core::BOOL;
+
+        unsafe extern "system" fn ignore_ctrl(ctrl_type: u32) -> BOOL {
+            BOOL::from(ctrl_type == CTRL_BREAK_EVENT)
+        }
+
+        unsafe {
+            // If running as a console-less GUI process, temporarily attach to
+            // Soloist's hidden console so CTRL_BREAK_EVENT reaches its process
+            // group; if already attached to a developer terminal, don't detach.
+            let has_console = !GetConsoleWindow().is_invalid();
+            let attached_child = !has_console && AttachConsole(pid).is_ok();
+            let handler_installed = SetConsoleCtrlHandler(Some(ignore_ctrl), true).is_ok();
+            let sent = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid).is_ok();
+            if handler_installed {
+                let _ = SetConsoleCtrlHandler(Some(ignore_ctrl), false);
+            }
+            if attached_child {
+                let _ = FreeConsole();
+            }
+            sent
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
     }
 }
 

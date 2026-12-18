@@ -115,6 +115,8 @@ pub mod icon {
     pub const PIN: char = '\u{e259}';
     pub const PIN_OFF: char = '\u{e2b6}';
     pub const MAXIMIZE_2: char = '\u{e113}';
+    pub const MINIMIZE_2: char = '\u{e11b}';
+    pub const PICTURE_IN_PICTURE_2: char = '\u{e3af}';
     pub const PLUS: char = '\u{e13d}';
 }
 
@@ -368,6 +370,7 @@ pub fn rich_bold(text: impl Into<String>, size: f32, color: Color32) -> RichText
     RichText::new(text).font(bold(size)).color(color)
 }
 
+#[allow(dead_code)]
 pub fn rich_weighted(
     text: impl Into<String>,
     w: Weight,

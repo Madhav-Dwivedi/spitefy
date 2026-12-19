@@ -24,14 +24,18 @@ When building or modifying Spotify Web API integration in `spitefy`:
 - **403 Diagnostics:** Surface actionable reasons to the user (user not on Dashboard User Management allowlist, app owner lacks Spotify Premium, missing OAuth scope, or Spotify Premium required for playback control).
 - **Developer Terms & Attribution:**
   - Cache Spotify content in `spite-store` only as strictly necessary for local responsiveness/offline resilience, and **never** use Spotify data or metadata to train or feed any ML or AI model (`https://developer.spotify.com/terms`).
-  - Attribute Spotify content with the official Spotify logo per the Design Guidelines (`https://developer.spotify.com/documentation/design`) across Phase 2/3 UI surfaces.
+  - Attribute Spotify content with the official Spotify logo per the Design Guidelines (`https://developer.spotify.com/documentation/design`) across UI surfaces.
 
 ## Workspace Notes
 - **Shell:** Windows PowerShell 5.1 (`;` command separator + `$LASTEXITCODE` checks; avoid `&&`/`||`).
 - **Workspace Crates:**
   - `crates/spite-soloist` — Spotify Soloist companion download, keyring key, Windows Job Object supervisor, typed WS client.
   - `crates/spite-api` — PKCE OAuth + Personal-tier OpenAPI REST client + models.
-  - `crates/spite-store` — WAL SQLite (`spite_v2.db`) + atomic JSON settings (`settings_v2.json`).
-  - `crates/spite-discovery` — Followed-Artist Release Radar + public ListenBrainz fallback feeds + cached URI resolution.
-  - `crates/spite-core` — UI-agnostic `AppEngine`, `PlaybackController`, domain models, and Phase 4 `LocalPlaybackBackend` seam.
-  - `crates/spite-cli` — Headless verification & smoke-test CLI.
+  - `crates/spite-store` — WAL SQLite (`spite_v2.db`, playlist folders, cache/history) + atomic JSON settings (`settings_v2.json`) + `logs_dir`.
+  - `crates/spite-discovery` — Release Radar, Fresh Releases, Song/Artist Radio Studio, Made For You mixes, and cached URI resolution.
+  - `crates/spite-lyrics` — LRC/enhanced-LRC/TTML parsers, LRCLib + NetEase fetchers, and cached per-track timing offsets.
+  - `crates/spite-audio` — Recursive local audio scanner (`lofty`) and playback sink (`rodio`/`symphonia`) for local files.
+  - `crates/spite-core` — UI-agnostic `AppEngine`, `PlaybackController`, `JamCoordinator`, Autoplay, ListenBrainz/Last.fm scrobbler, and Discord IPC.
+  - `crates/spite-cli` — Headless verification and smoke-test CLI.
+  - `crates/spite-app` — Native `egui`/`eframe` desktop GUI (OpenGL + `wgpu` Kawarp shaders, 31 presets, Windows SMTC, system tray, single-instance IPC, crash logger).
+- **Architecture Guide:** See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for crate boundaries, SQLite schema, and QA harness details.

@@ -1,0 +1,70 @@
+# spitefy Architecture and Maintainer Guide
+
+This document captures the codebase boundaries, runtime model, storage schema, Windows integrations, and visual QA workflow for ongoing development.
+
+## 1. Crate Boundaries and Dependency Flow
+
+```text
+spite-app (egui/eframe UI, OpenGL + wgpu shaders, Win32 Tray/SMTC/IPC, crash logger)
+  |
+  v  UiRequest / UiResponse channel (bridge.rs -> Tokio runtime)
+spite-core (AppEngine, PlaybackController, JamCoordinator, Autoplay, Scrobbler, DiscordRpc)
+  |
+  +--> spite-api        Personal-tier Spotify OpenAPI client + PKCE OAuth (127.0.0.1:5589)
+  +--> spite-soloist    Spotify Soloist downloader/updater, Job Object supervisor, WS client
+  +--> spite-store      WAL SQLite (spite_v2.db) + atomic settings (settings_v2.json)
+  +--> spite-discovery  Radio Studio, Fresh Releases, Release Radar, Made For You mixes
+  +--> spite-lyrics     LRC/TTML parsing, LRCLib + NetEase fetchers, offset persistence
+  +--> spite-audio      Local directory scanner (lofty) + audio sink (rodio/symphonia)
+```
+
+Architectural rules:
+
+- `spite-app` must not depend directly on `spite-audio`; all local scanning and audio playback routing lives inside `spite-core`.
+- `spite-cli` exercises `spite-core` without UI dependencies so backend changes can be verified headlessly.
+- Spotify endpoints, parameters, scopes, and payload limits must match the Personal-tier OpenAPI specification (`https://developer.spotify.com/reference/web-api/open-api-schema-personal.yaml`).
+
+## 2. Async Bridge and Playback Routing
+
+- **UI <-> Engine separation (`crates/spite-app/src/bridge.rs`):** The `eframe` render thread never blocks on network I/O or mutexes held across awaits. All actions are dispatched via an `mpsc` `UiRequest` channel into a background multi-threaded Tokio worker and returned via `UiResponse` events that trigger `ctx.request_repaint()`.
+- **Playback serialization (`crates/spite-core/src/playback.rs`):** Mutating playback commands acquire `cmd_lock` in order and select one active backend:
+  - **Local Audio (`spite-audio`):** Activated for `spite:local:` URIs and local play queues (`LocalPlaybackBackend`), advancing sequentially on track completion.
+  - **Spotify Soloist (`spite-soloist`):** Managed child process attached to a Windows `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` handle so Soloist terminates automatically if `spitefy` exits or crashes.
+  - **Spotify Connect (`spite-api`):** Used when another Connect device is active or explicitly targeted, avoiding Soloist hijacking during passive Connect / Jam observation.
+- **In-album playback:** `play_context_with_fallback_uris` sends `PUT /me/player/play` with `context_uri` + `offset.uri`, retries without `device_id` on transient `404` responses, and falls back to the remaining album track URI list rather than a single track so album order and in-album shuffle remain intact.
+- **Jam Companion (`crates/spite-core/src/jam.rs`):** Infers `JamRole` (`None`, `HostOutput`, `Participant`) from Connect state, suppresses Autoplay cleanly (`AutoplayStatus::JamPaused`) without clobbering Sleep Timer suppression, enforces Connect `disallows` only for participants, and validates Jam invite URLs (`https://spotify.link`, `open.spotify.com`, `play.spotify.com`).
+
+## 3. Storage, SQLite Schema, and Migration
+
+- **Directory discovery (`crates/spite-store/src/paths.rs`):** Resolves OS locations under `spitefy` and performs a one-time, non-destructive migration from legacy `spite-fy` folders without overwriting existing files.
+- **Settings (`settings_v2.json`):** Serialized atomically via unique temporary files, `sync_all()`, and bounded rename retries so interrupted writes cannot corrupt settings. All fields use `#[serde(default)]` for forward compatibility.
+- **SQLite (`spite_v2.db`):** Configured with `WAL` mode and `PRAGMA busy_timeout = 5000`. Tables:
+  - `api_cache` (TTL-backed Web API response cache + ETag support)
+  - `playlist_snapshots` and `playlist_tracks` (offline library snapshots + unshuffled context queue lookahead)
+  - `play_history` (pruned to 5000 rows on boot; drives `Daylist` time-of-day buckets and Recently Played Playlists)
+  - `artist_releases` (Release Radar cache)
+  - `discovery_uri_map` (positive and negative ListenBrainz/Last.fm -> Spotify URI cache)
+  - `discovery_blocklist` (`"Don't Recommend"` tracks and artists)
+  - `playlist_folders` and `playlist_folder_items` (local sidebar folders + Spotify desktop folder JSON import)
+- **OS Credential Store (`keyring`):** Stores Spotify OAuth refresh token bundle, Soloist API key, ListenBrainz user token, Last.fm shared secret, and Last.fm session key. Never duplicate secrets into `settings_v2.json` or logs.
+
+## 4. Renderer, Shaders, and Windows Integrations
+
+- **Dual Renderer (`crates/spite-app/src/renderer.rs`, `shader.rs`):** Defaults to `OpenGL` (`glow`) for Windows 11 DWM Mica / Mica Alt / Acrylic window backdrop compatibility (`win_backdrop.rs`). Supports opt-in `wgpu` (used automatically in headless/RDP verification via `SPITE_RENDERER=wgpu`), and automatically retries once with `--renderer-retry` on the alternate backend if startup fails.
+- **Single-Instance & Deep Links (`crates/spite-app/src/single_instance.rs`):** Acquires `Local\spitefy_v2_single_instance_mutex` and listens on `\\.\pipe\spitefy_v2_ipc` for `"SHOW"` and `"URI:spotify:..."` messages. Any `--renderer-retry` handoff explicitly drops the mutex guard before spawning the fallback process.
+- **SMTC & System Tray (`win_smtc.rs`, `win_tray.rs`):** Syncs WinRT `SystemMediaTransportControls` metadata, album art thumbnails, status, and hardware media keys, alongside a notification area icon supporting close-to-tray hide/restore and `Ctrl+Q` quit.
+- **Crash Hook (`crates/spite-app/src/crash.rs`):** Installs a panic hook and fatal startup logger targeting `<data_dir>/logs/last-crash.log` with rotation up to 10 `crash-*.log` files.
+
+## 5. Spotify Personal-Tier Constraints & Quotas
+
+- Use `https://developer.spotify.com/reference/web-api/open-api-schema-personal.yaml` as the endpoint schema reference (`items`/`item` on playlists, `/me/library` and `/me/library/contains` for library/follow mutations, `POST /me/playlists` for playlist creation, `limit <= 10` on `/search` and `/artists/{id}/albums`, `<= 50` on `/tracks`).
+- On `429`: if `error.reason == "QUOTA_EXCEEDED"`, trip `quota_blocked_until` and halt retries immediately; otherwise honor `Retry-After` up to a small bounded attempt count.
+- Never embed Client Secrets or log access/refresh tokens.
+
+## 6. Visual QA Harness (`SPITE_QA_CMDS`)
+
+`spite-app` includes an offline UI QA mode used on Windows for screenshot verification without live user interaction:
+
+- Set `SPITE_RENDERER=wgpu` (and optionally `SPITE_QA_SEED_DEMO=1` to populate deterministic mock playlists, folders, mixes, local files, lyrics, and queue state).
+- Point `SPITE_QA_CMD_FILE` at a script of newline-delimited commands (tokens such as `wait_frames:<n>`, `view:home|discover|library|search`, `library_tab:local`, `settings_tab:integrations`, `drawer:queue|devices|history`, `scroll:<px>`, `preset:<id>`, `appearance:dark|light`, `capture:<path.png>`, `close`).
+- `single_instance` and `win_tray` automatically bypass global mutexes and tray icon registration whenever `SPITE_QA_CMD_FILE` or `SPITE_QA_CMDS` is set.

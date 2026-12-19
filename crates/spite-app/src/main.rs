@@ -3,6 +3,7 @@
 mod art;
 mod bridge;
 mod covers;
+mod crash;
 mod fonts;
 mod preset;
 mod renderer;
@@ -17,21 +18,36 @@ mod win_tray;
 
 use std::cell::Cell;
 
-fn load_early_settings() -> (spite_store::AppSettings, std::path::PathBuf) {
+fn load_early_settings() -> (spite_store::AppSettings, std::path::PathBuf, std::path::PathBuf) {
     match spite_store::AppPaths::discover() {
         Ok(paths) => {
             let settings = spite_store::AppSettings::load_or_default(&paths.settings_path);
-            (settings, paths.settings_path)
+            (settings, paths.settings_path, paths.logs_dir)
         }
         Err(_) => (
             spite_store::AppSettings::default(),
             std::path::PathBuf::from("settings_v2.json"),
+            std::env::temp_dir().join("spitefy-logs"),
         ),
     }
 }
 
+fn load_window_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/spitefy-256.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    let (early_settings, settings_path, logs_dir) = load_early_settings();
+    crash::install_panic_hook(logs_dir.clone());
 
     let mut instance_guard = match single_instance::acquire_or_forward() {
         single_instance::AcquireResult::Primary(guard) => Some(guard),
@@ -43,7 +59,6 @@ fn main() -> eframe::Result<()> {
     };
     let initial_uri = single_instance::extract_spotify_uri_arg();
 
-    let (early_settings, settings_path) = load_early_settings();
     let active_renderer = renderer::init(&early_settings.renderer);
     let backdrop_active = win_backdrop::init(&early_settings.window_backdrop, active_renderer);
     log::info!(
@@ -56,6 +71,9 @@ fn main() -> eframe::Result<()> {
         .with_decorations(!views::titlebar::custom())
         .with_inner_size([1240.0, 800.0])
         .with_min_inner_size([840.0, 560.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     if backdrop_active {
         viewport = viewport.with_transparent(true);
     }
@@ -139,24 +157,24 @@ fn main() -> eframe::Result<()> {
 
     drop(instance_guard.take());
 
-    if let Err(error) = &run
-        && !started.get()
-        && renderer::retry().is_none()
-    {
-        match active_renderer {
-            renderer::Renderer::OpenGl => {
-                log::warn!("OpenGL failed to start ({error}); retrying once with wgpu");
-                if relaunch_on(renderer::Renderer::Wgpu) {
-                    return Ok(());
+    if let Err(ref error) = run {
+        if !started.get() && renderer::retry().is_none() {
+            match active_renderer {
+                renderer::Renderer::OpenGl => {
+                    log::warn!("OpenGL failed to start ({error}); retrying once with wgpu");
+                    if relaunch_on(renderer::Renderer::Wgpu) {
+                        return Ok(());
+                    }
                 }
-            }
-            renderer::Renderer::Wgpu => {
-                log::warn!("wgpu failed to start ({error}); retrying once with OpenGL");
-                if relaunch_on(renderer::Renderer::OpenGl) {
-                    return Ok(());
+                renderer::Renderer::Wgpu => {
+                    log::warn!("wgpu failed to start ({error}); retrying once with OpenGL");
+                    if relaunch_on(renderer::Renderer::OpenGl) {
+                        return Ok(());
+                    }
                 }
             }
         }
+        crash::log_fatal_error(&logs_dir, "eframe::run_native", error);
     }
 
     run

@@ -1292,6 +1292,14 @@ fn draw_data(ui: &mut Ui, state: &UiState, themes_dir: &Path) {
             12.0,
             theme::text_faint(),
         ));
+        if let Some(logs_dir) = themes_dir.parent().map(|p| p.join("logs")) {
+            ui.add_space(4.0);
+            ui.label(fonts::rich_mono(
+                format!("Crash logs directory: {}", logs_dir.display()),
+                12.0,
+                theme::text_faint(),
+            ));
+        }
         ui.add_space(16.0);
         widgets::row_centered(ui, 24.0, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;

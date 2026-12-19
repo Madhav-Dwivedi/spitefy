@@ -1,6 +1,25 @@
 fn main() {
     theme_covers();
     theme_presets();
+    #[cfg(windows)]
+    windows_resources();
+}
+
+#[cfg(windows)]
+fn windows_resources() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    println!("cargo:rerun-if-changed=assets/spitefy.ico");
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon("assets/spitefy.ico")
+        .set("ProductName", "spitefy")
+        .set("FileDescription", "spitefy - Native Desktop Spotify Client")
+        .set("LegalCopyright", "Copyright (c) 2026 Madhav Dwivedi (GPL-3.0-only)")
+        .set("OriginalFilename", "spitefy.exe")
+        .set("InternalName", "spitefy");
+    res.compile()
+        .expect("failed to compile Windows icon/version resources");
 }
 
 fn theme_presets() {

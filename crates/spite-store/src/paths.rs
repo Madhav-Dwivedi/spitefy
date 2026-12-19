@@ -8,6 +8,7 @@ pub struct AppPaths {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
+    pub logs_dir: PathBuf,
     pub soloist_root: PathBuf,
     pub db_path: PathBuf,
     pub settings_path: PathBuf,
@@ -28,6 +29,7 @@ impl AppPaths {
         let data_dir = proj.data_local_dir().to_path_buf();
         let cache_dir = proj.cache_dir().to_path_buf();
         let paths = Self {
+            logs_dir: data_dir.join("logs"),
             soloist_root: data_dir.join("soloist"),
             db_path: data_dir.join("spite_v2.db"),
             settings_path: config_dir.join("settings_v2.json"),
@@ -50,6 +52,7 @@ impl AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
+            logs_dir: root.join("data").join("logs"),
             soloist_root: root.join("data").join("soloist"),
             db_path: root.join("data").join("spite_v2.db"),
             settings_path: root.join("config").join("settings_v2.json"),
@@ -61,6 +64,7 @@ impl AppPaths {
         std::fs::create_dir_all(&self.config_dir)?;
         std::fs::create_dir_all(&self.data_dir)?;
         std::fs::create_dir_all(&self.cache_dir)?;
+        std::fs::create_dir_all(&self.logs_dir)?;
         std::fs::create_dir_all(&self.themes_dir)?;
         Ok(())
     }

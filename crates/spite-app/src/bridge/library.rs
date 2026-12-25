@@ -11,7 +11,7 @@ pub(super) async fn handle(
     mutation_lock: &TokioMutex<()>,
     req: UiRequest,
     tx: &mpsc::Sender<UiResponse>,
-) {
+) -> Option<UiRequest> {
     match req {
         UiRequest::LoadHome(top_range) => match engine.load_home(top_range).await {
             Ok(dash) => {
@@ -457,8 +457,9 @@ pub(super) async fn handle(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
-        _ => {}
+        other => return Some(other),
     }
+    None
 }
 
 pub(super) async fn check_saved_batch(

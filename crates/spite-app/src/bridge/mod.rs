@@ -178,18 +178,153 @@ pub(crate) fn is_serialized_playlist_mutation(req: &UiRequest) -> bool {
     )
 }
 
+enum RequestDomain {
+    Settings,
+    Playback,
+    Discovery,
+    Library,
+}
+
+fn classify_request(req: &UiRequest) -> RequestDomain {
+    match req {
+        UiRequest::ConfigureClientId(_)
+        | UiRequest::StartAuth(_)
+        | UiRequest::CancelAuth
+        | UiRequest::DisconnectAuth
+        | UiRequest::CompleteSetup
+        | UiRequest::SaveSoloistKey(_)
+        | UiRequest::ClearSoloistKey
+        | UiRequest::SetSoloistEnabled(_)
+        | UiRequest::RestartSoloist
+        | UiRequest::ResetSoloistSession
+        | UiRequest::ActivateSoloist
+        | UiRequest::InstallOrUpdateSoloist
+        | UiRequest::SaveCacheLimit(_)
+        | UiRequest::SaveListenBrainzUser(_)
+        | UiRequest::SaveLastFmApiKey(_)
+        | UiRequest::SetAutoplayEnabled(_)
+        | UiRequest::SetAutoplaySuppressed(_)
+        | UiRequest::SetDiscoveryPopularity(_)
+        | UiRequest::SetTheme(_)
+        | UiRequest::SetFloatingPlayerBar(_)
+        | UiRequest::SetDynamicAccent(_)
+        | UiRequest::SetSidebarCollapsed(_)
+        | UiRequest::SetAppearanceMode(_)
+        | UiRequest::SetReactToCover(_)
+        | UiRequest::SetAccentSource(_)
+        | UiRequest::SetWindowBackdrop(_)
+        | UiRequest::SetRenderer(_)
+        | UiRequest::SetPlayerBarMode(_)
+        | UiRequest::SetSidebarWidth(_)
+        | UiRequest::SetPinnedPlaylists(_)
+        | UiRequest::SetCenteredSearch(_)
+        | UiRequest::SetClassicTitlebar(_)
+        | UiRequest::SetBgSpeed(_)
+        | UiRequest::SetBgBrightness(_)
+        | UiRequest::SetCloseToTray(_)
+        | UiRequest::SetSmtcEnabled(_)
+        | UiRequest::SetDiscordRpc { .. }
+        | UiRequest::SetListenBrainzScrobble(_)
+        | UiRequest::SaveListenBrainzToken(_)
+        | UiRequest::ClearListenBrainzToken
+        | UiRequest::SetLastFmScrobble(_)
+        | UiRequest::SaveLastFmCredentials { .. }
+        | UiRequest::StartLastFmAuth
+        | UiRequest::CancelLastFmAuth
+        | UiRequest::CompleteLastFmAuth
+        | UiRequest::DisconnectLastFm => RequestDomain::Settings,
+
+        UiRequest::Play
+        | UiRequest::PlayUri(_)
+        | UiRequest::PlayUriForce(_)
+        | UiRequest::PlayContext { .. }
+        | UiRequest::PlayContextWithFallback { .. }
+        | UiRequest::PlayTrackList { .. }
+        | UiRequest::Pause
+        | UiRequest::Next
+        | UiRequest::Prev
+        | UiRequest::Seek(_)
+        | UiRequest::SetVolume(_)
+        | UiRequest::SetShuffle(_)
+        | UiRequest::SetRepeat(_)
+        | UiRequest::AddToQueue(_)
+        | UiRequest::SetJamCompanion(_)
+        | UiRequest::SetJamSafeQueue(_)
+        | UiRequest::DeactivateSoloist
+        | UiRequest::OpenJamInviteUrl(_)
+        | UiRequest::TransferDevice { .. }
+        | UiRequest::RefreshDevices
+        | UiRequest::RefreshConnectState
+        | UiRequest::ScanLocalFiles
+        | UiRequest::AddLocalMusicDir(_)
+        | UiRequest::RemoveLocalMusicDir(_)
+        | UiRequest::PlayLocalTracks { .. } => RequestDomain::Playback,
+
+        UiRequest::RefreshHomeMix
+        | UiRequest::LoadMadeForYou { .. }
+        | UiRequest::LoadDiscover { .. }
+        | UiRequest::BuildRadio { .. }
+        | UiRequest::SaveRadioAsPlaylist { .. }
+        | UiRequest::LoadListenBrainzPlaylist(_)
+        | UiRequest::LoadBlocklist
+        | UiRequest::BlockTrack { .. }
+        | UiRequest::BlockArtist(_)
+        | UiRequest::UnblockEntry { .. }
+        | UiRequest::ClearBlocklist
+        | UiRequest::OpenExternalUrl(_)
+        | UiRequest::FetchLyrics(_)
+        | UiRequest::SaveLyricsOffset { .. } => RequestDomain::Discovery,
+
+        UiRequest::LoadHome(_)
+        | UiRequest::LoadTopTracks(_)
+        | UiRequest::Search(_)
+        | UiRequest::SearchMore { .. }
+        | UiRequest::LoadLibrary
+        | UiRequest::LoadPlaylist(_)
+        | UiRequest::LoadPlaylistMore { .. }
+        | UiRequest::LoadSavedTracksMore { .. }
+        | UiRequest::LoadSavedAlbumsMore { .. }
+        | UiRequest::LoadPlaylistsMore { .. }
+        | UiRequest::LoadFollowedArtistsMore { .. }
+        | UiRequest::LoadAlbum(_)
+        | UiRequest::LoadArtist(_)
+        | UiRequest::LoadQueue
+        | UiRequest::LoadHistory
+        | UiRequest::LoadPlaylistFolders
+        | UiRequest::CreatePlaylistFolder(_)
+        | UiRequest::RenamePlaylistFolder { .. }
+        | UiRequest::SetPlaylistFolderCollapsed { .. }
+        | UiRequest::DeletePlaylistFolder(_)
+        | UiRequest::MovePlaylistToFolder { .. }
+        | UiRequest::ExportPlaylistFolders
+        | UiRequest::ImportPlaylistFolders(_)
+        | UiRequest::CreatePlaylist { .. }
+        | UiRequest::UpdatePlaylistDetails { .. }
+        | UiRequest::AddToPlaylist { .. }
+        | UiRequest::RemoveFromPlaylist { .. }
+        | UiRequest::ReorderPlaylistItems { .. }
+        | UiRequest::ToggleSaveTrack(_)
+        | UiRequest::ToggleSaveAlbum(_)
+        | UiRequest::ToggleFollowArtist(_)
+        | UiRequest::ToggleFollowPlaylist(_) => RequestDomain::Library,
+    }
+}
+
 async fn handle_request(
     engine: &Arc<AppEngine>,
     mutation_lock: &TokioMutex<()>,
     req: UiRequest,
     tx: &mpsc::Sender<UiResponse>,
 ) {
-    if let Some(req) = settings::handle(engine, mutation_lock, req, tx).await {
-        if let Some(req) = playback::handle(engine, req, tx).await {
-            if let Some(req) = discovery::handle(engine, req, tx).await {
-                library::handle(engine, mutation_lock, req, tx).await;
-            }
-        }
+    let unhandled = match classify_request(&req) {
+        RequestDomain::Settings => settings::handle(engine, mutation_lock, req, tx).await,
+        RequestDomain::Playback => playback::handle(engine, req, tx).await,
+        RequestDomain::Discovery => discovery::handle(engine, req, tx).await,
+        RequestDomain::Library => library::handle(engine, mutation_lock, req, tx).await,
+    };
+    if unhandled.is_some() {
+        log::warn!("UiRequest routed to mismatched bridge handler");
+        debug_assert!(false, "UiRequest domain mismatch");
     }
 }
 

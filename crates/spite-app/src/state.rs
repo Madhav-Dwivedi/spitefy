@@ -4,12 +4,11 @@ use egui::{Color32, Pos2, Vec2};
 use spite_api::{Album, ConnectQueue, Playlist, TimeRange};
 use spite_core::{
     AlbumSummary, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HistoryEntry, HomeDashboard,
-    LibraryOverview, PersonalMix, PlaylistSummary, SearchBundle, TrackRef,
+    LibraryOverview, Lyrics, PersonalMix, PlaylistSummary, SearchBundle, TrackRef,
 };
 use spite_discovery::{
     CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, ResolvedLbPlaylist,
 };
-use spite_lyrics::Lyrics;
 use spite_store::{BlocklistEntry, PlaylistFolder};
 
 #[derive(Clone, Debug)]

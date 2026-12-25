@@ -5,7 +5,7 @@ use std::f32::consts::PI;
 use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, CornerRadius, ScrollArea, Sense, Ui, pos2, vec2};
-use spite_lyrics::{LyricLine, Lyrics, SyncKind};
+use spite_core::{LyricLine, Lyrics, SyncKind};
 
 use crate::bridge::UiRequest;
 use crate::fonts;

@@ -1,0 +1,337 @@
+use std::sync::Arc;
+use std::sync::mpsc;
+
+use spite_core::{AppCommand, AppEngine};
+use spite_store::AppSettings;
+use tokio::sync::Mutex as TokioMutex;
+
+use super::{UiRequest, UiResponse, open_browser};
+
+async fn save_setting(
+    engine: &AppEngine,
+    mutation_lock: &TokioMutex<()>,
+    tx: &mpsc::Sender<UiResponse>,
+    mutate: impl FnOnce(&mut AppSettings),
+) {
+    let _guard = mutation_lock.lock().await;
+    if let Err(err) = engine.save_settings(mutate) {
+        let _ = tx.send(UiResponse::Error(err.to_string()));
+    }
+}
+
+pub(super) async fn handle(
+    engine: &Arc<AppEngine>,
+    mutation_lock: &TokioMutex<()>,
+    req: UiRequest,
+    tx: &mpsc::Sender<UiResponse>,
+) -> Option<UiRequest> {
+    match req {
+        UiRequest::ConfigureClientId(id) => {
+            let _guard = mutation_lock.lock().await;
+            engine.dispatch(AppCommand::ConfigureClientId(id)).await;
+        }
+        UiRequest::StartAuth => {
+            let _guard = mutation_lock.lock().await;
+            match engine.start_auth().await {
+                Ok(started) => {
+                    open_browser(&started.url);
+                    let _ = tx.send(UiResponse::AuthUrlOpened);
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::CancelAuth => {
+            let _guard = mutation_lock.lock().await;
+            engine.cancel_auth().await;
+        }
+        UiRequest::DisconnectAuth => {
+            let _guard = mutation_lock.lock().await;
+            engine.dispatch(AppCommand::DisconnectAuth).await;
+        }
+        UiRequest::CompleteSetup => {
+            let _guard = mutation_lock.lock().await;
+            match engine.save_settings(|s| s.setup_completed = true) {
+                Ok(_) => {
+                    let _ = tx.send(UiResponse::Toast("Setup complete.".to_owned()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::SaveSoloistKey(key) => {
+            let _guard = mutation_lock.lock().await;
+            match engine.save_soloist_api_key(&key).await {
+                Ok(_) => {
+                    let _ = tx.send(UiResponse::Toast("Soloist API key saved.".to_owned()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::ClearSoloistKey => {
+            let _guard = mutation_lock.lock().await;
+            engine.dispatch(AppCommand::ClearSoloistKey).await;
+        }
+        UiRequest::SetSoloistEnabled(enabled) => {
+            let _guard = mutation_lock.lock().await;
+            engine.dispatch(AppCommand::SetSoloistEnabled(enabled)).await;
+        }
+        UiRequest::RestartSoloist => engine.dispatch(AppCommand::RestartSoloist).await,
+        UiRequest::ActivateSoloist => {
+            if let Err(err) = engine.activate_soloist().await {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::InstallOrUpdateSoloist => match engine.check_soloist_update().await {
+            Ok(out) => {
+                let _ = tx.send(UiResponse::Toast(out.message));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::SaveCacheLimit(mb) => {
+            let _guard = mutation_lock.lock().await;
+            match engine.set_soloist_cache_limit_mb(mb) {
+                Ok(_) => {
+                    let _ = tx.send(UiResponse::Toast("Cache limit updated.".to_owned()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::SaveListenBrainzUser(user) => {
+            let _guard = mutation_lock.lock().await;
+            match engine.save_settings(|s| s.listenbrainz_username = user.trim().to_owned()) {
+                Ok(_) => {
+                    let _ = tx.send(UiResponse::Toast("ListenBrainz username saved.".to_owned()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::SaveLastFmApiKey(key) => {
+            let _guard = mutation_lock.lock().await;
+            let cleared = key.trim().is_empty();
+            match engine.save_lastfm_api_key(&key).await {
+                Ok(()) => {
+                    let _ = tx.send(UiResponse::Toast(if cleared {
+                        "Last.fm API key cleared.".to_owned()
+                    } else {
+                        "Last.fm API key saved.".to_owned()
+                    }));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::SetAutoplayEnabled(enabled) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_autoplay_enabled(enabled).await {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetAutoplaySuppressed(suppressed) => {
+            engine.set_autoplay_suppressed(suppressed);
+        }
+        UiRequest::SetDiscoveryPopularity(popularity) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_discovery_popularity(popularity).await {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetTheme(theme_id) => {
+            save_setting(engine, mutation_lock, tx, |s| s.theme_id = theme_id).await;
+        }
+        UiRequest::SetFloatingPlayerBar(enabled) => {
+            save_setting(engine, mutation_lock, tx, |s| {
+                s.floating_player_bar = enabled
+            })
+            .await;
+        }
+        UiRequest::SetDynamicAccent(enabled) => {
+            save_setting(engine, mutation_lock, tx, |s| s.dynamic_accent = enabled).await;
+        }
+        UiRequest::SetSidebarCollapsed(collapsed) => {
+            save_setting(engine, mutation_lock, tx, |s| {
+                s.sidebar_collapsed = collapsed
+            })
+            .await;
+        }
+        UiRequest::SetAppearanceMode(mode) => {
+            save_setting(engine, mutation_lock, tx, |s| s.appearance_mode = mode).await;
+        }
+        UiRequest::SetReactToCover(enabled) => {
+            save_setting(engine, mutation_lock, tx, |s| {
+                s.react_to_cover = enabled;
+                s.dynamic_accent = enabled;
+            })
+            .await;
+        }
+        UiRequest::SetAccentSource(src) => {
+            save_setting(engine, mutation_lock, tx, |s| s.accent_source = src).await;
+        }
+        UiRequest::SetWindowBackdrop(backdrop) => {
+            save_setting(engine, mutation_lock, tx, |s| s.window_backdrop = backdrop).await;
+        }
+        UiRequest::SetRenderer(renderer) => {
+            save_setting(engine, mutation_lock, tx, |s| s.renderer = renderer).await;
+        }
+        UiRequest::SetPlayerBarMode(mode) => {
+            save_setting(engine, mutation_lock, tx, |s| {
+                s.player_bar_mode = mode.clone();
+                s.floating_player_bar = mode == "floating";
+            })
+            .await;
+        }
+        UiRequest::SetSidebarWidth(width) => {
+            save_setting(engine, mutation_lock, tx, |s| s.sidebar_width = width).await;
+        }
+        UiRequest::SetPinnedPlaylists(pinned) => {
+            save_setting(engine, mutation_lock, tx, |s| s.pinned_playlists = pinned).await;
+        }
+        UiRequest::SetCenteredSearch(centered) => {
+            save_setting(engine, mutation_lock, tx, |s| s.centered_search = centered).await;
+        }
+        UiRequest::SetClassicTitlebar(classic) => {
+            save_setting(engine, mutation_lock, tx, |s| s.classic_titlebar = classic).await;
+        }
+        UiRequest::SetBgSpeed(speed) => {
+            save_setting(engine, mutation_lock, tx, |s| s.bg_speed = speed).await;
+        }
+        UiRequest::SetBgBrightness(brightness) => {
+            save_setting(engine, mutation_lock, tx, |s| s.bg_brightness = brightness).await;
+        }
+        UiRequest::SetCloseToTray(on) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_close_to_tray(on) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetSmtcEnabled(on) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_smtc_enabled(on) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetDiscordRpc { enabled, client_id } => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_discord_client_id(&client_id) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+                return None;
+            }
+            if let Err(err) = engine.set_discord_rpc_enabled(enabled) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            } else {
+                let _ = tx.send(UiResponse::Toast(if enabled {
+                    "Discord Rich Presence settings saved.".to_owned()
+                } else {
+                    "Discord Rich Presence disabled.".to_owned()
+                }));
+            }
+        }
+        UiRequest::SetListenBrainzScrobble(on) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_scrobble_listenbrainz(on) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SaveListenBrainzToken(token) => {
+            let _guard = mutation_lock.lock().await;
+            match engine.save_listenbrainz_token(&token).await {
+                Ok(()) => {
+                    let _ = tx.send(UiResponse::Toast(
+                        "ListenBrainz user token stored in OS credential store.".to_owned(),
+                    ));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::ClearListenBrainzToken => {
+            let _guard = mutation_lock.lock().await;
+            match engine.clear_listenbrainz_token().await {
+                Ok(()) => {
+                    let _ = tx.send(UiResponse::Toast("ListenBrainz token cleared.".to_owned()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::SetLastFmScrobble(on) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_scrobble_lastfm(on) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SaveLastFmCredentials {
+            api_key,
+            api_secret,
+        } => {
+            let _guard = mutation_lock.lock().await;
+            let trimmed_key = api_key.trim().to_owned();
+            if let Err(err) = engine.save_lastfm_api_key(&trimmed_key).await {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+                return None;
+            }
+            if !api_secret.trim().is_empty()
+                && let Err(err) = engine.save_lastfm_api_secret(&api_secret).await
+            {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+                return None;
+            }
+            let _ = tx.send(UiResponse::Toast(
+                "Saved Last.fm API credentials.".to_owned(),
+            ));
+        }
+        UiRequest::StartLastFmAuth => match engine.start_lastfm_auth().await {
+            Ok(url) => {
+                if url.starts_with("https://www.last.fm/") {
+                    open_browser(&url);
+                    let _ = tx.send(UiResponse::LastFmAuthStarted);
+                    let _ = tx.send(UiResponse::Toast(
+                        "Opened Last.fm authorization page in your browser — click Complete Authorization after approving."
+                            .to_owned(),
+                    ));
+                } else {
+                    let _ = tx.send(UiResponse::Error(
+                        "Unexpected Last.fm authorization URL scheme.".to_owned(),
+                    ));
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::CompleteLastFmAuth => match engine.complete_lastfm_auth().await {
+            Ok(user) => {
+                let _ = tx.send(UiResponse::LastFmAuthCompleted);
+                let _ = tx.send(UiResponse::Toast(format!(
+                    "Connected Last.fm scrobbling as {user}."
+                )));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::DisconnectLastFm => match engine.disconnect_lastfm().await {
+            Ok(()) => {
+                let _ = tx.send(UiResponse::Toast("Disconnected Last.fm session.".to_owned()));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        other => return Some(other),
+    }
+    None
+}

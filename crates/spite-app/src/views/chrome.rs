@@ -256,7 +256,30 @@ pub(super) fn draw_top_bar(
                             .unwrap_or("Connected");
                         theme::status_pill(ui, &widgets::ellipsis(user, 18), accent);
                     } else {
-                        theme::status_pill(ui, "Signed Out", Color32::from_rgb(235, 100, 100));
+                        let (lbl, col, tip) = if state.app.auth.authorization_pending {
+                            (
+                                "Signing in…",
+                                Color32::from_rgb(240, 185, 65),
+                                "Open Setup to re-open browser or cancel sign-in",
+                            )
+                        } else {
+                            (
+                                "Signed Out",
+                                Color32::from_rgb(235, 100, 100),
+                                "Open Setup to sign in with Spotify",
+                            )
+                        };
+                        let pill_resp = theme::status_pill(ui, lbl, col)
+                            .interact(egui::Sense::click())
+                            .on_hover_text(tip);
+                        if pill_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if pill_resp.clicked() {
+                            state.settings_overlay_open = false;
+                            state.navigate(Route::Setup);
+                            route_changed = true;
+                        }
                     }
                     if state.app.soloist.state == spite_soloist::SoloistState::Ready {
                         theme::status_pill(ui, "Soloist", accent);

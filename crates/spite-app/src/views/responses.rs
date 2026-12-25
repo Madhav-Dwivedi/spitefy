@@ -93,6 +93,9 @@ impl SpiteApp {
             UiResponse::LastFmAuthStarted => {
                 self.state.lastfm_auth_pending = true;
             }
+            UiResponse::LastFmAuthCancelled => {
+                self.state.lastfm_auth_pending = false;
+            }
             UiResponse::LastFmAuthCompleted => {
                 self.state.lastfm_auth_pending = false;
             }

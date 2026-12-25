@@ -87,7 +87,10 @@ pub(super) async fn handle(
         },
         UiRequest::OpenJamInviteUrl(raw) => match spite_core::validate_jam_invite_url(&raw) {
             Ok(url) => {
-                open_browser(&url);
+                if let Err(err) = open_browser(&url) {
+                    let _ = tx.send(UiResponse::Error(err));
+                    return None;
+                }
                 if !engine.state().jam.companion_enabled {
                     engine.set_jam_companion(true);
                 }

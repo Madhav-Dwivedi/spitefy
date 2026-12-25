@@ -16,7 +16,7 @@ use spite_store::{BlocklistEntry, PlaylistFolder};
 #[allow(dead_code)]
 pub enum UiRequest {
     ConfigureClientId(String),
-    StartAuth,
+    StartAuth(Option<String>),
     CancelAuth,
     DisconnectAuth,
     CompleteSetup,
@@ -24,6 +24,7 @@ pub enum UiRequest {
     ClearSoloistKey,
     SetSoloistEnabled(bool),
     RestartSoloist,
+    ResetSoloistSession,
     ActivateSoloist,
     InstallOrUpdateSoloist,
     SaveCacheLimit(u64),
@@ -200,6 +201,7 @@ pub enum UiRequest {
         api_secret: String,
     },
     StartLastFmAuth,
+    CancelLastFmAuth,
     CompleteLastFmAuth,
     DisconnectLastFm,
 }
@@ -269,6 +271,7 @@ pub enum UiResponse {
     },
     LocalFilesLoaded(Vec<TrackRef>),
     LastFmAuthStarted,
+    LastFmAuthCancelled,
     LastFmAuthCompleted,
     Toast(String),
     Error(String),

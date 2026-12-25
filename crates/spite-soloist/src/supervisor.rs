@@ -472,11 +472,22 @@ impl SoloistManager {
             });
         }
         let current = self.status();
-        if current.enabled || !current.supported {
+        if !current.supported {
+            return current;
+        }
+        let recovering = current.enabled
+            && matches!(
+                current.state,
+                SoloistState::Error | SoloistState::SetupRequired | SoloistState::Off
+            );
+        if current.enabled && !recovering {
             return current;
         }
         let has_key = self.refresh_has_api_key().await;
         let installed = self.paths.binary.is_file();
+        if recovering && has_key {
+            self.stop_locked().await;
+        }
         let status = self.update_status(|s| {
             s.enabled = true;
             s.has_api_key = has_key;
@@ -608,15 +619,38 @@ impl SoloistManager {
         let data_dir = self.paths.data_dir.clone();
         let _ = tokio::task::spawn_blocking(move || cleanup_stale_soloist_sync(&bin, &data_dir))
             .await;
-        if self.paths.data_dir.exists() {
-            let _ = tokio::fs::remove_dir_all(&self.paths.data_dir).await;
+        if self.paths.data_dir.exists()
+            && let Err(err) = tokio::fs::remove_dir_all(&self.paths.data_dir).await
+        {
+            let msg = format!(
+                "Could not clear Soloist session data ({}): {err}",
+                self.paths.data_dir.display()
+            );
+            self.update_status(|s| {
+                s.state = SoloistState::Error;
+                s.error = msg.clone();
+            });
+            return Err(SoloistError::Failed(msg));
         }
+        let has_key = self.refresh_has_api_key().await;
+        let installed = self.paths.binary.is_file();
         self.update_status(|s| {
+            s.has_api_key = has_key;
+            s.installed = installed;
             s.logged_in = false;
             s.is_active = false;
             s.error.clear();
+            s.state = if !was_enabled {
+                SoloistState::Off
+            } else if !has_key {
+                SoloistState::SetupRequired
+            } else if installed {
+                SoloistState::Starting
+            } else {
+                SoloistState::Downloading
+            };
         });
-        if was_enabled && self.status().has_api_key {
+        if was_enabled && has_key {
             self.start_supervisor_locked().await;
         }
         Ok(self.status())
@@ -1469,5 +1503,39 @@ mod tests {
         assert_eq!(clamp_cache_size_mb(0), 0);
         assert_eq!(clamp_cache_size_mb(25), 100);
         assert_eq!(clamp_cache_size_mb(1024), 1024);
+    }
+
+    #[tokio::test]
+    async fn set_enabled_retries_when_enabled_in_error_or_setup_required() {
+        let dir = std::env::temp_dir().join(format!(
+            "spite_soloist_retry_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mgr = SoloistManager::new(SoloistConfig::new(dir.clone()));
+
+        if mgr.status().supported {
+            // Simulate an enabled manager stuck in Error without an API key.
+            mgr.update_status(|s| {
+                s.enabled = true;
+                s.state = SoloistState::Error;
+                s.error = "simulated startup failure".to_owned();
+            });
+            let after = mgr.set_enabled(true).await;
+            assert!(after.enabled);
+            assert!(after.error.is_empty());
+            assert_eq!(after.state, SoloistState::SetupRequired);
+
+            // Re-enabling again from SetupRequired must still re-probe cleanly and never hang.
+            let again = mgr.set_enabled(true).await;
+            assert!(again.enabled);
+            assert_eq!(again.state, SoloistState::SetupRequired);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

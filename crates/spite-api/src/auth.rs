@@ -413,18 +413,32 @@ impl SpotifyAuth {
     }
 
     /// Sets or clears the Spotify Developer Client ID, canceling any pending OAuth
-    /// flow cleanly and invalidating mismatched stored grants.
+    /// flow only when the ID changes or is cleared, and invalidating mismatched stored grants.
     pub async fn configure_client_id(&self, raw_client_id: &str) -> Result<AuthStatus, String> {
         let _op = self.op_lock.lock().await;
         let trimmed = raw_client_id.trim();
         let next_id = if trimmed.is_empty() {
             String::new()
         } else {
-            validate_client_id(trimmed)?
+            match validate_client_id(trimmed) {
+                Ok(id) => id,
+                Err(msg) => {
+                    let mut session = self.session.lock();
+                    session.error = Some(msg.clone());
+                    self.publish_status(&session);
+                    return Err(msg);
+                }
+            }
         };
 
-        let pending = self.take_pending_locked();
-        await_pending_close(pending).await;
+        let needs_cancel = {
+            let session = self.session.lock();
+            next_id.is_empty() || session.client_id != next_id
+        };
+        if needs_cancel {
+            let pending = self.take_pending_locked();
+            await_pending_close(pending).await;
+        }
 
         let changed_or_cleared = {
             let mut session = self.session.lock();
@@ -1027,8 +1041,11 @@ mod tests {
         );
     }
 
+    static PORT_5589_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn start_and_cancel_releases_callback_port_immediately() {
+        let _guard = PORT_5589_TEST_LOCK.lock().await;
         let auth = SpotifyAuth::new_in_memory("0123456789abcdef0123456789abcdef");
         let started = auth.start_authorization().await.unwrap();
         assert!(started.url.contains("code_challenge_method=S256"));
@@ -1040,5 +1057,30 @@ mod tests {
         // Immediately binding the same callback port must succeed with zero delay.
         let probe = TcpListener::bind("127.0.0.1:5589").await;
         assert!(probe.is_ok(), "callback port 5589 was still occupied after cancel");
+    }
+
+    #[tokio::test]
+    async fn configure_client_id_sets_error_on_invalid_and_preserves_pending_when_unchanged() {
+        let _guard = PORT_5589_TEST_LOCK.lock().await;
+        let valid_id = "0123456789abcdef0123456789abcdef";
+        let auth = SpotifyAuth::new_in_memory(valid_id);
+
+        let err = auth.configure_client_id("not-a-valid-id").await;
+        assert!(err.is_err());
+        assert!(auth.status().error.is_some());
+
+        let _started = auth.start_authorization().await.unwrap();
+        assert!(auth.status().authorization_pending);
+        assert!(auth.status().error.is_none());
+
+        // Re-configuring with the exact same valid ID must NOT cancel the pending listener.
+        let same = auth.configure_client_id(valid_id).await.unwrap();
+        assert!(same.authorization_pending);
+        assert!(TcpListener::bind("127.0.0.1:5589").await.is_err());
+
+        // Cancel cleanly releases port 5589.
+        let after_cancel = auth.cancel_authorization().await;
+        assert!(!after_cancel.authorization_pending);
+        assert!(TcpListener::bind("127.0.0.1:5589").await.is_ok());
     }
 }

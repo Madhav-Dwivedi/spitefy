@@ -68,6 +68,54 @@ impl SpiteApp {
                 "seed_demo" => {
                     self.qa.seed_demo_active = true;
                 }
+                "qa:auth_pending" => {
+                    self.state.app.auth.connected = false;
+                    self.state.app.auth.authorization_pending = true;
+                    self.state.app.auth.authorization_url = Some(
+                        "https://accounts.spotify.com/authorize?client_id=0123456789abcdef0123456789abcdef&qa=1"
+                            .to_owned(),
+                    );
+                    self.state.app.auth.error = None;
+                }
+                "qa:auth_error" => {
+                    self.state.app.auth.authorization_pending = false;
+                    self.state.app.auth.authorization_url = None;
+                    self.state.app.auth.error =
+                        Some("Spotify sign-in timed out after 5 minutes.".to_owned());
+                }
+                "qa:auth_clear" => {
+                    self.state.app.auth.authorization_pending = false;
+                    self.state.app.auth.authorization_url = None;
+                    self.state.app.auth.error = None;
+                }
+                "qa:lastfm_pending" => {
+                    self.state.lastfm_auth_pending = true;
+                    self.state.app.scrobble.lastfm_auth_pending = true;
+                    self.state.app.scrobble.lastfm_auth_url =
+                        Some("https://www.last.fm/api/auth/?qa=1".to_owned());
+                }
+                "qa:soloist_error" => {
+                    self.state.app.soloist.state = spite_soloist::SoloistState::Error;
+                    self.state.app.soloist.error = "Simulated Soloist startup failure.".to_owned();
+                }
+                "qa:soloist_pairing" => {
+                    self.state.app.soloist.state = spite_soloist::SoloistState::NeedsPairing;
+                    self.state.app.soloist.error.clear();
+                }
+                "qa:lyrics_error" => {
+                    let key = self
+                        .state
+                        .app
+                        .playback
+                        .current_track
+                        .as_ref()
+                        .map(|t| t.uri.clone())
+                        .unwrap_or_else(|| "spotify:track:qa1".to_owned());
+                    self.state.loading_lyrics.remove(&key);
+                    self.state
+                        .lyrics_cache
+                        .insert(key, Err("Simulated LRCLib timeout".to_owned()));
+                }
                 _ if token.starts_with("route:") => {
                     let arg = &token["route:".len()..];
                     self.qa.scroll_y = None;
@@ -1032,6 +1080,7 @@ impl SpiteApp {
                 lastfm_username: Some("maddy_scrobbles".to_owned()),
                 lastfm_has_api_secret: true,
                 lastfm_auth_pending: false,
+                lastfm_auth_url: None,
                 pending_retries: 0,
                 total_scrobbled: 42,
                 last_scrobbled_track: Some("Twenty One Pilots — Bandito".to_owned()),

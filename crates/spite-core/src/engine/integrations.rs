@@ -69,6 +69,12 @@ impl AppEngine {
         Ok(self.soloist.check_for_update().await?)
     }
 
+    pub async fn reset_soloist_session(&self) -> Result<SoloistStatus, AppError> {
+        let status = self.soloist.reset_session().await?;
+        self.sync_state();
+        Ok(status)
+    }
+
     pub fn set_soloist_cache_limit_mb(&self, mb: u64) -> Result<AppSettings, AppError> {
         self.soloist.set_cache_limit_mb(mb);
         self.save_settings(|s| s.soloist_cache_limit_mb = mb)
@@ -219,6 +225,11 @@ impl AppEngine {
             .map_err(AppError::Message)?;
         self.sync_state();
         Ok(url)
+    }
+
+    pub fn cancel_lastfm_auth(&self) {
+        self.scrobble.cancel_lastfm_auth();
+        self.sync_state();
     }
 
     pub async fn complete_lastfm_auth(&self) -> Result<String, AppError> {

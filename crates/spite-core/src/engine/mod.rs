@@ -316,6 +316,19 @@ impl AppEngine {
             .map_err(AppError::Message)
     }
 
+    pub async fn start_auth_with_client_id(
+        self: &Arc<Self>,
+        client_id: Option<&str>,
+    ) -> Result<AuthStart, AppError> {
+        if let Some(raw) = client_id {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                self.configure_client_id(trimmed).await?;
+            }
+        }
+        self.start_auth().await
+    }
+
     pub async fn cancel_auth(&self) {
         let _ = self.auth.cancel_authorization().await;
     }
@@ -419,6 +432,7 @@ impl AppEngine {
     }
 
     pub async fn shutdown(&self) {
+        self.auth.cancel_authorization().await;
         self.discord.trigger_shutdown();
         self.playback.stop_local_playback().await;
         tokio::time::sleep(Duration::from_millis(60)).await;

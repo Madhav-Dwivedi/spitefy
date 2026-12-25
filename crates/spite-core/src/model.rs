@@ -452,6 +452,8 @@ pub struct ScrobbleStatus {
     #[serde(default)]
     pub lastfm_auth_pending: bool,
     #[serde(default)]
+    pub lastfm_auth_url: Option<String>,
+    #[serde(default)]
     pub pending_retries: usize,
     #[serde(default)]
     pub total_scrobbled: u64,

@@ -193,21 +193,18 @@ async fn handle_request(
     }
 }
 
-pub fn open_browser(url: &str) {
+pub fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
-            .spawn();
-    }
+    let res = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
     #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(url).spawn();
-    }
+    let res = std::process::Command::new("open").arg(url).spawn();
     #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
+    let res = std::process::Command::new("xdg-open").arg(url).spawn();
+
+    res.map(|_| ())
+        .map_err(|e| format!("Could not launch system browser: {e}"))
 }
 
 pub fn read_dotenv_client_id() -> Option<String> {

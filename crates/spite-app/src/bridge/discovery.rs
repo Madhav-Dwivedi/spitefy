@@ -160,7 +160,9 @@ pub(super) async fn handle(
         },
         UiRequest::OpenExternalUrl(url) => {
             if is_allowed_spotify_web_url(&url) {
-                open_browser(&url);
+                if let Err(err) = open_browser(&url) {
+                    let _ = tx.send(UiResponse::Error(err));
+                }
             } else {
                 let _ = tx.send(UiResponse::Error(
                     "Refused to open non-Spotify external URL.".to_owned(),

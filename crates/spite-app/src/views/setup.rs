@@ -74,8 +74,10 @@ pub fn draw(
                     13.0,
                 )
                 .clicked()
+                    && let Err(err) =
+                        crate::bridge::open_browser("https://developer.spotify.com/dashboard")
                 {
-                    crate::bridge::open_browser("https://developer.spotify.com/dashboard");
+                    state.set_error(err);
                 }
                 ui.label(fonts::rich_regular(
                     ", create a Personal-tier app (requires owner Premium + Dashboard User Management allowlist), and register the exact Redirect URI below:",
@@ -160,18 +162,31 @@ pub fn draw(
                     if widgets::secondary_btn(ui, "Cancel Sign-In").clicked() {
                         reqs.push(UiRequest::CancelAuth);
                     }
-                    if let Some(ref url) = state.app.auth.authorization_url
-                        && widgets::secondary_btn(ui, "Re-open Browser").clicked()
-                    {
-                        crate::bridge::open_browser(url);
+                    if let Some(url) = state.app.auth.authorization_url.clone() {
+                        if widgets::secondary_btn(ui, "Re-open Browser").clicked()
+                            && let Err(err) = crate::bridge::open_browser(&url)
+                        {
+                            state.set_error(err);
+                        }
+                        if widgets::secondary_btn(ui, "Copy Sign-In Link").clicked() {
+                            ui.ctx().copy_text(url);
+                            state.set_toast("Copied Spotify sign-in link to clipboard.");
+                        }
                     }
                 } else if widgets::primary_btn(ui, "Sign in with Spotify", accent).clicked() {
-                    reqs.push(UiRequest::ConfigureClientId(
+                    reqs.push(UiRequest::StartAuth(Some(
                         state.setup_client_id_input.clone(),
-                    ));
-                    reqs.push(UiRequest::StartAuth);
+                    )));
                 }
             });
+            if state.app.auth.authorization_pending {
+                ui.add_space(6.0);
+                ui.label(fonts::rich_regular(
+                    "Closed the browser tab? Re-open it, copy the link, or cancel (times out after 5 minutes).",
+                    12.0,
+                    theme::text_faint(),
+                ));
+            }
         });
 
     ui.add_space(16.0);
@@ -212,6 +227,10 @@ pub fn draw(
             ));
             ui.add_space(12.0);
 
+            let soloist_busy = matches!(
+                state.app.soloist.state,
+                SoloistState::Downloading | SoloistState::Updating | SoloistState::Starting
+            );
             widgets::row_wrapped_centered(ui, 34.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 let installed_txt = if state.app.soloist.installed {
@@ -220,9 +239,11 @@ pub fn draw(
                     "Not downloaded yet".to_owned()
                 };
                 ui.label(fonts::rich_regular(installed_txt, 13.0, theme::text_dim()));
-                if widgets::secondary_btn(ui, "Install / Update Soloist").clicked() {
-                    reqs.push(UiRequest::InstallOrUpdateSoloist);
-                }
+                ui.add_enabled_ui(!soloist_busy, |ui| {
+                    if widgets::secondary_btn(ui, "Install / Update Soloist").clicked() {
+                        reqs.push(UiRequest::InstallOrUpdateSoloist);
+                    }
+                });
             });
             ui.add_space(8.0);
 
@@ -274,9 +295,28 @@ pub fn draw(
             ui.add_space(10.0);
             widgets::row_wrapped_centered(ui, 34.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                if widgets::secondary_btn(ui, "Start Soloist").clicked() {
-                    reqs.push(UiRequest::SetSoloistEnabled(true));
-                }
+                ui.add_enabled_ui(!soloist_busy, |ui| {
+                    if widgets::secondary_btn(ui, "Start Soloist").clicked() {
+                        reqs.push(UiRequest::SetSoloistEnabled(true));
+                    }
+                    if (state.app.soloist.enabled
+                        || state.app.soloist.state == SoloistState::Error)
+                        && widgets::secondary_btn(ui, "Restart / Retry").clicked()
+                    {
+                        if state.app.soloist.enabled {
+                            reqs.push(UiRequest::RestartSoloist);
+                        } else {
+                            reqs.push(UiRequest::SetSoloistEnabled(true));
+                        }
+                    }
+                    if matches!(
+                        state.app.soloist.state,
+                        SoloistState::NeedsPairing | SoloistState::Error
+                    ) && widgets::secondary_btn(ui, "Reset Pairing").clicked()
+                    {
+                        reqs.push(UiRequest::ResetSoloistSession);
+                    }
+                });
                 if state.app.soloist.state == SoloistState::NeedsPairing {
                     ui.label(fonts::rich_regular(
                         format!(
@@ -303,8 +343,15 @@ pub fn draw(
             }
         });
         if !can_continue {
+            if widgets::secondary_btn(ui, "Continue Offline (Local Files)").clicked() {
+                reqs.push(UiRequest::CompleteSetup);
+                state.library_tab = crate::state::LibraryTab::LocalFiles;
+                state.local_scan_loading = true;
+                reqs.push(UiRequest::ScanLocalFiles);
+                state.navigate(Route::Library);
+            }
             ui.label(fonts::rich_regular(
-                "Sign in with Spotify above to continue.",
+                "Sign in with Spotify above, or continue offline to play Local Files.",
                 12.5,
                 theme::text_faint(),
             ));

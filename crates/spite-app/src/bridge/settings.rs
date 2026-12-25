@@ -27,15 +27,19 @@ pub(super) async fn handle(
 ) -> Option<UiRequest> {
     match req {
         UiRequest::ConfigureClientId(id) => {
-            let _guard = mutation_lock.lock().await;
             engine.dispatch(AppCommand::ConfigureClientId(id)).await;
         }
-        UiRequest::StartAuth => {
-            let _guard = mutation_lock.lock().await;
-            match engine.start_auth().await {
+        UiRequest::StartAuth(client_id) => {
+            match engine.start_auth_with_client_id(client_id.as_deref()).await {
                 Ok(started) => {
-                    open_browser(&started.url);
-                    let _ = tx.send(UiResponse::AuthUrlOpened);
+                    if open_browser(&started.url).is_ok() {
+                        let _ = tx.send(UiResponse::AuthUrlOpened);
+                    } else {
+                        let _ = tx.send(UiResponse::Toast(
+                            "Could not open browser automatically — use Copy Sign-In Link."
+                                .to_owned(),
+                        ));
+                    }
                 }
                 Err(err) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
@@ -43,11 +47,9 @@ pub(super) async fn handle(
             }
         }
         UiRequest::CancelAuth => {
-            let _guard = mutation_lock.lock().await;
             engine.cancel_auth().await;
         }
         UiRequest::DisconnectAuth => {
-            let _guard = mutation_lock.lock().await;
             engine.dispatch(AppCommand::DisconnectAuth).await;
         }
         UiRequest::CompleteSetup => {
@@ -62,7 +64,6 @@ pub(super) async fn handle(
             }
         }
         UiRequest::SaveSoloistKey(key) => {
-            let _guard = mutation_lock.lock().await;
             match engine.save_soloist_api_key(&key).await {
                 Ok(_) => {
                     let _ = tx.send(UiResponse::Toast("Soloist API key saved.".to_owned()));
@@ -73,14 +74,23 @@ pub(super) async fn handle(
             }
         }
         UiRequest::ClearSoloistKey => {
-            let _guard = mutation_lock.lock().await;
             engine.dispatch(AppCommand::ClearSoloistKey).await;
         }
         UiRequest::SetSoloistEnabled(enabled) => {
-            let _guard = mutation_lock.lock().await;
             engine.dispatch(AppCommand::SetSoloistEnabled(enabled)).await;
         }
         UiRequest::RestartSoloist => engine.dispatch(AppCommand::RestartSoloist).await,
+        UiRequest::ResetSoloistSession => match engine.reset_soloist_session().await {
+            Ok(_) => {
+                let _ = tx.send(UiResponse::Toast(
+                    "Soloist session reset — select spitefy in Spotify Connect to re-pair."
+                        .to_owned(),
+                ));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
         UiRequest::ActivateSoloist => {
             if let Err(err) = engine.activate_soloist().await {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
@@ -296,12 +306,18 @@ pub(super) async fn handle(
         UiRequest::StartLastFmAuth => match engine.start_lastfm_auth().await {
             Ok(url) => {
                 if url.starts_with("https://www.last.fm/") {
-                    open_browser(&url);
                     let _ = tx.send(UiResponse::LastFmAuthStarted);
-                    let _ = tx.send(UiResponse::Toast(
-                        "Opened Last.fm authorization page in your browser — click Complete Authorization after approving."
-                            .to_owned(),
-                    ));
+                    if open_browser(&url).is_ok() {
+                        let _ = tx.send(UiResponse::Toast(
+                            "Opened Last.fm authorization page in your browser — click Complete Authorization after approving."
+                                .to_owned(),
+                        ));
+                    } else {
+                        let _ = tx.send(UiResponse::Toast(
+                            "Could not open browser automatically — use Copy Link under Last.fm."
+                                .to_owned(),
+                        ));
+                    }
                 } else {
                     let _ = tx.send(UiResponse::Error(
                         "Unexpected Last.fm authorization URL scheme.".to_owned(),
@@ -312,6 +328,13 @@ pub(super) async fn handle(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
+        UiRequest::CancelLastFmAuth => {
+            engine.cancel_lastfm_auth();
+            let _ = tx.send(UiResponse::LastFmAuthCancelled);
+            let _ = tx.send(UiResponse::Toast(
+                "Cancelled Last.fm authorization.".to_owned(),
+            ));
+        }
         UiRequest::CompleteLastFmAuth => match engine.complete_lastfm_auth().await {
             Ok(user) => {
                 let _ = tx.send(UiResponse::LastFmAuthCompleted);

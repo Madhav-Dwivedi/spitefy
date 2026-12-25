@@ -5,7 +5,7 @@ use std::f32::consts::PI;
 use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, CornerRadius, ScrollArea, Sense, Ui, pos2, vec2};
-use spite_lyrics::{LyricLine, Lyrics, SyncKind};
+use spite_core::{LyricLine, Lyrics, SyncKind};
 
 use crate::bridge::UiRequest;
 use crate::fonts;
@@ -58,11 +58,16 @@ pub fn draw(
     };
 
     let track_key = track.uri.clone();
+    let track_title = track.name.clone();
+    let track_artist = track.artist_line();
+    let track_album = track.album_name.clone();
+    let track_duration_ms = track.duration_ms;
     karaoke.reset_for_track(&track_key);
 
     let (playhead_ms, _, _) = state.playback_progress();
     let loading = state.loading_lyrics.contains(&track_key);
     let mut new_offset: Option<i32> = None;
+    let mut retry_lyrics = false;
 
     match state.lyrics_cache.get(&track_key) {
         None if loading => {
@@ -87,24 +92,36 @@ pub fn draw(
         }
         None | Some(Ok(None)) => {
             ui.centered_and_justified(|ui| {
-                ui.label(fonts::rich_regular(
-                    "No lyrics found for this track",
-                    14.0,
-                    if on_dark_stage {
-                        Color32::from_gray(170)
-                    } else {
-                        theme::text_dim()
-                    },
-                ));
+                ui.vertical_centered(|ui| {
+                    ui.label(fonts::rich_regular(
+                        "No lyrics found for this track",
+                        14.0,
+                        if on_dark_stage {
+                            Color32::from_gray(170)
+                        } else {
+                            theme::text_dim()
+                        },
+                    ));
+                    ui.add_space(10.0);
+                    if widgets::secondary_btn(ui, "Retry").clicked() {
+                        retry_lyrics = true;
+                    }
+                });
             });
         }
         Some(Err(err)) => {
             ui.centered_and_justified(|ui| {
-                ui.label(fonts::rich_regular(
-                    err,
-                    13.5,
-                    Color32::from_rgb(240, 100, 100),
-                ));
+                ui.vertical_centered(|ui| {
+                    ui.label(fonts::rich_regular(
+                        err,
+                        13.5,
+                        Color32::from_rgb(240, 100, 100),
+                    ));
+                    ui.add_space(10.0);
+                    if widgets::secondary_btn(ui, "Retry").clicked() {
+                        retry_lyrics = true;
+                    }
+                });
             });
         }
         Some(Ok(Some(lyrics))) => {
@@ -123,7 +140,17 @@ pub fn draw(
         }
     }
 
-    if let Some(off) = new_offset {
+    if retry_lyrics && !track_key.is_empty() && !track_title.trim().is_empty() {
+        state.lyrics_cache.remove(&track_key);
+        state.loading_lyrics.insert(track_key.clone());
+        reqs.push(UiRequest::FetchLyrics(spite_core::TrackQuery {
+            track_key,
+            title: track_title,
+            artist: track_artist,
+            album: track_album,
+            duration_ms: track_duration_ms,
+        }));
+    } else if let Some(off) = new_offset {
         if let Some(Ok(Some(lyrics))) = state.lyrics_cache.get_mut(&track_key) {
             lyrics.offset_ms = off;
         }

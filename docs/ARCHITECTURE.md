@@ -7,27 +7,27 @@ This document captures the codebase boundaries, runtime model, storage schema, W
 ```text
 spite-app (egui/eframe UI, OpenGL + wgpu shaders, Win32 Tray/SMTC/IPC, crash logger)
   |
-  v  UiRequest / UiResponse channel (bridge.rs -> Tokio runtime)
-spite-core (AppEngine, PlaybackController, JamCoordinator, Autoplay, Scrobbler, DiscordRpc)
+  v  UiRequest / UiResponse channel (bridge/ -> Tokio runtime)
+spite-core (AppEngine engine/, PlaybackController playback/, JamCoordinator, Autoplay, Scrobbler, DiscordRpc)
   |
   +--> spite-api        Personal-tier Spotify OpenAPI client + PKCE OAuth (127.0.0.1:5589)
   +--> spite-soloist    Spotify Soloist downloader/updater, Job Object supervisor, WS client
   +--> spite-store      WAL SQLite (spite_v2.db) + atomic settings (settings_v2.json)
-  +--> spite-discovery  Radio Studio, Fresh Releases, Release Radar, Made For You mixes
+  +--> spite-discovery  Radio Studio, Fresh Releases, Release Radar, Made For You mixes (engine/)
   +--> spite-lyrics     LRC/TTML parsing, LRCLib + NetEase fetchers, offset persistence
   +--> spite-audio      Local directory scanner (lofty) + audio sink (rodio/symphonia)
 ```
 
 Architectural rules:
 
-- `spite-app` must not depend directly on `spite-audio`; all local scanning and audio playback routing lives inside `spite-core`.
+- `spite-app` must not depend directly on `spite-audio` or `spite-lyrics`; all local scanning, audio playback, lyrics fetching/offsets, Soloist lifecycle, and API I/O are routed through `spite-core` (`AppEngine`). `spite-app` may import pure DTOs/enums from lower crates (`spite-api`, `spite-discovery`, `spite-soloist`, `spite-store`).
 - `spite-cli` exercises `spite-core` without UI dependencies so backend changes can be verified headlessly.
 - Spotify endpoints, parameters, scopes, and payload limits must match the Personal-tier OpenAPI specification (`https://developer.spotify.com/reference/web-api/open-api-schema-personal.yaml`).
 
 ## 2. Async Bridge and Playback Routing
 
-- **UI <-> Engine separation (`crates/spite-app/src/bridge.rs`):** The `eframe` render thread never blocks on network I/O or mutexes held across awaits. All actions are dispatched via an `mpsc` `UiRequest` channel into a background multi-threaded Tokio worker and returned via `UiResponse` events that trigger `ctx.request_repaint()`.
-- **Playback serialization (`crates/spite-core/src/playback.rs`):** Mutating playback commands acquire `cmd_lock` in order and select one active backend:
+- **UI <-> Engine separation (`crates/spite-app/src/bridge/`):** The `eframe` render thread never blocks on network I/O or mutexes held across awaits. All actions are dispatched via an `mpsc` `UiRequest` channel (`protocol.rs`) into domain handlers (`settings.rs`, `playback.rs`, `library.rs`, `discovery.rs`) on a background multi-threaded Tokio worker and returned via `UiResponse` events that trigger `ctx.request_repaint()`.
+- **Playback serialization (`crates/spite-core/src/playback/`):** Split into `mod.rs`, `routing.rs`, `local.rs`, `state.rs`, and `commands.rs`. Mutating playback commands acquire `cmd_lock` in order and select one active backend:
   - **Local Audio (`spite-audio`):** Activated for `spite:local:` URIs and local play queues (`LocalPlaybackBackend`), advancing sequentially on track completion.
   - **Spotify Soloist (`spite-soloist`):** Managed child process attached to a Windows `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` handle so Soloist terminates automatically if `spitefy` exits or crashes.
   - **Spotify Connect (`spite-api`):** Used when another Connect device is active or explicitly targeted, avoiding Soloist hijacking during passive Connect / Jam observation.

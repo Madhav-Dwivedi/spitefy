@@ -2,21 +2,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, watch};
 
+pub use crate::model::DiscordRpcStatus;
 use crate::model::{PlaybackSnapshot, PlaybackStatus};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiscordRpcStatus {
-    #[default]
-    Disabled,
-    Connecting,
-    Connected,
-    NotRunning,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrameDecodeError {

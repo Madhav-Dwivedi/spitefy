@@ -25,3 +25,5 @@ pub use playback::{
 };
 pub use scrobble::ScrobbleStatus;
 pub use spite_discovery::MadeForYouKind;
+pub use spite_lyrics::providers::TrackQuery;
+pub use spite_lyrics::{LyricLine, LyricWord, Lyrics, LyricsProvider, SyncKind};

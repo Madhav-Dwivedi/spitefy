@@ -287,3 +287,32 @@ fn audio_thread(cmd_rx: mpsc::Receiver<AudioCmd>, state_tx: watch::Sender<LocalA
     }
     drop(sink);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn engine_starts_idle_and_rejects_invalid_commands_without_stopping_worker() {
+        let engine = LocalAudioEngine::new();
+        let initial = engine.state();
+        assert_eq!(initial.status, LocalPlaybackStatus::Idle);
+        assert!(initial.path.is_none());
+        assert_eq!(initial.position_ms, 0);
+
+        assert!(engine.resume().await.is_err());
+        assert!(engine.seek(1_000).await.is_err());
+        assert!(engine.play("spotify:track:abc", 50).await.is_err());
+        assert!(
+            engine
+                .play(r"C:\definitely\missing\spitefy_test_audio.wav", 50)
+                .await
+                .is_err()
+        );
+
+        assert!(engine.set_volume(75).is_ok());
+        assert!(engine.stop().is_ok());
+        assert!(engine.pause().await.is_ok());
+        assert_eq!(engine.state().status, LocalPlaybackStatus::Idle);
+    }
+}

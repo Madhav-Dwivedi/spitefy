@@ -538,7 +538,25 @@ fn draw_devices(
                         12.0,
                         theme::text_dim(),
                     ));
+                    if !soloist.error.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(fonts::rich_regular(
+                            &soloist.error,
+                            11.5,
+                            if soloist.state == spite_soloist::SoloistState::Error {
+                                Color32::from_rgb(235, 95, 95)
+                            } else {
+                                Color32::from_rgb(240, 185, 65)
+                            },
+                        ));
+                    }
                     ui.add_space(8.0);
+                    let soloist_busy = matches!(
+                        soloist.state,
+                        spite_soloist::SoloistState::Downloading
+                            | spite_soloist::SoloistState::Updating
+                            | spite_soloist::SoloistState::Starting
+                    );
                     widgets::row_wrapped_centered(ui, 34.0, |ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                         if soloist.state == spite_soloist::SoloistState::Ready {
@@ -550,14 +568,24 @@ fn draw_devices(
                                 reqs.push(UiRequest::DeactivateSoloist);
                             }
                         }
-                        if soloist.installed && widgets::secondary_btn(ui, "Restart").clicked() {
-                            reqs.push(UiRequest::RestartSoloist);
-                        }
-                        if !soloist.installed
-                            && widgets::primary_btn(ui, "Install", accent).clicked()
-                        {
-                            reqs.push(UiRequest::InstallOrUpdateSoloist);
-                        }
+                        ui.add_enabled_ui(!soloist_busy, |ui| {
+                            if soloist.installed && widgets::secondary_btn(ui, "Restart").clicked() {
+                                reqs.push(UiRequest::RestartSoloist);
+                            }
+                            if matches!(
+                                soloist.state,
+                                spite_soloist::SoloistState::NeedsPairing
+                                    | spite_soloist::SoloistState::Error
+                            ) && widgets::secondary_btn(ui, "Reset Pairing").clicked()
+                            {
+                                reqs.push(UiRequest::ResetSoloistSession);
+                            }
+                            if !soloist.installed
+                                && widgets::primary_btn(ui, "Install", accent).clicked()
+                            {
+                                reqs.push(UiRequest::InstallOrUpdateSoloist);
+                            }
+                        });
                     });
                 });
 

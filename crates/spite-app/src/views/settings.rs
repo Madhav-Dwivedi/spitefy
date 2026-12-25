@@ -548,6 +548,12 @@ fn draw_spotify_and_soloist(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if state.app.auth.connected {
                     theme::status_pill(ui, "Connected", accent);
+                } else if state.app.auth.authorization_pending {
+                    theme::status_pill(
+                        ui,
+                        "Waiting for Browser…",
+                        Color32::from_rgb(240, 185, 65),
+                    );
                 } else {
                     theme::status_pill(ui, "Signed Out", Color32::from_rgb(240, 185, 65));
                 }
@@ -610,6 +616,14 @@ fn draw_spotify_and_soloist(
                 ));
             }
         });
+        if let Some(ref err) = state.app.auth.error {
+            ui.add_space(8.0);
+            ui.label(fonts::rich_regular(
+                err,
+                12.5,
+                Color32::from_rgb(235, 95, 95),
+            ));
+        }
         ui.add_space(12.0);
 
         widgets::row_wrapped_centered(ui, 34.0, |ui| {
@@ -622,16 +636,35 @@ fn draw_spotify_and_soloist(
                 if widgets::secondary_btn(ui, "Cancel Sign-In").clicked() {
                     reqs.push(UiRequest::CancelAuth);
                 }
+                if let Some(url) = state.app.auth.authorization_url.clone() {
+                    if widgets::secondary_btn(ui, "Re-open Browser").clicked()
+                        && let Err(err) = crate::bridge::open_browser(&url)
+                    {
+                        state.set_error(err);
+                    }
+                    if widgets::secondary_btn(ui, "Copy Sign-In Link").clicked() {
+                        ui.ctx().copy_text(url);
+                        state.set_toast("Copied Spotify sign-in link to clipboard.");
+                    }
+                }
             } else if widgets::primary_btn(ui, "Sign in with Spotify", accent).clicked() {
-                reqs.push(UiRequest::ConfigureClientId(
+                reqs.push(UiRequest::StartAuth(Some(
                     state.setup_client_id_input.clone(),
-                ));
-                reqs.push(UiRequest::StartAuth);
+                )));
             }
             if widgets::secondary_btn(ui, "Open Setup Wizard").clicked() {
+                state.settings_overlay_open = false;
                 state.navigate(Route::Setup);
             }
         });
+        if state.app.auth.authorization_pending {
+            ui.add_space(6.0);
+            ui.label(fonts::rich_regular(
+                "Closed the browser tab? Re-open it, copy the link, or cancel (times out after 5 minutes).",
+                12.0,
+                theme::text_faint(),
+            ));
+        }
     });
 
     ui.add_space(16.0);
@@ -686,16 +719,37 @@ fn draw_spotify_and_soloist(
             12.5,
             theme::text_dim(),
         ));
+        if !state.app.soloist.error.is_empty() {
+            ui.add_space(6.0);
+            ui.label(fonts::rich_regular(
+                &state.app.soloist.error,
+                12.5,
+                Color32::from_rgb(235, 95, 95),
+            ));
+        }
         ui.add_space(10.0);
 
+        let soloist_busy = matches!(
+            state.app.soloist.state,
+            SoloistState::Downloading | SoloistState::Updating | SoloistState::Starting
+        );
         widgets::row_wrapped_centered(ui, 34.0, |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            if widgets::secondary_btn(ui, "Install / Check Updates").clicked() {
-                reqs.push(UiRequest::InstallOrUpdateSoloist);
-            }
-            if widgets::secondary_btn(ui, "Restart Soloist").clicked() {
-                reqs.push(UiRequest::RestartSoloist);
-            }
+            ui.add_enabled_ui(!soloist_busy, |ui| {
+                if widgets::secondary_btn(ui, "Install / Check Updates").clicked() {
+                    reqs.push(UiRequest::InstallOrUpdateSoloist);
+                }
+                if widgets::secondary_btn(ui, "Restart Soloist").clicked() {
+                    reqs.push(UiRequest::RestartSoloist);
+                }
+                if matches!(
+                    state.app.soloist.state,
+                    SoloistState::NeedsPairing | SoloistState::Error
+                ) && widgets::secondary_btn(ui, "Reset Pairing").clicked()
+                {
+                    reqs.push(UiRequest::ResetSoloistSession);
+                }
+            });
             if state.app.soloist.state == SoloistState::Ready
                 && !state.app.soloist.is_active
                 && widgets::primary_btn(ui, "Activate Device", accent).clicked()
@@ -1223,19 +1277,37 @@ fn draw_integrations(
         });
         ui.add_space(12.0);
 
+        let mut lfm_err: Option<String> = None;
+        let mut lfm_toast: Option<&'static str> = None;
+        let mut cancel_lfm = false;
+        let mut disconnect_lfm = false;
         widgets::row_wrapped_centered(ui, 34.0, |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             if !sc.lastfm_connected {
-                if widgets::primary_btn(ui, "Authorize in Browser", accent).clicked() {
+                if auth_pending {
+                    if widgets::primary_btn(ui, "Complete Authorization", accent).clicked() {
+                        reqs.push(UiRequest::CompleteLastFmAuth);
+                    }
+                    if let Some(url) = sc.lastfm_auth_url.clone() {
+                        if widgets::secondary_btn(ui, "Re-open Browser").clicked()
+                            && let Err(err) = crate::bridge::open_browser(&url)
+                        {
+                            lfm_err = Some(err);
+                        }
+                        if widgets::secondary_btn(ui, "Copy Link").clicked() {
+                            ui.ctx().copy_text(url);
+                            lfm_toast = Some("Copied Last.fm authorization link to clipboard.");
+                        }
+                    }
+                    if widgets::secondary_btn(ui, "Cancel").clicked() {
+                        cancel_lfm = true;
+                        reqs.push(UiRequest::CancelLastFmAuth);
+                    }
+                } else if widgets::primary_btn(ui, "Authorize in Browser", accent).clicked() {
                     reqs.push(UiRequest::StartLastFmAuth);
                 }
-                if auth_pending
-                    && widgets::secondary_btn(ui, "Complete Authorization").clicked()
-                {
-                    reqs.push(UiRequest::CompleteLastFmAuth);
-                }
             } else if widgets::secondary_btn(ui, "Disconnect Last.fm").clicked() {
-                state.lastfm_auth_pending = false;
+                disconnect_lfm = true;
                 reqs.push(UiRequest::DisconnectLastFm);
             }
         });
@@ -1260,6 +1332,14 @@ fn draw_integrations(
                 12.0,
                 Color32::from_rgb(235, 110, 110),
             ));
+        }
+        if cancel_lfm || disconnect_lfm {
+            state.lastfm_auth_pending = false;
+        }
+        if let Some(err) = lfm_err {
+            state.set_error(err);
+        } else if let Some(msg) = lfm_toast {
+            state.set_toast(msg);
         }
     });
 }

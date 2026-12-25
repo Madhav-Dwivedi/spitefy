@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
+pub use crate::model::ScrobbleStatus;
 use crate::model::{PlaybackSnapshot, PlaybackStatus, TrackRef};
 
 const KEYRING_SERVICE: &str = "spitefy";
@@ -21,28 +21,6 @@ const MAX_RETRY_QUEUE: usize = 32;
 
 const LISTENBRAINZ_SUBMIT_URL: &str = "https://api.listenbrainz.org/1/submit-listens";
 const LASTFM_API_URL: &str = "https://ws.audioscrobbler.com/2.0/";
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScrobbleStatus {
-    pub listenbrainz_enabled: bool,
-    pub listenbrainz_configured: bool,
-    pub lastfm_enabled: bool,
-    pub lastfm_connected: bool,
-    #[serde(default)]
-    pub lastfm_username: Option<String>,
-    #[serde(default)]
-    pub lastfm_has_api_secret: bool,
-    #[serde(default)]
-    pub lastfm_auth_pending: bool,
-    #[serde(default)]
-    pub pending_retries: usize,
-    #[serde(default)]
-    pub total_scrobbled: u64,
-    #[serde(default)]
-    pub last_scrobbled_track: Option<String>,
-    #[serde(default)]
-    pub last_error: Option<String>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScrobbleAction {
@@ -328,7 +306,7 @@ pub struct ScrobbleManager {
     tracker: Mutex<ScrobbleTracker>,
     config: Mutex<ScrobbleConfig>,
     secrets: Mutex<ScrobbleSecrets>,
-    pending_lastfm_token: Mutex<Option<String>>,
+    pending_lastfm: Mutex<Option<(String, String)>>,
     retry_queue: Mutex<VecDeque<PendingScrobble>>,
     total_scrobbled: Mutex<u64>,
     last_scrobbled_track: Mutex<Option<String>>,
@@ -365,7 +343,7 @@ impl ScrobbleManager {
             tracker: Mutex::new(ScrobbleTracker::default()),
             config: Mutex::new(config),
             secrets: Mutex::new(ScrobbleSecrets::default()),
-            pending_lastfm_token: Mutex::new(None),
+            pending_lastfm: Mutex::new(None),
             retry_queue: Mutex::new(VecDeque::new()),
             total_scrobbled: Mutex::new(0),
             last_scrobbled_track: Mutex::new(None),
@@ -458,7 +436,7 @@ impl ScrobbleManager {
             .await
             .map_err(|e| e.to_string())??;
         self.secrets.lock().lastfm_api_secret = None;
-        *self.pending_lastfm_token.lock() = None;
+        *self.pending_lastfm.lock() = None;
         self.publish_status();
         Ok(())
     }
@@ -510,19 +488,27 @@ impl ScrobbleManager {
             .ok_or_else(|| "Last.fm response did not include a request token.".to_owned())?
             .to_owned();
 
-        *self.pending_lastfm_token.lock() = Some(token.clone());
+        let auth_url = format!(
+            "https://www.last.fm/api/auth/?api_key={api_key}&token={token}"
+        );
+        *self.pending_lastfm.lock() = Some((token, auth_url.clone()));
         *self.last_error.lock() = None;
         self.publish_status();
-        Ok(format!(
-            "https://www.last.fm/api/auth/?api_key={api_key}&token={token}"
-        ))
+        Ok(auth_url)
+    }
+
+    pub fn cancel_lastfm_auth(&self) {
+        *self.pending_lastfm.lock() = None;
+        *self.last_error.lock() = None;
+        self.publish_status();
     }
 
     pub async fn complete_lastfm_auth(&self) -> Result<String, String> {
         let token = self
-            .pending_lastfm_token
+            .pending_lastfm
             .lock()
-            .clone()
+            .as_ref()
+            .map(|(tok, _)| tok.clone())
             .ok_or_else(|| "No pending Last.fm authorization token. Click Authorize first.".to_owned())?;
         let api_key = self.config.lock().lastfm_api_key.clone();
         let api_secret = self
@@ -600,7 +586,7 @@ impl ScrobbleManager {
             sec.lastfm_session_key = Some(sk);
             sec.lastfm_username = Some(username.clone());
         }
-        *self.pending_lastfm_token.lock() = None;
+        *self.pending_lastfm.lock() = None;
         *self.last_error.lock() = None;
         self.publish_status();
         Ok(username)
@@ -619,7 +605,7 @@ impl ScrobbleManager {
             sec.lastfm_session_key = None;
             sec.lastfm_username = None;
         }
-        *self.pending_lastfm_token.lock() = None;
+        *self.pending_lastfm.lock() = None;
         self.publish_status();
         Ok(())
     }
@@ -931,6 +917,11 @@ impl ScrobbleManager {
     fn publish_status(&self) {
         let cfg = self.config.lock().clone();
         let sec = self.secrets.lock().clone();
+        let pending_lastfm_url = self
+            .pending_lastfm
+            .lock()
+            .as_ref()
+            .map(|(_, url)| url.clone());
         let next = ScrobbleStatus {
             listenbrainz_enabled: cfg.listenbrainz_enabled,
             listenbrainz_configured: sec.listenbrainz_token.is_some(),
@@ -938,7 +929,8 @@ impl ScrobbleManager {
             lastfm_connected: sec.lastfm_session_key.is_some(),
             lastfm_username: sec.lastfm_username,
             lastfm_has_api_secret: sec.lastfm_api_secret.is_some(),
-            lastfm_auth_pending: self.pending_lastfm_token.lock().is_some(),
+            lastfm_auth_pending: pending_lastfm_url.is_some(),
+            lastfm_auth_url: pending_lastfm_url,
             pending_retries: self.retry_queue.lock().len(),
             total_scrobbled: *self.total_scrobbled.lock(),
             last_scrobbled_track: self.last_scrobbled_track.lock().clone(),
@@ -1107,5 +1099,30 @@ mod tests {
         let single = build_listenbrainz_payload("single", &track, 1_700_000_000);
         assert_eq!(single["listen_type"], "single");
         assert_eq!(single["payload"][0]["listened_at"], 1_700_000_000);
+    }
+
+    #[test]
+    fn cancel_lastfm_auth_clears_pending_token_and_url() {
+        let mgr = ScrobbleManager::new(false, true, "k123".to_owned());
+        *mgr.pending_lastfm.lock() = Some((
+            "tok123".to_owned(),
+            "https://www.last.fm/api/auth/?api_key=k123&token=tok123".to_owned(),
+        ));
+        *mgr.last_error.lock() = Some("transient failure".to_owned());
+        mgr.publish_status();
+
+        let before = mgr.status();
+        assert!(before.lastfm_auth_pending);
+        assert_eq!(
+            before.lastfm_auth_url.as_deref(),
+            Some("https://www.last.fm/api/auth/?api_key=k123&token=tok123")
+        );
+        assert!(before.last_error.is_some());
+
+        mgr.cancel_lastfm_auth();
+        let after = mgr.status();
+        assert!(!after.lastfm_auth_pending);
+        assert!(after.lastfm_auth_url.is_none());
+        assert!(after.last_error.is_none());
     }
 }

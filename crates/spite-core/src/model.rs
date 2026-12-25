@@ -5,8 +5,6 @@ use spite_api::{
     Album as ApiAlbum, AuthStatus, ConnectDevice, SimpleAlbum, SimplePlaylist,
     SimpleTrack as ApiSimpleTrack, Track as ApiTrack,
 };
-use crate::discord::DiscordRpcStatus;
-use crate::scrobble::ScrobbleStatus;
 use spite_audio::LocalTrackMeta;
 use spite_discovery::{
     CreatedForPlaylist, GenreShelf, MadeForYouKind, MadeForYouMix, RadioSource, ResolvedAlbum,
@@ -429,6 +427,38 @@ pub struct DiscoverFeed {
     pub created_for_playlists: Vec<CreatedForPlaylist>,
     #[serde(default)]
     pub made_for_you: Vec<PersonalMix>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscordRpcStatus {
+    #[default]
+    Disabled,
+    Connecting,
+    Connected,
+    NotRunning,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrobbleStatus {
+    pub listenbrainz_enabled: bool,
+    pub listenbrainz_configured: bool,
+    pub lastfm_enabled: bool,
+    pub lastfm_connected: bool,
+    #[serde(default)]
+    pub lastfm_username: Option<String>,
+    #[serde(default)]
+    pub lastfm_has_api_secret: bool,
+    #[serde(default)]
+    pub lastfm_auth_pending: bool,
+    #[serde(default)]
+    pub pending_retries: usize,
+    #[serde(default)]
+    pub total_scrobbled: u64,
+    #[serde(default)]
+    pub last_scrobbled_track: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

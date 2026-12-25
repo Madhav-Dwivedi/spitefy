@@ -1,0 +1,403 @@
+use std::time::Duration;
+
+use spite_api::{ConnectDevice, PlayOffset};
+use spite_lyrics::Lyrics;
+use spite_lyrics::providers::TrackQuery;
+use spite_soloist::{SoloistCommand, SoloistStatus, SoloistUpdateOutcome};
+use spite_store::AppSettings;
+
+use super::{AppEngine, AppError};
+use crate::model::{JamSessionState, TrackRef};
+
+impl AppEngine {
+    pub async fn play_context(
+        &self,
+        context_uri: &str,
+        offset: Option<PlayOffset>,
+        fallback_track_uri: Option<&str>,
+    ) -> Result<(), AppError> {
+        self.on_manual_play_reset();
+        self.playback
+            .play_context(context_uri, offset, fallback_track_uri)
+            .await
+            .map_err(AppError::from)
+    }
+
+    pub async fn play_context_with_fallback_uris(
+        &self,
+        context_uri: &str,
+        offset: Option<PlayOffset>,
+        fallback_uris: &[String],
+        start_index: usize,
+    ) -> Result<(), AppError> {
+        self.on_manual_play_reset();
+        self.playback
+            .play_context_with_fallback_uris(context_uri, offset, fallback_uris, start_index)
+            .await
+            .map_err(AppError::from)
+    }
+
+    pub async fn play_track_list(
+        &self,
+        uris: &[String],
+        start_index: usize,
+    ) -> Result<(), AppError> {
+        self.on_manual_play_reset();
+        self.playback
+            .play_track_list(uris, start_index)
+            .await
+            .map_err(AppError::from)
+    }
+
+    pub async fn fetch_lyrics(&self, query: &TrackQuery) -> Result<Option<Lyrics>, String> {
+        spite_lyrics::providers::fetch_lyrics(&self.lyrics_http, &self.paths.cache_dir, query).await
+    }
+
+    pub fn save_lyrics_offset(&self, track_key: &str, offset_ms: i32) {
+        spite_lyrics::cache::save_offset(&self.paths.cache_dir, track_key, offset_ms);
+    }
+
+    pub async fn start_soloist(&self) -> SoloistStatus {
+        self.soloist.start().await
+    }
+
+    pub async fn save_soloist_api_key(&self, key: &str) -> Result<SoloistStatus, AppError> {
+        Ok(self.soloist.save_api_key(key).await?)
+    }
+
+    pub async fn check_soloist_update(&self) -> Result<SoloistUpdateOutcome, AppError> {
+        Ok(self.soloist.check_for_update().await?)
+    }
+
+    pub fn set_soloist_cache_limit_mb(&self, mb: u64) -> Result<AppSettings, AppError> {
+        self.soloist.set_cache_limit_mb(mb);
+        self.save_settings(|s| s.soloist_cache_limit_mb = mb)
+    }
+
+    pub async fn save_lastfm_api_key(&self, key: &str) -> Result<(), AppError> {
+        let trimmed = key.trim().to_owned();
+        let updated = self.save_settings(|s| s.lastfm_api_key = trimmed)?;
+        self.scrobble.update_config(
+            updated.scrobble_listenbrainz,
+            updated.scrobble_lastfm,
+            updated.lastfm_api_key,
+        );
+        self.sync_state();
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 6: Local Files, Scrobbling, Discord RPC, Tray & SMTC
+    // -----------------------------------------------------------------------
+
+    pub fn local_music_dirs(&self) -> Vec<String> {
+        self.settings.lock().local_music_dirs.clone()
+    }
+
+    pub fn add_local_music_dir(&self, dir: &str) -> Result<Vec<String>, AppError> {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Message("Folder path cannot be empty.".to_owned()));
+        }
+        let path = std::path::PathBuf::from(trimmed);
+        if !path.is_dir() {
+            return Err(AppError::Message(format!(
+                "Directory does not exist: {}",
+                path.display()
+            )));
+        }
+        let canonical = path.to_string_lossy().to_string();
+        let updated = self.save_settings(|s| {
+            let exists = s
+                .local_music_dirs
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&canonical));
+            if !exists {
+                s.local_music_dirs.push(canonical.clone());
+            }
+        })?;
+        Ok(updated.local_music_dirs)
+    }
+
+    pub fn remove_local_music_dir(&self, dir: &str) -> Result<Vec<String>, AppError> {
+        let target = dir.trim().to_owned();
+        let updated = self.save_settings(|s| {
+            s.local_music_dirs
+                .retain(|d| !d.eq_ignore_ascii_case(&target));
+        })?;
+        Ok(updated.local_music_dirs)
+    }
+
+    pub async fn scan_local_files(
+        &self,
+        override_dirs: Option<Vec<String>>,
+    ) -> Result<Vec<TrackRef>, AppError> {
+        let dirs: Vec<std::path::PathBuf> = override_dirs
+            .unwrap_or_else(|| self.settings.lock().local_music_dirs.clone())
+            .into_iter()
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+        if dirs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cover_dir = self.paths.cache_dir.join("local_covers");
+        let metas = tokio::task::spawn_blocking(move || {
+            spite_audio::scan_directories(&dirs, Some(&cover_dir))
+        })
+        .await
+        .map_err(|e| AppError::Message(format!("local scan task failed: {e}")))?;
+
+        Ok(metas.iter().map(TrackRef::from_local_meta).collect())
+    }
+
+    pub async fn play_local_tracks(
+        &self,
+        tracks: Vec<TrackRef>,
+        start_index: usize,
+    ) -> Result<(), AppError> {
+        self.on_manual_play_reset();
+        self.playback
+            .play_local_track_list(tracks, start_index)
+            .await
+            .map_err(AppError::from)
+    }
+
+    pub async fn save_listenbrainz_token(&self, token: &str) -> Result<(), AppError> {
+        self.scrobble
+            .save_listenbrainz_token(token)
+            .await
+            .map_err(AppError::Message)?;
+        self.sync_state();
+        Ok(())
+    }
+
+    pub async fn clear_listenbrainz_token(&self) -> Result<(), AppError> {
+        self.scrobble
+            .clear_listenbrainz_token()
+            .await
+            .map_err(AppError::Message)?;
+        self.sync_state();
+        Ok(())
+    }
+
+    pub fn set_scrobble_listenbrainz(&self, enabled: bool) -> Result<(), AppError> {
+        let updated = self.save_settings(|s| s.scrobble_listenbrainz = enabled)?;
+        self.scrobble.update_config(
+            updated.scrobble_listenbrainz,
+            updated.scrobble_lastfm,
+            updated.lastfm_api_key,
+        );
+        self.sync_state();
+        Ok(())
+    }
+
+    pub async fn save_lastfm_api_secret(&self, secret: &str) -> Result<(), AppError> {
+        self.scrobble
+            .save_lastfm_api_secret(secret)
+            .await
+            .map_err(AppError::Message)?;
+        self.sync_state();
+        Ok(())
+    }
+
+    pub async fn clear_lastfm_api_secret(&self) -> Result<(), AppError> {
+        self.scrobble
+            .clear_lastfm_api_secret()
+            .await
+            .map_err(AppError::Message)?;
+        self.sync_state();
+        Ok(())
+    }
+
+    pub async fn start_lastfm_auth(&self) -> Result<String, AppError> {
+        let url = self
+            .scrobble
+            .start_lastfm_auth()
+            .await
+            .map_err(AppError::Message)?;
+        self.sync_state();
+        Ok(url)
+    }
+
+    pub async fn complete_lastfm_auth(&self) -> Result<String, AppError> {
+        let username = self
+            .scrobble
+            .complete_lastfm_auth()
+            .await
+            .map_err(AppError::Message)?;
+        self.sync_state();
+        Ok(username)
+    }
+
+    pub async fn disconnect_lastfm(&self) -> Result<(), AppError> {
+        self.scrobble
+            .disconnect_lastfm()
+            .await
+            .map_err(AppError::Message)?;
+        self.sync_state();
+        Ok(())
+    }
+
+    pub fn set_scrobble_lastfm(&self, enabled: bool) -> Result<(), AppError> {
+        let updated = self.save_settings(|s| s.scrobble_lastfm = enabled)?;
+        self.scrobble.update_config(
+            updated.scrobble_listenbrainz,
+            updated.scrobble_lastfm,
+            updated.lastfm_api_key,
+        );
+        self.sync_state();
+        Ok(())
+    }
+
+    pub fn set_discord_rpc_enabled(&self, enabled: bool) -> Result<(), AppError> {
+        self.save_settings(|s| s.discord_rpc_enabled = enabled)?;
+        self.discord.set_enabled(enabled);
+        self.sync_state();
+        Ok(())
+    }
+
+    pub fn set_discord_client_id(&self, client_id: &str) -> Result<(), AppError> {
+        let trimmed = client_id.trim().to_owned();
+        if !trimmed.is_empty() && !crate::discord::is_valid_discord_client_id(&trimmed) {
+            return Err(AppError::Message(
+                "Discord Application ID must be a 17–22 digit numeric snowflake.".to_owned(),
+            ));
+        }
+        self.save_settings(|s| s.discord_client_id = trimmed.clone())?;
+        self.discord.set_client_id(&trimmed);
+        self.sync_state();
+        Ok(())
+    }
+
+    pub fn set_close_to_tray(&self, enabled: bool) -> Result<(), AppError> {
+        self.save_settings(|s| s.close_to_tray = enabled)?;
+        Ok(())
+    }
+
+    pub fn set_smtc_enabled(&self, enabled: bool) -> Result<(), AppError> {
+        self.save_settings(|s| s.smtc_enabled = enabled)?;
+        Ok(())
+    }
+
+    pub fn set_jam_companion(&self, enabled: bool) -> JamSessionState {
+        let upcoming = self.playback.queue().upcoming;
+        self.jam.set_companion_enabled(enabled, &upcoming);
+        let snap = self.jam.snapshot(
+            &self.playback.snapshot(),
+            &self.soloist.status(),
+            &self.playback.connect_meta(),
+        );
+        self.autoplay.set_jam_suppressed(snap.is_active());
+        self.sync_state();
+        self.state().jam
+    }
+
+    pub fn set_jam_safe_queue(&self, enabled: bool) -> JamSessionState {
+        self.jam.set_safe_queue_mode(enabled);
+        self.sync_state();
+        self.state().jam
+    }
+
+    pub async fn deactivate_soloist(&self) -> Result<(), AppError> {
+        self.playback.deactivate_soloist().await?;
+        self.sync_state();
+        Ok(())
+    }
+
+    pub async fn activate_soloist(&self) -> Result<(), AppError> {
+        if !self.soloist.status().logged_in {
+            return Err(AppError::Message(self.soloist.not_ready_message()));
+        }
+        self.playback.set_explicit_remote_device(false);
+        self.playback.set_preferred_remote_device(None);
+        self.playback.clear_connect_meta();
+        let activated = self
+            .soloist
+            .activate_and_wait(Duration::from_secs(4))
+            .await?;
+        if !activated {
+            let soloist_name = self.soloist.status().device_name;
+            let mut dev_id = self.soloist.device_id();
+            if dev_id.is_none()
+                && let Ok(devices) = self.api.devices().await
+            {
+                dev_id = devices
+                    .into_iter()
+                    .find(|d| d.name.eq_ignore_ascii_case(&soloist_name))
+                    .and_then(|d| d.id);
+            }
+            if let Some(id) = dev_id {
+                self.api.transfer_playback(&id, false).await?;
+            }
+        }
+        self.playback.set_optimistic_soloist_target();
+        self.sync_state();
+        Ok(())
+    }
+
+    pub async fn add_to_queue(&self, uri: &str) -> Result<(), AppError> {
+        self.playback.add_to_queue(uri).await?;
+        self.jam.record_local_queue();
+        self.sync_state();
+        Ok(())
+    }
+
+    pub async fn devices(&self) -> Result<Vec<ConnectDevice>, AppError> {
+        let list = self.api.devices().await?;
+        self.state_tx.send_modify(|s| {
+            s.devices = list.clone();
+        });
+        Ok(list)
+    }
+
+    pub async fn transfer_device(&self, device_id: &str, play: bool) -> Result<(), AppError> {
+        let soloist_name = self.soloist.status().device_name;
+        let matching_dev = self
+            .state_tx
+            .borrow()
+            .devices
+            .iter()
+            .find(|d| d.id.as_deref() == Some(device_id))
+            .cloned();
+        let is_soloist = self.soloist.device_id().as_deref() == Some(device_id)
+            || matching_dev
+                .as_ref()
+                .is_some_and(|d| d.name.eq_ignore_ascii_case(&soloist_name));
+
+        if !is_soloist {
+            // Stop & yield local Soloist BEFORE transferring so both devices never play at once.
+            let _ = self.playback.deactivate_soloist().await;
+        }
+
+        self.api.transfer_playback(device_id, play).await?;
+        self.playback.set_explicit_remote_device(!is_soloist);
+        self.playback
+            .set_preferred_remote_device((!is_soloist).then(|| device_id.to_owned()));
+
+        if is_soloist {
+            self.playback.clear_connect_meta();
+            self.playback.set_optimistic_soloist_target();
+            if !self.soloist.status().is_active && self.soloist.status().logged_in {
+                let _ = self.soloist.send_command(SoloistCommand::Activate).await;
+            }
+        } else {
+            let dev_name = matching_dev
+                .as_ref()
+                .map(|d| d.name.as_str())
+                .unwrap_or("Connect Device");
+            self.playback
+                .set_optimistic_remote_target(device_id, dev_name);
+        }
+
+        self.state_tx.send_modify(|s| {
+            for dev in &mut s.devices {
+                dev.is_active = dev.id.as_deref() == Some(device_id);
+            }
+        });
+        let _ = self.playback.refresh_connect_state().await;
+        self.sync_state();
+        Ok(())
+    }
+}

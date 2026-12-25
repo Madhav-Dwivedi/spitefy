@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
+pub use crate::model::ScrobbleStatus;
 use crate::model::{PlaybackSnapshot, PlaybackStatus, TrackRef};
 
 const KEYRING_SERVICE: &str = "spitefy";
@@ -21,28 +21,6 @@ const MAX_RETRY_QUEUE: usize = 32;
 
 const LISTENBRAINZ_SUBMIT_URL: &str = "https://api.listenbrainz.org/1/submit-listens";
 const LASTFM_API_URL: &str = "https://ws.audioscrobbler.com/2.0/";
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScrobbleStatus {
-    pub listenbrainz_enabled: bool,
-    pub listenbrainz_configured: bool,
-    pub lastfm_enabled: bool,
-    pub lastfm_connected: bool,
-    #[serde(default)]
-    pub lastfm_username: Option<String>,
-    #[serde(default)]
-    pub lastfm_has_api_secret: bool,
-    #[serde(default)]
-    pub lastfm_auth_pending: bool,
-    #[serde(default)]
-    pub pending_retries: usize,
-    #[serde(default)]
-    pub total_scrobbled: u64,
-    #[serde(default)]
-    pub last_scrobbled_track: Option<String>,
-    #[serde(default)]
-    pub last_error: Option<String>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScrobbleAction {

@@ -17,6 +17,7 @@ serde_json.workspace = true
 spite-api = { path = "../spite-api" }
 spite-audio = { path = "../spite-audio" }
 spite-discovery = { path = "../spite-discovery" }
+spite-lyrics = { path = "../spite-lyrics" }
 spite-soloist = { path = "../spite-soloist" }
 spite-store = { path = "../spite-store" }
 thiserror.workspace = true

@@ -117,6 +117,8 @@ cargo run -p spite-cli -- queue
 cargo run -p spite-cli -- jam status
 cargo run -p spite-cli -- discover mixes
 cargo run -p spite-cli -- radio song "<track>" --artist "<artist>" --popularity balanced
+cargo run -p spite-cli -- lyrics fetch "<title>" --artist "<artist>"
+cargo run -p spite-cli -- lyrics offset <track_key> <offset_ms>
 cargo run -p spite-cli -- local scan [dir]
 cargo run -p spite-cli -- scrobble status
 cargo run -p spite-cli -- discord status

@@ -73,6 +73,7 @@ async fn run_command(engine: &Arc<AppEngine>, args: &[String]) -> Result<(), Str
         "jam" => cmd_jam(engine, &args[1..]).await,
         "discover" => cmd_discover(engine, &args[1..]).await,
         "radio" => cmd_radio(engine, &args[1..]).await,
+        "lyrics" => cmd_lyrics(engine, &args[1..]).await,
         "blocklist" => cmd_blocklist(engine, &args[1..]),
         "local" => cmd_local(engine, &args[1..]).await,
         "scrobble" => cmd_scrobble(engine, &args[1..]),
@@ -824,6 +825,135 @@ fn cmd_discord(engine: &AppEngine, args: &[String]) -> Result<(), String> {
     }
 }
 
+fn parse_lyrics_fetch_args(args: &[String]) -> Result<spite_core::TrackQuery, String> {
+    let mut title_parts = Vec::new();
+    let mut artist: Option<String> = None;
+    let mut album = String::new();
+    let mut duration_ms: u32 = 0;
+    let mut track_key: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--artist" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --artist".to_owned())?;
+                artist = Some(val.trim().to_owned());
+                i += 2;
+            }
+            "--album" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --album".to_owned())?;
+                album = val.trim().to_owned();
+                i += 2;
+            }
+            "--duration-ms" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --duration-ms".to_owned())?;
+                duration_ms = raw
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --duration-ms value '{raw}' (expected unsigned integer)"))?;
+                i += 2;
+            }
+            "--key" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --key".to_owned())?;
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err("--key cannot be empty".to_owned());
+                }
+                track_key = Some(trimmed.to_owned());
+                i += 2;
+            }
+            flag if flag.starts_with("--") => {
+                return Err(format!("unknown lyrics fetch flag '{flag}'"));
+            }
+            part => {
+                title_parts.push(part.to_owned());
+                i += 1;
+            }
+        }
+    }
+
+    let title = title_parts.join(" ").trim().to_owned();
+    if title.is_empty() {
+        return Err(
+            "usage: spite-cli lyrics fetch <title> --artist <artist> [--album <album>] [--duration-ms <ms>] [--key <track_key>]"
+                .to_owned(),
+        );
+    }
+    let artist = artist
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing required --artist <artist>".to_owned())?;
+    let track_key = track_key
+        .unwrap_or_else(|| format!("cli:{}:{}", artist.to_lowercase(), title.to_lowercase()));
+
+    Ok(spite_core::TrackQuery {
+        track_key,
+        title,
+        artist,
+        album,
+        duration_ms,
+    })
+}
+
+fn parse_lyrics_offset_args(args: &[String]) -> Result<(String, i32), String> {
+    if args.len() != 2 {
+        return Err("usage: spite-cli lyrics offset <track_key> <offset_ms>".to_owned());
+    }
+    let key = args[0].trim();
+    if key.is_empty() {
+        return Err("track_key cannot be empty".to_owned());
+    }
+    let offset_ms = args[1]
+        .trim()
+        .parse::<i32>()
+        .map_err(|_| format!("invalid offset_ms '{}' (expected signed integer)", args[1]))?;
+    Ok((key.to_owned(), offset_ms))
+}
+
+async fn cmd_lyrics(engine: &AppEngine, args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    match sub {
+        "fetch" => {
+            let query = parse_lyrics_fetch_args(&args[1..])?;
+            match engine.fetch_lyrics(&query).await? {
+                Some(lyrics) => {
+                    println!(
+                        "Provider: {} | Sync: {} | Offset: {} ms | Lines: {}",
+                        lyrics.provider.label(),
+                        lyrics.sync_kind.label(),
+                        lyrics.offset_ms,
+                        lyrics.lines.len()
+                    );
+                    for line in lyrics.lines.iter().take(8) {
+                        println!("  [{:>6} ms] {}", line.start_ms, line.text);
+                    }
+                }
+                None => {
+                    println!("No lyrics found.");
+                }
+            }
+            Ok(())
+        }
+        "offset" => {
+            let (key, offset_ms) = parse_lyrics_offset_args(&args[1..])?;
+            engine.save_lyrics_offset(&key, offset_ms);
+            println!("Saved lyrics offset for '{key}': {offset_ms} ms");
+            Ok(())
+        }
+        _ => Err(
+            "usage: spite-cli lyrics <fetch <title> --artist <artist> [--album <album>] [--duration-ms <ms>] [--key <track_key>] | offset <track_key> <offset_ms>>"
+                .to_owned(),
+        ),
+    }
+}
+
 fn open_browser(url: &str) {
     #[cfg(windows)]
     {
@@ -906,6 +1036,8 @@ fn print_usage() {
     println!("  jam status|queue <uri>|devices     Inspect Connect Jam status, queue tracks, list device flags");
     println!("  discover fresh | radar | mixes | radio <artist>");
     println!("  radio <artist <name> | song <track> --artist <artist>> [--popularity mainstream|balanced|deep]");
+    println!("  lyrics fetch <title> --artist <artist> [--album <album>] [--duration-ms <ms>] [--key <track_key>]");
+    println!("  lyrics offset <track_key> <offset_ms>");
     println!("  blocklist [list|add-track <uri> [name]|add-artist <name>|remove <kind> <key>|clear]");
     println!("  local scan [dir]                   Scan configured folders or [dir] for local audio");
     println!("  scrobble status                    Show ListenBrainz / Last.fm scrobbling status");
@@ -914,7 +1046,13 @@ fn print_usage() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_dotenv_var;
+    use super::{
+        parse_dotenv_var, parse_lyrics_fetch_args, parse_lyrics_offset_args, resolve_client_id,
+    };
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
 
     #[test]
     fn parses_dotenv_with_spaces_quotes_and_comments() {
@@ -932,5 +1070,71 @@ SPOTIFY_CLIENT_ID = "0123456789abcdef0123456789abcdef"
             Some("abcdef0123456789abcdef0123456789")
         );
         assert!(parse_dotenv_var("OTHER=1", "SPOTIFY_CLIENT_ID").is_none());
+    }
+
+    #[test]
+    fn resolves_client_id_from_cli_arg_or_existing_fallback() {
+        assert_eq!(
+            resolve_client_id(Some("  explicit-id  "), "existing-id").as_deref(),
+            Some("explicit-id")
+        );
+        if std::env::var("SPOTIFY_CLIENT_ID").is_err() && !std::path::Path::new(".env").exists() {
+            assert_eq!(
+                resolve_client_id(Some("   "), "fallback-id").as_deref(),
+                Some("fallback-id")
+            );
+            assert!(resolve_client_id(None, "   ").is_none());
+        }
+    }
+
+    #[test]
+    fn parses_lyrics_fetch_args_with_defaults_and_flags() {
+        let minimal = parse_lyrics_fetch_args(&s(&["Papercut", "--artist", "Linkin Park"]))
+            .expect("valid minimal fetch args");
+        assert_eq!(minimal.title, "Papercut");
+        assert_eq!(minimal.artist, "Linkin Park");
+        assert_eq!(minimal.album, "");
+        assert_eq!(minimal.duration_ms, 0);
+        assert_eq!(minimal.track_key, "cli:linkin park:papercut");
+
+        let full = parse_lyrics_fetch_args(&s(&[
+            "In",
+            "the",
+            "End",
+            "--artist",
+            "Linkin Park",
+            "--album",
+            "Hybrid Theory",
+            "--duration-ms",
+            "216000",
+            "--key",
+            "spotify:track:60a0Rd6pjrkxjPbaKzXjfq",
+        ]))
+        .expect("valid full fetch args");
+        assert_eq!(full.title, "In the End");
+        assert_eq!(full.album, "Hybrid Theory");
+        assert_eq!(full.duration_ms, 216_000);
+        assert_eq!(full.track_key, "spotify:track:60a0Rd6pjrkxjPbaKzXjfq");
+    }
+
+    #[test]
+    fn rejects_invalid_lyrics_fetch_and_offset_args() {
+        assert!(parse_lyrics_fetch_args(&s(&[])).is_err());
+        assert!(parse_lyrics_fetch_args(&s(&["--artist", "Linkin Park"])).is_err());
+        assert!(parse_lyrics_fetch_args(&s(&["Papercut"])).is_err());
+        assert!(
+            parse_lyrics_fetch_args(&s(&["Papercut", "--artist", "LP", "--duration-ms", "nope"]))
+                .is_err()
+        );
+        assert!(parse_lyrics_fetch_args(&s(&["Papercut", "--artist", "LP", "--bogus", "1"])).is_err());
+        assert!(parse_lyrics_fetch_args(&s(&["Papercut", "--artist", "LP", "--key", "  "])).is_err());
+
+        let (k, ms) =
+            parse_lyrics_offset_args(&s(&["track:1", "-250"])).expect("valid negative offset");
+        assert_eq!(k, "track:1");
+        assert_eq!(ms, -250);
+        assert!(parse_lyrics_offset_args(&s(&["only_one"])).is_err());
+        assert!(parse_lyrics_offset_args(&s(&["  ", "100"])).is_err());
+        assert!(parse_lyrics_offset_args(&s(&["track:1", "abc"])).is_err());
     }
 }

@@ -165,6 +165,20 @@ fn cache_cover_bytes(dir: &Path, bytes: &[u8]) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "spite_audio_meta_{name}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn local_uri_roundtrip_handles_windows_paths_and_spaces() {
         let p = PathBuf::from(r"C:\Users\maddy\Music\Linkin Park\01 - Papercut.flac");
@@ -176,5 +190,80 @@ mod tests {
         assert_eq!(path_from_local_uri(&uri), Some(p));
         assert_eq!(path_from_local_uri("spotify:track:abc"), None);
         assert_eq!(path_from_local_uri(""), None);
+    }
+
+    #[test]
+    fn path_from_local_uri_handles_file_uris_raw_paths_and_rejections() {
+        assert_eq!(path_from_local_uri("   "), None);
+        assert_eq!(path_from_local_uri(LOCAL_URI_PREFIX), None);
+        assert_eq!(path_from_local_uri("spotify:track:123456"), None);
+        assert_eq!(
+            path_from_local_uri("file:///C:/Music/Track.flac"),
+            Some(PathBuf::from("C:/Music/Track.flac"))
+        );
+        assert_eq!(
+            path_from_local_uri(r"  D:\Audio\Song.mp3  "),
+            Some(PathBuf::from(r"D:\Audio\Song.mp3"))
+        );
+    }
+
+    #[test]
+    fn is_supported_audio_file_is_case_insensitive() {
+        assert!(is_supported_audio_file(Path::new("song.mp3")));
+        assert!(is_supported_audio_file(Path::new("song.FLAC")));
+        assert!(is_supported_audio_file(Path::new("song.Ogg")));
+        assert!(is_supported_audio_file(Path::new("song.WaV")));
+        assert!(is_supported_audio_file(Path::new("song.M4A")));
+        assert!(is_supported_audio_file(Path::new("song.aac")));
+        assert!(!is_supported_audio_file(Path::new("notes.txt")));
+        assert!(!is_supported_audio_file(Path::new("cover.png")));
+        assert!(!is_supported_audio_file(Path::new("no_extension")));
+    }
+
+    #[test]
+    fn read_metadata_falls_back_for_corrupt_audio_and_skips_invalid_paths() {
+        let dir = unique_temp_dir("corrupt");
+        let corrupt_mp3 = dir.join("Broken Track.mp3");
+        let corrupt_wav = dir.join("Corrupt Wave.wav");
+        let txt_file = dir.join("readme.txt");
+        std::fs::write(&corrupt_mp3, b"not a real mp3").unwrap();
+        std::fs::write(&corrupt_wav, b"bad riff").unwrap();
+        std::fs::write(&txt_file, b"hello").unwrap();
+
+        let mp3_meta = read_metadata(&corrupt_mp3, None).expect("fallback meta for corrupt mp3");
+        assert_eq!(mp3_meta.title, "Broken Track");
+        assert_eq!(mp3_meta.artist, "Unknown Artist");
+        assert_eq!(mp3_meta.album, "Local Files");
+        assert_eq!(mp3_meta.duration_ms, 0);
+        assert!(mp3_meta.cover_path.is_none());
+
+        let wav_meta = read_metadata(&corrupt_wav, None).expect("fallback meta for corrupt wav");
+        assert_eq!(wav_meta.title, "Corrupt Wave");
+        assert_eq!(wav_meta.artist, "Unknown Artist");
+
+        assert!(read_metadata(&txt_file, None).is_none());
+        assert!(read_metadata(&dir.join("missing.flac"), None).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_cover_bytes_guards_empty_and_deduplicates() {
+        let dir = unique_temp_dir("covers");
+        assert!(cache_cover_bytes(&dir, &[]).is_none());
+
+        let payload = b"fake-image-bytes-for-hash";
+        let first = cache_cover_bytes(&dir, payload).expect("first cover cached");
+        let second = cache_cover_bytes(&dir, payload).expect("second cover reused");
+        assert_eq!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), payload);
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

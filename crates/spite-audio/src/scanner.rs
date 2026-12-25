@@ -122,4 +122,89 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    fn write_id3v2_mp3(path: &Path, artist: &str, album: &str, track: u32, title: &str) {
+        fn frame(id: &[u8; 4], text: &str) -> Vec<u8> {
+            let mut body = Vec::with_capacity(1 + text.len());
+            body.push(0x00); // ISO-8859-1
+            body.extend_from_slice(text.as_bytes());
+            let mut out = Vec::with_capacity(10 + body.len());
+            out.extend_from_slice(id);
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(&[0x00, 0x00]);
+            out.extend_from_slice(&body);
+            out
+        }
+
+        let mut tag_body = Vec::new();
+        tag_body.extend_from_slice(&frame(b"TPE1", artist));
+        tag_body.extend_from_slice(&frame(b"TALB", album));
+        tag_body.extend_from_slice(&frame(b"TRCK", &track.to_string()));
+        tag_body.extend_from_slice(&frame(b"TIT2", title));
+
+        let size = tag_body.len() as u32;
+        let syncsafe = [
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ];
+
+        let mut buf = Vec::with_capacity(10 + tag_body.len() + 4);
+        buf.extend_from_slice(b"ID3");
+        buf.extend_from_slice(&[0x03, 0x00, 0x00]);
+        buf.extend_from_slice(&syncsafe);
+        buf.extend_from_slice(&tag_body);
+        // Append several valid MPEG-1 Layer III frames (128 kbps, 44.1 kHz, 417 bytes each)
+        // so lofty's MP3 probe syncs and reads the ID3v2.3 tags.
+        let mut frame_bytes = [0_u8; 417];
+        frame_bytes[0..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+        for _ in 0..4 {
+            buf.extend_from_slice(&frame_bytes);
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn scan_deduplicates_dirs_skips_missing_and_sorts_deterministically() {
+        let root = std::env::temp_dir().join(format!(
+            "spite_audio_sort_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("A");
+        let dir_b = root.join("B");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        write_id3v2_mp3(&dir_a.join("f1.mp3"), "Zeta", "First", 1, "Track One");
+        write_id3v2_mp3(&dir_a.join("f2.mp3"), "Alpha", "Beta", 2, "Second");
+        write_id3v2_mp3(&dir_b.join("f3.mp3"), "Alpha", "Beta", 1, "Zed First");
+        write_id3v2_mp3(&dir_b.join("f4.mp3"), "Alpha", "Beta", 1, "Alpha First");
+        write_id3v2_mp3(&dir_b.join("f5.mp3"), "Alpha", "Alpha", 3, "Earlier Album");
+
+        let missing = root.join("does_not_exist");
+        let scanned = scan_directories(&[missing, dir_a.clone(), dir_a, dir_b], None);
+
+        let keys: Vec<(&str, &str, Option<u32>, &str)> = scanned
+            .iter()
+            .map(|m| (m.artist.as_str(), m.album.as_str(), m.track_number, m.title.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("Alpha", "Alpha", Some(3), "Earlier Album"),
+                ("Alpha", "Beta", Some(1), "Alpha First"),
+                ("Alpha", "Beta", Some(1), "Zed First"),
+                ("Alpha", "Beta", Some(2), "Second"),
+                ("Zeta", "First", Some(1), "Track One"),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

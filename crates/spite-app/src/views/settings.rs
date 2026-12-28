@@ -74,7 +74,7 @@ fn draw_inner(
         SettingsCategory::Spotify => draw_spotify_and_soloist(ui, state, accent, reqs),
         SettingsCategory::Discovery => draw_discovery(ui, state, accent, reqs),
         SettingsCategory::Integrations => draw_integrations(ui, state, accent, reqs),
-        SettingsCategory::Data => draw_data(ui, state, themes_dir),
+        SettingsCategory::Data => draw_data(ui, state, themes_dir, accent, reqs),
     }
 }
 
@@ -1344,7 +1344,142 @@ fn draw_integrations(
     });
 }
 
-fn draw_data(ui: &mut Ui, state: &UiState, themes_dir: &Path) {
+fn draw_data(
+    ui: &mut Ui,
+    state: &mut UiState,
+    themes_dir: &Path,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    section_card(ui, |ui| {
+        ui.label(fonts::rich_semibold(
+            "About & Software Updates",
+            16.5,
+            theme::text(),
+        ));
+        ui.add_space(6.0);
+        ui.label(fonts::rich_regular(
+            format!(
+                "Installed version: v{} (Windows x64)",
+                env!("CARGO_PKG_VERSION")
+            ),
+            13.0,
+            theme::text_dim(),
+        ));
+        ui.add_space(10.0);
+
+        let mut auto_check = state.app.settings.auto_check_updates;
+        if ui
+            .checkbox(
+                &mut auto_check,
+                fonts::rich_regular(
+                    "Automatically check GitHub Releases for updates once per day",
+                    13.0,
+                    theme::text(),
+                ),
+            )
+            .changed()
+        {
+            state.app.settings.auto_check_updates = auto_check;
+            reqs.push(UiRequest::SetAutoCheckUpdates(auto_check));
+        }
+        ui.add_space(10.0);
+
+        let checking = matches!(state.update_state, spite_core::UpdateState::Checking);
+        widgets::row_wrapped_centered(ui, 34.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            if widgets::secondary_btn(
+                ui,
+                if checking {
+                    "Checking…"
+                } else {
+                    "Check for Updates"
+                },
+            )
+            .clicked()
+                && !checking
+            {
+                reqs.push(UiRequest::CheckForUpdates { force: true });
+            }
+
+            if let spite_core::UpdateState::Available(ref rel) = state.update_state.clone() {
+                let btn_label = format!("Update & Restart ({})", rel.tag);
+                if widgets::primary_btn(ui, &btn_label, accent).clicked() {
+                    reqs.push(UiRequest::DownloadAndApplyUpdate(rel.clone()));
+                }
+                if widgets::secondary_btn(ui, "Release Page").clicked() {
+                    reqs.push(UiRequest::OpenExternalUrl(rel.html_url.clone()));
+                }
+            }
+        });
+
+        match &state.update_state {
+            spite_core::UpdateState::UpToDate { .. } => {
+                ui.add_space(8.0);
+                ui.label(fonts::rich_regular(
+                    "You're running the latest release.",
+                    12.5,
+                    theme::text_dim(),
+                ));
+            }
+            spite_core::UpdateState::Available(rel) => {
+                ui.add_space(8.0);
+                ui.label(fonts::rich_semibold(
+                    format!("New release available: {}", rel.tag),
+                    13.0,
+                    accent,
+                ));
+                if !rel.body_markdown.trim().is_empty() {
+                    ui.add_space(4.0);
+                    let preview: String = rel.body_markdown.chars().take(480).collect();
+                    ui.label(fonts::rich_regular(preview, 12.0, theme::text_dim()));
+                }
+            }
+            spite_core::UpdateState::Downloading {
+                tag,
+                received,
+                total,
+            } => {
+                ui.add_space(8.0);
+                let label = match total {
+                    Some(t) if *t > 0 => format!(
+                        "Downloading {tag}… {:.1} / {:.1} MB",
+                        *received as f64 / 1_048_576.0,
+                        *t as f64 / 1_048_576.0
+                    ),
+                    _ => format!("Downloading {tag}…"),
+                };
+                ui.label(fonts::rich_regular(label, 12.5, accent));
+            }
+            spite_core::UpdateState::Verifying { tag } => {
+                ui.add_space(8.0);
+                ui.label(fonts::rich_regular(
+                    format!("Verifying SHA-256 checksum for {tag}…"),
+                    12.5,
+                    accent,
+                ));
+            }
+            spite_core::UpdateState::ReadyToRestart { tag, .. } => {
+                ui.add_space(8.0);
+                ui.label(fonts::rich_semibold(
+                    format!("Update {tag} installed — restarting…"),
+                    12.5,
+                    accent,
+                ));
+            }
+            spite_core::UpdateState::Error(err) => {
+                ui.add_space(8.0);
+                ui.label(fonts::rich_regular(
+                    format!("Update notice: {err}"),
+                    12.0,
+                    Color32::from_rgb(235, 110, 110),
+                ));
+            }
+            spite_core::UpdateState::Idle | spite_core::UpdateState::Checking => {}
+        }
+    });
+    ui.add_space(16.0);
+
     section_card(ui, |ui| {
         ui.label(fonts::rich_semibold(
             "Local Storage & Diagnostics",

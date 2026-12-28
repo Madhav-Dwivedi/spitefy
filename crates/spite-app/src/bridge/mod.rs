@@ -232,7 +232,11 @@ fn classify_request(req: &UiRequest) -> RequestDomain {
         | UiRequest::StartLastFmAuth
         | UiRequest::CancelLastFmAuth
         | UiRequest::CompleteLastFmAuth
-        | UiRequest::DisconnectLastFm => RequestDomain::Settings,
+        | UiRequest::DisconnectLastFm
+        | UiRequest::CheckForUpdates { .. }
+        | UiRequest::DownloadAndApplyUpdate(_)
+        | UiRequest::DismissUpdateTag(_)
+        | UiRequest::SetAutoCheckUpdates(_) => RequestDomain::Settings,
 
         UiRequest::Play
         | UiRequest::PlayUri(_)

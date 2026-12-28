@@ -354,6 +354,61 @@ pub(super) async fn handle(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
+        UiRequest::SetAutoCheckUpdates(enabled) => {
+            if let Err(err) = engine.set_auto_check_updates(enabled) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::DismissUpdateTag(tag) => {
+            if let Err(err) = engine.dismiss_update_tag(&tag) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+            let _ = tx.send(UiResponse::UpdateStateChanged(
+                spite_core::UpdateState::Idle,
+            ));
+        }
+        UiRequest::CheckForUpdates { force } => {
+            if force {
+                let _ = tx.send(UiResponse::UpdateStateChanged(
+                    spite_core::UpdateState::Checking,
+                ));
+            }
+            match engine.check_for_updates(force).await {
+                Ok(state) => {
+                    if force && matches!(state, spite_core::UpdateState::UpToDate { .. }) {
+                        let _ = tx.send(UiResponse::Toast(format!(
+                            "spitefy v{} is up to date.",
+                            env!("CARGO_PKG_VERSION")
+                        )));
+                    }
+                    let _ = tx.send(UiResponse::UpdateStateChanged(state));
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = tx.send(UiResponse::UpdateStateChanged(
+                        spite_core::UpdateState::Error(msg.clone()),
+                    ));
+                    if force {
+                        let _ = tx.send(UiResponse::Error(msg));
+                    }
+                }
+            }
+        }
+        UiRequest::DownloadAndApplyUpdate(release) => {
+            let tx_prog = tx.clone();
+            let res = engine
+                .download_and_stage_update(&release, move |st| {
+                    let _ = tx_prog.send(UiResponse::UpdateStateChanged(st));
+                })
+                .await;
+            if let Err(err) = res {
+                let msg = err.to_string();
+                let _ = tx.send(UiResponse::UpdateStateChanged(
+                    spite_core::UpdateState::Error(msg.clone()),
+                ));
+                let _ = tx.send(UiResponse::Error(msg));
+            }
+        }
         other => return Some(other),
     }
     None

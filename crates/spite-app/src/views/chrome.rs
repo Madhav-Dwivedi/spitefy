@@ -589,6 +589,106 @@ fn draw_search_pill(
     box_rect
 }
 
+pub(super) fn draw_update_banner(
+    ctx: &egui::Context,
+    state: &mut UiState,
+    accent: Color32,
+    bar_h: f32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let show = matches!(
+        state.update_state,
+        spite_core::UpdateState::Available(_)
+            | spite_core::UpdateState::Downloading { .. }
+            | spite_core::UpdateState::Verifying { .. }
+            | spite_core::UpdateState::ReadyToRestart { .. }
+    );
+    if !show {
+        return;
+    }
+
+    egui::Area::new(egui::Id::unique("spite_update_banner"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-18.0, -(bar_h + 18.0)))
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(theme::menu_fill_solid())
+                .stroke(Stroke::new(1.0, theme::with_alpha(accent, 0.45)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_max_width(360.0);
+                    match state.update_state.clone() {
+                        spite_core::UpdateState::Available(rel) => {
+                            ui.label(fonts::rich_semibold(
+                                format!("spitefy {} is available", rel.tag),
+                                13.5,
+                                theme::text(),
+                            ));
+                            if !rel.body_markdown.trim().is_empty() && state.update_notes_expanded {
+                                ui.add_space(4.0);
+                                let preview: String = rel.body_markdown.chars().take(360).collect();
+                                ui.label(fonts::rich_regular(preview, 11.5, theme::text_dim()));
+                            }
+                            ui.add_space(8.0);
+                            widgets::row_wrapped_centered(ui, 28.0, |ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                if widgets::primary_btn(ui, "Update & Restart", accent).clicked() {
+                                    reqs.push(UiRequest::DownloadAndApplyUpdate(rel.clone()));
+                                }
+                                if !rel.body_markdown.trim().is_empty()
+                                    && widgets::secondary_btn(
+                                        ui,
+                                        if state.update_notes_expanded {
+                                            "Hide Notes"
+                                        } else {
+                                            "Notes"
+                                        },
+                                    )
+                                    .clicked()
+                                {
+                                    state.update_notes_expanded = !state.update_notes_expanded;
+                                }
+                                if widgets::secondary_btn(ui, "Dismiss").clicked() {
+                                    reqs.push(UiRequest::DismissUpdateTag(rel.tag.clone()));
+                                }
+                            });
+                        }
+                        spite_core::UpdateState::Downloading {
+                            tag,
+                            received,
+                            total,
+                        } => {
+                            let label = match total {
+                                Some(t) if t > 0 => format!(
+                                    "Downloading {tag}… {:.1} / {:.1} MB",
+                                    received as f64 / 1_048_576.0,
+                                    t as f64 / 1_048_576.0
+                                ),
+                                _ => format!("Downloading {tag}…"),
+                            };
+                            ui.label(fonts::rich_semibold(label, 13.0, accent));
+                        }
+                        spite_core::UpdateState::Verifying { tag } => {
+                            ui.label(fonts::rich_semibold(
+                                format!("Verifying SHA-256 for {tag}…"),
+                                13.0,
+                                accent,
+                            ));
+                        }
+                        spite_core::UpdateState::ReadyToRestart { tag, .. } => {
+                            ui.label(fonts::rich_semibold(
+                                format!("Restarting to apply {tag}…"),
+                                13.0,
+                                accent,
+                            ));
+                        }
+                        _ => {}
+                    }
+                });
+        });
+}
+
 pub(super) fn draw_toast(ctx: &egui::Context, state: &mut UiState, accent: Color32, bar_h: f32) {
     let Some((is_err, msg, created_at)) = state.toast.clone() else {
         return;

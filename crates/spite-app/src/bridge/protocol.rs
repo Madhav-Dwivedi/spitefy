@@ -5,7 +5,7 @@ use spite_api::{
 use spite_core::{
     AlbumSummary, AppEvent, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HistoryEntry,
     HomeDashboard, HomeDiscoveryMix, LibraryOverview, Lyrics, PagedList, PersonalMix,
-    PlaylistSummary, SearchBundle, TrackQuery, TrackRef,
+    PlaylistSummary, ReleaseInfo, SearchBundle, TrackQuery, TrackRef, UpdateState,
 };
 use spite_discovery::{
     CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, RadioSeed, ResolvedLbPlaylist,
@@ -204,6 +204,10 @@ pub enum UiRequest {
     CancelLastFmAuth,
     CompleteLastFmAuth,
     DisconnectLastFm,
+    CheckForUpdates { force: bool },
+    DownloadAndApplyUpdate(ReleaseInfo),
+    DismissUpdateTag(String),
+    SetAutoCheckUpdates(bool),
 }
 
 pub enum UiResponse {
@@ -273,6 +277,7 @@ pub enum UiResponse {
     LastFmAuthStarted,
     LastFmAuthCancelled,
     LastFmAuthCompleted,
+    UpdateStateChanged(UpdateState),
     Toast(String),
     Error(String),
 }

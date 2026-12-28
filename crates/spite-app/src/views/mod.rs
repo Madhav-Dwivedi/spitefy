@@ -891,7 +891,9 @@ impl SpiteApp {
 
     fn schedule_repaint(&self, ctx: &egui::Context, p: &preset::Preset) {
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if !minimized && !self.state.mini_player && !self.state.now_playing_open {
+        let hidden_in_tray = crate::win_tray::is_window_hidden();
+        if !minimized && !hidden_in_tray && !self.state.mini_player && !self.state.now_playing_open
+        {
             let (_, _, is_playing) = self.state.playback_progress();
             let high_rate = self.bg.is_crossfading()
                 || (self.state.drawer_open

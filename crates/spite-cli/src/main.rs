@@ -78,6 +78,7 @@ async fn run_command(engine: &Arc<AppEngine>, args: &[String]) -> Result<(), Str
         "local" => cmd_local(engine, &args[1..]).await,
         "scrobble" => cmd_scrobble(engine, &args[1..]),
         "discord" => cmd_discord(engine, &args[1..]),
+        "update" => cmd_update(engine, &args[1..]).await,
         other => Err(format!("unknown command '{other}'. Run 'spite-cli --help'.")),
     }
 }
@@ -1042,6 +1043,32 @@ fn print_usage() {
     println!("  local scan [dir]                   Scan configured folders or [dir] for local audio");
     println!("  scrobble status                    Show ListenBrainz / Last.fm scrobbling status");
     println!("  discord status                     Show Discord Rich Presence status");
+    println!("  update check                       Check GitHub Releases for a newer spitefy build");
+}
+
+async fn cmd_update(engine: &AppEngine, args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("check") {
+        "check" => {
+            println!("Current version: v{}", env!("CARGO_PKG_VERSION"));
+            match engine.check_for_updates(true).await {
+                Ok(spite_core::UpdateState::Available(rel)) => {
+                    println!("Update available: {} ({})", rel.tag, rel.html_url);
+                    println!("Asset: {}", rel.zip_filename);
+                    Ok(())
+                }
+                Ok(spite_core::UpdateState::UpToDate { .. }) | Ok(spite_core::UpdateState::Idle) => {
+                    println!("spitefy is up to date.");
+                    Ok(())
+                }
+                Ok(other) => {
+                    println!("Update status: {other:?}");
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        other => Err(format!("unknown update subcommand '{other}'. Usage: spite-cli update check")),
+    }
 }
 
 #[cfg(test)]

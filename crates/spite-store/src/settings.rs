@@ -56,6 +56,14 @@ pub struct AppSettings {
     pub local_music_dirs: Vec<String>,
     #[serde(default = "default_true")]
     pub smtc_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub last_update_check_epoch: u64,
+    #[serde(default)]
+    pub dismissed_update_tag: String,
+    #[serde(default = "default_true")]
+    pub release_radar_notifications: bool,
 }
 
 fn default_true() -> bool {
@@ -98,6 +106,10 @@ impl Default for AppSettings {
             discord_client_id: String::new(),
             local_music_dirs: Vec::new(),
             smtc_enabled: default_true(),
+            auto_check_updates: default_true(),
+            last_update_check_epoch: 0,
+            dismissed_update_tag: String::new(),
+            release_radar_notifications: default_true(),
         }
     }
 }
@@ -202,6 +214,10 @@ mod tests {
             discord_client_id: "1346782940123456789".into(),
             local_music_dirs: vec![r"C:\Music".into()],
             smtc_enabled: false,
+            auto_check_updates: false,
+            last_update_check_epoch: 1700000000,
+            dismissed_update_tag: "v0.3.0".into(),
+            release_radar_notifications: false,
         };
         original.save_atomic(&path).unwrap();
         let loaded = AppSettings::load_or_default(&path);

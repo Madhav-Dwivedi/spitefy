@@ -881,7 +881,8 @@ impl SpiteApp {
             reqs,
         );
 
-        // Floating glass toast banner
+        // Floating glass update banner & toast banner
+        chrome::draw_update_banner(ctx, &mut self.state, accent, bar_h, reqs);
         chrome::draw_toast(ctx, &mut self.state, accent, bar_h);
 
         // Window chrome (resize edges behind top-right curved notch & window buttons)
@@ -1009,6 +1010,18 @@ impl eframe::App for SpiteApp {
 
         let mut reqs = Vec::new();
         self.drain_responses(&mut reqs);
+        if !self.state.update_checked_startup {
+            self.state.update_checked_startup = true;
+            if !crate::single_instance::is_qa_env() {
+                reqs.push(UiRequest::CheckForUpdates { force: false });
+            }
+        }
+        if matches!(
+            self.state.update_state,
+            spite_core::UpdateState::ReadyToRestart { .. }
+        ) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         #[cfg(debug_assertions)]
         {
             self.poll_qa(&ctx, &mut reqs);

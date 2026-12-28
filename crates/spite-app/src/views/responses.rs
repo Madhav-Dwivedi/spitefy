@@ -410,6 +410,15 @@ impl SpiteApp {
                     "Unfollowed artist."
                 });
             }
+            UiResponse::UpdateStateChanged(st) => {
+                if let spite_core::UpdateState::ReadyToRestart {
+                    ref relaunch_exe, ..
+                } = st
+                {
+                    crate::request_relaunch_on_exit(relaunch_exe.clone());
+                }
+                self.state.update_state = st;
+            }
             UiResponse::Toast(msg) => self.state.set_toast(msg),
             UiResponse::Error(err) => {
                 self.state.loading_home = false;

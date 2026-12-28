@@ -292,6 +292,68 @@ impl AppEngine {
         Ok(())
     }
 
+    pub fn set_auto_check_updates(&self, enabled: bool) -> Result<(), AppError> {
+        self.save_settings(|s| s.auto_check_updates = enabled)?;
+        Ok(())
+    }
+
+    pub fn dismiss_update_tag(&self, tag: &str) -> Result<(), AppError> {
+        let trimmed = tag.trim().to_owned();
+        self.save_settings(|s| s.dismissed_update_tag = trimmed)?;
+        Ok(())
+    }
+
+    pub async fn check_for_updates(
+        &self,
+        force: bool,
+    ) -> Result<crate::updater::UpdateState, AppError> {
+        let settings = self.settings.lock().clone();
+        let now = crate::updater::now_epoch_secs();
+        if !force
+            && (!settings.auto_check_updates
+                || now.saturating_sub(settings.last_update_check_epoch)
+                    < crate::updater::UPDATE_CHECK_INTERVAL_SECS)
+        {
+            return Ok(crate::updater::UpdateState::Idle);
+        }
+
+        let current_version = env!("CARGO_PKG_VERSION");
+        match crate::updater::check_latest_release(&self.lyrics_http, current_version, None).await {
+            Ok(crate::updater::UpdateCheckOutcome::Available { release, .. }) => {
+                let _ = self.save_settings(|s| s.last_update_check_epoch = now);
+                if !force && release.tag == settings.dismissed_update_tag {
+                    return Ok(crate::updater::UpdateState::UpToDate { checked_at: now });
+                }
+                Ok(crate::updater::UpdateState::Available(*release))
+            }
+            Ok(crate::updater::UpdateCheckOutcome::UpToDate)
+            | Ok(crate::updater::UpdateCheckOutcome::NotModified) => {
+                let _ = self.save_settings(|s| s.last_update_check_epoch = now);
+                Ok(crate::updater::UpdateState::UpToDate { checked_at: now })
+            }
+            Err(err) => Err(AppError::Message(err)),
+        }
+    }
+
+    pub async fn download_and_stage_update(
+        &self,
+        release: &crate::updater::ReleaseInfo,
+        on_state: impl FnMut(crate::updater::UpdateState),
+    ) -> Result<std::path::PathBuf, AppError> {
+        let current_exe = std::env::current_exe()
+            .map_err(|e| AppError::Message(format!("cannot locate current executable: {e}")))?;
+        let updates_dir = self.paths.data_dir.join("updates");
+        crate::updater::download_and_stage_windows(
+            &self.lyrics_http,
+            release,
+            &updates_dir,
+            &current_exe,
+            on_state,
+        )
+        .await
+        .map_err(AppError::Message)
+    }
+
     pub fn set_jam_companion(&self, enabled: bool) -> JamSessionState {
         let upcoming = self.playback.queue().upcoming;
         self.jam.set_companion_enabled(enabled, &upcoming);

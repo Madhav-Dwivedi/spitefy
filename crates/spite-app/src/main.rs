@@ -18,6 +18,13 @@ mod win_tray;
 
 use std::cell::Cell;
 
+static PENDING_RELAUNCH_EXE: parking_lot::Mutex<Option<std::path::PathBuf>> =
+    parking_lot::Mutex::new(None);
+
+pub(crate) fn request_relaunch_on_exit(exe: std::path::PathBuf) {
+    *PENDING_RELAUNCH_EXE.lock() = Some(exe);
+}
+
 fn load_early_settings() -> (spite_store::AppSettings, std::path::PathBuf, std::path::PathBuf) {
     match spite_store::AppPaths::discover() {
         Ok(paths) => {
@@ -48,6 +55,9 @@ fn main() -> eframe::Result<()> {
 
     let (early_settings, settings_path, logs_dir) = load_early_settings();
     crash::install_panic_hook(logs_dir.clone());
+    if let Ok(exe) = std::env::current_exe() {
+        spite_core::updater::cleanup_old_binaries(&exe);
+    }
 
     let mut instance_guard = match single_instance::acquire_or_forward() {
         single_instance::AcquireResult::Primary(guard) => Some(guard),
@@ -156,6 +166,12 @@ fn main() -> eframe::Result<()> {
     };
 
     drop(instance_guard.take());
+
+    if let Some(relaunch_exe) = PENDING_RELAUNCH_EXE.lock().take() {
+        log::info!("relaunching updated spitefy binary: {}", relaunch_exe.display());
+        let _ = std::process::Command::new(relaunch_exe).spawn();
+        return Ok(());
+    }
 
     if let Err(ref error) = run {
         if !started.get() && renderer::retry().is_none() {

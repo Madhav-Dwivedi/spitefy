@@ -14,6 +14,7 @@ rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 spite-api = { path = "../spite-api" }
 spite-audio = { path = "../spite-audio" }
 spite-discovery = { path = "../spite-discovery" }
@@ -23,6 +24,7 @@ spite-store = { path = "../spite-store" }
 thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

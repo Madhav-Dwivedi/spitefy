@@ -9,6 +9,7 @@ pub mod jam;
 pub mod model;
 pub mod playback;
 pub mod scrobble;
+pub mod updater;
 
 pub use autoplay::{AutoplayCoordinator, AutoplayDecision, AutoplayTriggerContext, should_trigger_autoplay};
 pub use discord::DiscordRpcStatus;
@@ -24,6 +25,7 @@ pub use playback::{
     CoreLocalAudioBackend, LocalPlaybackBackend, PlaybackController, RouteTarget, choose_route,
 };
 pub use scrobble::ScrobbleStatus;
+pub use updater::{ReleaseInfo, UpdateCheckOutcome, UpdateState};
 pub use spite_discovery::MadeForYouKind;
 pub use spite_lyrics::providers::TrackQuery;
 pub use spite_lyrics::{LyricLine, LyricWord, Lyrics, LyricsProvider, SyncKind};

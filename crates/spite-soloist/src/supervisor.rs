@@ -14,9 +14,8 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::install::{
-    apply_api_key_to_data_dir, erase_api_key_sync, extract_binary_from_archive,
-    load_api_key_sync, platform_build, probe_version_sync, response_release_tag,
-    save_api_key_sync, vault_blocking,
+    KeyVault, OsKeyringVault, apply_api_key_to_data_dir, extract_binary_from_archive,
+    platform_build, probe_version_sync, response_release_tag, vault_blocking,
 };
 use crate::process::{
     SoloistJob, cleanup_stale_soloist_sync, configure_hidden, send_graceful_stop,
@@ -252,10 +251,15 @@ pub struct SoloistManager {
     cache_limit_mb: AtomicU64,
     initial_volume: AtomicU8,
     audio_device_id: Mutex<Option<String>>,
+    vault: Arc<dyn KeyVault>,
 }
 
 impl SoloistManager {
     pub fn new(config: SoloistConfig) -> Arc<Self> {
+        Self::new_with_vault(config, Arc::new(OsKeyringVault))
+    }
+
+    pub(crate) fn new_with_vault(config: SoloistConfig, vault: Arc<dyn KeyVault>) -> Arc<Self> {
         let paths = SoloistPaths::new(config.root_dir);
         let supported = platform_build().is_some();
         let installed = paths.binary.is_file();
@@ -292,6 +296,7 @@ impl SoloistManager {
                     .audio_device_id
                     .filter(|s| !s.trim().is_empty()),
             ),
+            vault,
         })
     }
 
@@ -527,8 +532,9 @@ impl SoloistManager {
             .map_err(SoloistError::Failed)?;
         }
         let key_for_vault = key.clone();
+        let vault = Arc::clone(&self.vault);
         vault_blocking("Soloist credential store task failed", move || {
-            save_api_key_sync(&key_for_vault)
+            vault.save(&key_for_vault)
         })
         .await
         .map_err(SoloistError::Failed)?;
@@ -562,7 +568,10 @@ impl SoloistManager {
         let data_dir = self.paths.data_dir.clone();
         let _ = tokio::task::spawn_blocking(move || cleanup_stale_soloist_sync(&bin, &data_dir))
             .await;
-        vault_blocking("Soloist credential store task failed", erase_api_key_sync)
+        let vault = Arc::clone(&self.vault);
+        vault_blocking("Soloist credential store task failed", move || {
+            vault.erase()
+        })
             .await
             .map_err(SoloistError::Failed)?;
         if self.paths.data_dir.exists() {
@@ -834,7 +843,8 @@ impl SoloistManager {
         if self.paths.key_marker_path().is_file() {
             return true;
         }
-        vault_blocking("Soloist credential read failed", load_api_key_sync)
+        let vault = Arc::clone(&self.vault);
+        vault_blocking("Soloist credential read failed", move || vault.load())
             .await
             .ok()
             .flatten()
@@ -920,7 +930,8 @@ impl SoloistManager {
         if self.paths.key_marker_path().is_file() {
             return Ok(());
         }
-        let key = vault_blocking("Soloist credential read failed", load_api_key_sync)
+        let vault = Arc::clone(&self.vault);
+        let key = vault_blocking("Soloist credential read failed", move || vault.load())
             .await?
             .ok_or_else(|| {
                 "No Spotify Soloist API key saved. Add your Soloist API key first.".to_owned()
@@ -1516,7 +1527,10 @@ mod tests {
                 .unwrap_or(0)
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let mgr = SoloistManager::new(SoloistConfig::new(dir.clone()));
+        let mgr = SoloistManager::new_with_vault(
+            SoloistConfig::new(dir.clone()),
+            Arc::new(crate::install::MemoryKeyVault::default()),
+        );
 
         if mgr.status().supported {
             // Simulate an enabled manager stuck in Error without an API key.

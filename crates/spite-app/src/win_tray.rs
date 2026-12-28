@@ -345,6 +345,14 @@ mod imp {
         }
     }
 
+    pub fn is_window_hidden() -> bool {
+        let raw = TRAY_HWND.load(Ordering::Relaxed);
+        if raw == 0 {
+            return false;
+        }
+        unsafe { !IsWindowVisible(HWND(raw as *mut _)).as_bool() }
+    }
+
     /// Called from the window subclass proc on `WM_TRAYICON` or tray `WM_COMMAND`.
     pub fn handle_window_message(
         hwnd: HWND,
@@ -388,6 +396,9 @@ mod imp {
     pub fn is_active() -> bool {
         false
     }
+    pub fn is_window_hidden() -> bool {
+        false
+    }
     pub fn update_tooltip(_tip: &str) {}
     pub fn show_window() {}
     pub fn hide_window() {}
@@ -399,8 +410,8 @@ mod imp {
 }
 
 pub use imp::{
-    drain_actions, hide_window, init, is_active, remove, set_egui_ctx, show_window,
-    toggle_window_visibility, update_tooltip,
+    drain_actions, hide_window, init, is_active, is_window_hidden, remove, set_egui_ctx,
+    show_window, toggle_window_visibility, update_tooltip,
 };
 
 #[cfg(windows)]

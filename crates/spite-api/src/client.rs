@@ -22,7 +22,7 @@ const API_BASE: &str = "https://api.spotify.com/v1";
 const MAX_RETRY_AFTER_SECS: u64 = 10;
 const MAX_RATE_LIMIT_RETRIES: u8 = 3;
 
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum ApiError {
     #[error("Spotify Web API is not signed in.")]
     NotAuthenticated,
@@ -120,6 +120,15 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
         .ok()
 }
 
+#[derive(Clone, Debug)]
+struct CoalescedGet {
+    status: u16,
+    etag: Option<String>,
+    body: Arc<String>,
+}
+
+type InFlightGetTx = tokio::sync::broadcast::Sender<Result<CoalescedGet, ApiError>>;
+
 /// Async client for the Official Spotify Web API (Personal-tier OpenAPI spec).
 pub struct SpotifyApiClient {
     http: Client,
@@ -127,6 +136,7 @@ pub struct SpotifyApiClient {
     base_url: String,
     quota_blocked_until: Mutex<Option<Instant>>,
     rate_limited_until: Mutex<Option<Instant>>,
+    in_flight_gets: Arc<Mutex<HashMap<String, InFlightGetTx>>>,
 }
 
 impl SpotifyApiClient {
@@ -143,6 +153,7 @@ impl SpotifyApiClient {
             base_url: API_BASE.to_owned(),
             quota_blocked_until: Mutex::new(None),
             rate_limited_until: Mutex::new(None),
+            in_flight_gets: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -154,11 +165,25 @@ impl SpotifyApiClient {
             base_url,
             quota_blocked_until: Mutex::new(None),
             rate_limited_until: Mutex::new(None),
+            in_flight_gets: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
     pub fn auth(&self) -> &Arc<SpotifyAuth> {
         &self.auth
+    }
+
+    /// Returns remaining Personal-tier quota cooldown seconds if currently blocked by `429 QUOTA_EXCEEDED`.
+    pub fn quota_blocked_remaining_secs(&self) -> Option<u64> {
+        let mut blocked = self.quota_blocked_until.lock();
+        if let Some(until) = *blocked {
+            let now = Instant::now();
+            if until > now {
+                return Some((until - now).as_secs().max(1));
+            }
+            *blocked = None;
+        }
+        None
     }
 
     // -----------------------------------------------------------------------
@@ -896,13 +921,105 @@ impl SpotifyApiClient {
     // Internal HTTP Transport with 401 Refresh, 403 Diagnostics & 429 Handling
     // -----------------------------------------------------------------------
 
+    async fn execute_get_coalesced(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        if_none_match: Option<&str>,
+    ) -> Result<CoalescedGet, ApiError> {
+        let mut key = String::with_capacity(path.len() + 64);
+        key.push_str(path);
+        for (k, v) in query {
+            key.push('&');
+            key.push_str(k);
+            key.push('=');
+            key.push_str(v);
+        }
+        if let Some(etag) = if_none_match {
+            key.push('|');
+            key.push_str(etag);
+        }
+
+        let (leader_tx, mut follower_rx) = {
+            let mut map = self.in_flight_gets.lock();
+            if let Some(existing) = map.get(&key) {
+                (None, Some(existing.subscribe()))
+            } else {
+                let (tx, _rx) = tokio::sync::broadcast::channel(1);
+                map.insert(key.clone(), tx.clone());
+                (Some(tx), None)
+            }
+        };
+
+        if let Some(ref mut rx) = follower_rx {
+            return match rx.recv().await {
+                Ok(res) => res,
+                Err(_) => {
+                    // Leader was dropped before sending; execute independently.
+                    self.execute_get_raw(path, query, if_none_match).await
+                }
+            };
+        }
+
+        struct InFlightGuard {
+            map: Arc<Mutex<HashMap<String, InFlightGetTx>>>,
+            key: String,
+        }
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                self.map.lock().remove(&self.key);
+            }
+        }
+        let _guard = InFlightGuard {
+            map: Arc::clone(&self.in_flight_gets),
+            key,
+        };
+
+        let result = self.execute_get_raw(path, query, if_none_match).await;
+        if let Some(tx) = leader_tx {
+            let _ = tx.send(result.clone());
+        }
+        result
+    }
+
+    async fn execute_get_raw(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        if_none_match: Option<&str>,
+    ) -> Result<CoalescedGet, ApiError> {
+        let resp = self
+            .execute(Method::GET, path, query, None::<&Value>, if_none_match)
+            .await?;
+        let status = resp.status().as_u16();
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let body = if status == StatusCode::NO_CONTENT.as_u16()
+            || status == StatusCode::NOT_MODIFIED.as_u16()
+        {
+            String::new()
+        } else {
+            resp.text()
+                .await
+                .map_err(|e| ApiError::Decode(e.to_string()))?
+        };
+        Ok(CoalescedGet {
+            status,
+            etag,
+            body: Arc::new(body),
+        })
+    }
+
     async fn get_json<T: DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<T, ApiError> {
-        self.send_json(Method::GET, path, query, None::<&Value>)
-            .await
+        let res = self.execute_get_coalesced(path, query, None).await?;
+        serde_json::from_str::<T>(&res.body).map_err(|e| ApiError::Decode(e.to_string()))
     }
 
     async fn get_optional_json<T: DeserializeOwned>(
@@ -910,16 +1027,12 @@ impl SpotifyApiClient {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<Option<T>, ApiError> {
-        let resp = self
-            .execute(Method::GET, path, query, None::<&Value>, None)
-            .await?;
-        if resp.status() == StatusCode::NO_CONTENT {
+        let res = self.execute_get_coalesced(path, query, None).await?;
+        if res.status == StatusCode::NO_CONTENT.as_u16() || res.body.trim().is_empty() {
             return Ok(None);
         }
-        let parsed = resp
-            .json::<T>()
-            .await
-            .map_err(|e| ApiError::Decode(e.to_string()))?;
+        let parsed =
+            serde_json::from_str::<T>(&res.body).map_err(|e| ApiError::Decode(e.to_string()))?;
         Ok(Some(parsed))
     }
 
@@ -929,22 +1042,18 @@ impl SpotifyApiClient {
         query: &[(&str, &str)],
         if_none_match: Option<&str>,
     ) -> Result<ConditionalResponse<T>, ApiError> {
-        let resp = self
-            .execute(Method::GET, path, query, None::<&Value>, if_none_match)
+        let res = self
+            .execute_get_coalesced(path, query, if_none_match)
             .await?;
-        if resp.status() == StatusCode::NOT_MODIFIED {
+        if res.status == StatusCode::NOT_MODIFIED.as_u16() {
             return Ok(ConditionalResponse::NotModified);
         }
-        let etag = resp
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let data = resp
-            .json::<T>()
-            .await
-            .map_err(|e| ApiError::Decode(e.to_string()))?;
-        Ok(ConditionalResponse::Modified { data, etag })
+        let data =
+            serde_json::from_str::<T>(&res.body).map_err(|e| ApiError::Decode(e.to_string()))?;
+        Ok(ConditionalResponse::Modified {
+            data,
+            etag: res.etag,
+        })
     }
 
     async fn send_json<B: Serialize + Sync, T: DeserializeOwned>(
@@ -1431,5 +1540,45 @@ mod tests {
         assert!(captured[2].0.contains("PUT /me/player/play?device_id=dev1"));
         assert!(captured[2].1.contains("\"context_uri\":\"spotify:playlist:pl1\""));
         assert!(captured[2].1.contains("\"position\":3"));
+    }
+
+    #[tokio::test]
+    async fn single_flight_coalesces_concurrent_identical_gets() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0_u8; 2048];
+                let _ = s.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let body = r#"{"id":"u1","display_name":"Coalesced"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let auth = SpotifyAuth::new_in_memory_authenticated(
+            "0123456789abcdef0123456789abcdef",
+            "tok_coalesce",
+        );
+        let client = SpotifyApiClient::with_base_url(auth, format!("http://{addr}"));
+
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let c = Arc::clone(&client);
+            handles.push(tokio::spawn(async move { c.me().await }));
+        }
+        for h in handles {
+            let profile = h.await.unwrap().unwrap();
+            assert_eq!(profile.id, "u1");
+            assert_eq!(profile.display_name.as_deref(), Some("Coalesced"));
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

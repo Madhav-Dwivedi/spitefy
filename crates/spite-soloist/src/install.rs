@@ -65,6 +65,53 @@ fn vault_for(service: &str) -> Result<keyring::Entry, String> {
     }
 }
 
+/// Abstraction over the Soloist API key secret store so tests can run
+/// without reading or mutating the developer's live OS credential store.
+pub(crate) trait KeyVault: Send + Sync {
+    fn load(&self) -> Result<Option<String>, String>;
+    fn save(&self, key: &str) -> Result<(), String>;
+    fn erase(&self) -> Result<(), String>;
+}
+
+pub(crate) struct OsKeyringVault;
+
+impl KeyVault for OsKeyringVault {
+    fn load(&self) -> Result<Option<String>, String> {
+        load_api_key_sync()
+    }
+
+    fn save(&self, key: &str) -> Result<(), String> {
+        save_api_key_sync(key)
+    }
+
+    fn erase(&self) -> Result<(), String> {
+        erase_api_key_sync()
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct MemoryKeyVault {
+    secret: parking_lot::Mutex<Option<String>>,
+}
+
+#[cfg(test)]
+impl KeyVault for MemoryKeyVault {
+    fn load(&self) -> Result<Option<String>, String> {
+        Ok(self.secret.lock().clone())
+    }
+
+    fn save(&self, key: &str) -> Result<(), String> {
+        *self.secret.lock() = Some(key.to_owned());
+        Ok(())
+    }
+
+    fn erase(&self) -> Result<(), String> {
+        *self.secret.lock() = None;
+        Ok(())
+    }
+}
+
 pub(crate) fn load_api_key_sync() -> Result<Option<String>, String> {
     match vault()?.get_password() {
         Ok(key) if !key.trim().is_empty() => Ok(Some(key)),

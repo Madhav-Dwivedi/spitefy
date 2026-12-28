@@ -253,6 +253,7 @@ fn classify_request(req: &UiRequest) -> RequestDomain {
         | UiRequest::SetRepeat(_)
         | UiRequest::AddToQueue(_)
         | UiRequest::PlayNext(_)
+        | UiRequest::PlaySearchTrack(_)
         | UiRequest::QueueReorder { .. }
         | UiRequest::QueueRemove(_)
         | UiRequest::QueueClearUpNext
@@ -271,6 +272,7 @@ fn classify_request(req: &UiRequest) -> RequestDomain {
 
         UiRequest::RefreshHomeMix
         | UiRequest::LoadMadeForYou { .. }
+        | UiRequest::LoadGenreMix { .. }
         | UiRequest::LoadDiscover { .. }
         | UiRequest::BuildRadio { .. }
         | UiRequest::SaveRadioAsPlaylist { .. }

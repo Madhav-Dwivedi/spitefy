@@ -4,8 +4,11 @@
 //! optional Last.fm similarity, and cached Spotify URI resolution.
 
 pub mod engine;
+pub mod genres;
 pub mod lastfm;
 pub mod listenbrainz;
+
+pub use genres::{GENRE_BROWSE_CARDS, GenreCardDef, find_genre_card};
 
 pub use engine::{
     ArtistRadioResult, DiscoveryEngine, DiscoveryError, DiscoveryPopularity, GenreShelf,
@@ -15,6 +18,7 @@ pub use engine::{
 pub use lastfm::{
     LastFmClient, LastFmError, LastFmTopTrack, SimilarArtistHit, SimilarTrackHit,
     parse_artist_top_tracks_json, parse_similar_artists_json, parse_similar_tracks_json,
+    parse_tag_top_tracks_json,
 };
 pub use listenbrainz::{
     CreatedForPlaylist, CreatedForTrack, FreshRelease, LbRadioTrack, ListenBrainzClient,

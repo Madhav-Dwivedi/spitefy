@@ -65,6 +65,11 @@ pub(super) async fn handle(
             engine.play_next(track);
             let _ = tx.send(UiResponse::Toast(format!("Playing next: {title}")));
         }
+        UiRequest::PlaySearchTrack(track) => {
+            if let Err(err) = engine.play_search_track(track).await {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
         UiRequest::QueueReorder { from, to } => {
             engine.queue_reorder(from, to);
         }

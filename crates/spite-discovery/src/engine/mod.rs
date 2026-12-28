@@ -386,4 +386,173 @@ impl DiscoveryEngine {
         }
         Ok(self.api.search_tracks_paginated(&query, limit).await?)
     }
+
+    /// Resolves "Fans Also Like" similar artists using Last.fm `artist.getSimilar`
+    /// and Spotify catalog resolution, cached for 7 days in `similar_artists_cache`.
+    pub async fn similar_artists(
+        &self,
+        artist_id: &str,
+        artist_name: &str,
+        lastfm_api_key: &str,
+        limit: usize,
+    ) -> Vec<Artist> {
+        const TTL_7D: i64 = 7 * 24 * 3600;
+        let max_items = limit.clamp(1, 12);
+        if let Ok(Some(cached_json)) = self.store.get_similar_artists_cache(artist_id, TTL_7D)
+            && let Ok(artists) = serde_json::from_str::<Vec<Artist>>(&cached_json)
+            && !artists.is_empty()
+        {
+            return artists.into_iter().take(max_items).collect();
+        }
+
+        let mut candidate_names: Vec<String> = Vec::new();
+        if !lastfm_api_key.trim().is_empty()
+            && let Ok(hits) = self
+                .lastfm
+                .artist_similar(lastfm_api_key, artist_name, max_items + 4)
+                .await
+        {
+            for h in hits {
+                if !h.name.trim().is_empty() && !h.name.eq_ignore_ascii_case(artist_name) {
+                    candidate_names.push(h.name);
+                }
+            }
+        }
+
+        let mut resolved: Vec<Artist> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        seen_ids.insert(artist_id.to_owned());
+
+        for name in candidate_names.into_iter().take(max_items + 2) {
+            if resolved.len() >= max_items {
+                break;
+            }
+            if let Ok(res) = self
+                .api
+                .search(&name, &[spite_api::SearchType::Artist], 3, 0)
+                .await
+                && let Some(paging) = res.artists
+                && let Some(matched) = paging.items.into_iter().find(|a| {
+                    !a.id.is_empty()
+                        && !seen_ids.contains(&a.id)
+                        && (a.name.eq_ignore_ascii_case(&name)
+                            || a.name
+                                .to_ascii_lowercase()
+                                .contains(&name.to_ascii_lowercase()))
+                })
+            {
+                seen_ids.insert(matched.id.clone());
+                resolved.push(matched);
+            }
+        }
+
+        if !resolved.is_empty()
+            && let Ok(json) = serde_json::to_string(&resolved)
+        {
+            let _ = self.store.put_similar_artists_cache(artist_id, &json);
+        }
+        resolved
+    }
+
+    /// Loads (or builds & caches for 24h) a playable Genre/Mood mix for a curated browse card.
+    pub async fn load_genre_mix(
+        &self,
+        slug: &str,
+        lastfm_api_key: &str,
+        force_refresh: bool,
+    ) -> Result<MadeForYouMix, DiscoveryError> {
+        const TTL_24H: i64 = 24 * 3600;
+        let card = crate::genres::find_genre_card(slug).unwrap_or(&crate::genres::GENRE_BROWSE_CARDS[0]);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        if !force_refresh
+            && let Ok(Some((_, cached_json))) = self.store.get_genre_mix_cache(card.slug, TTL_24H)
+            && let Ok(tracks) = serde_json::from_str::<Vec<Track>>(&cached_json)
+            && !tracks.is_empty()
+        {
+            let cover_urls: Vec<String> = tracks
+                .iter()
+                .filter_map(|t| t.album.images.first().map(|i| i.url.clone()))
+                .take(4)
+                .collect();
+            return Ok(MadeForYouMix {
+                id: format!("genre:{}", card.slug),
+                kind: MadeForYouKind::DailyMix,
+                title: card.title.to_owned(),
+                subtitle: card.subtitle.to_owned(),
+                description: format!("Curated {} tracks.", card.title),
+                accent_hint: format!(
+                    "#{:02x}{:02x}{:02x}",
+                    card.accent_rgb[0], card.accent_rgb[1], card.accent_rgb[2]
+                ),
+                cover_urls,
+                tracks,
+                updated_at: now,
+            });
+        }
+
+        let mut tracks: Vec<Track> = Vec::new();
+        let mut seen_uris: HashSet<String> = HashSet::new();
+
+        // 1. Try Last.fm tag.getTopTracks when configured and resolve via cached URI map.
+        if !lastfm_api_key.trim().is_empty()
+            && let Ok(hits) = self.lastfm.tag_top_tracks(lastfm_api_key, card.tag, 18).await
+        {
+            for hit in hits {
+                if tracks.len() >= 20 {
+                    break;
+                }
+                if let Ok(Some(t)) = self.resolve_track(&hit.artist, &hit.name, true).await
+                    && !t.uri.is_empty()
+                    && seen_uris.insert(t.uri.clone())
+                {
+                    tracks.push(t);
+                }
+            }
+        }
+
+        // 2. Top up via Spotify Personal-tier search (`genre:"..."`).
+        if tracks.len() < 15
+            && let Ok(sp_tracks) = self.genre_explore(card.tag, None, 20).await
+        {
+            for t in sp_tracks {
+                if tracks.len() >= 25 {
+                    break;
+                }
+                if !t.uri.is_empty() && seen_uris.insert(t.uri.clone()) {
+                    tracks.push(t);
+                }
+            }
+        }
+
+        if !tracks.is_empty()
+            && let Ok(json) = serde_json::to_string(&tracks)
+        {
+            let _ = self.store.put_genre_mix_cache(card.slug, card.title, &json);
+        }
+
+        let cover_urls: Vec<String> = tracks
+            .iter()
+            .filter_map(|t| t.album.images.first().map(|i| i.url.clone()))
+            .take(4)
+            .collect();
+
+        Ok(MadeForYouMix {
+            id: format!("genre:{}", card.slug),
+            kind: MadeForYouKind::DailyMix,
+            title: card.title.to_owned(),
+            subtitle: card.subtitle.to_owned(),
+            description: format!("Curated {} tracks.", card.title),
+            accent_hint: format!(
+                "#{:02x}{:02x}{:02x}",
+                card.accent_rgb[0], card.accent_rgb[1], card.accent_rgb[2]
+            ),
+            cover_urls,
+            tracks,
+            updated_at: now,
+        })
+    }
 }

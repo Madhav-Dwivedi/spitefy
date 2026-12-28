@@ -182,6 +182,8 @@ pub struct ArtistDetail {
     pub following: bool,
     pub top_tracks: Vec<TrackRef>,
     pub albums: Vec<AlbumSummary>,
+    #[serde(default)]
+    pub similar_artists: Vec<ArtistSummary>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

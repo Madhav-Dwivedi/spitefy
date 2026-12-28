@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const SCHEMA_VERSION: u32 = 4;
+const SCHEMA_VERSION: u32 = 5;
 static FOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
@@ -124,6 +124,105 @@ impl Store {
         Ok(Arc::new(Self {
             conn: Arc::new(Mutex::new(conn)),
         }))
+    }
+
+    pub fn get_similar_artists_cache(
+        &self,
+        artist_id: &str,
+        max_age_secs: i64,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock();
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT similar_json, updated_at FROM similar_artists_cache WHERE artist_id = ?1",
+                params![artist_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let now = now_epoch_secs();
+        Ok(row.and_then(|(json, updated_at)| {
+            (now.saturating_sub(updated_at) <= max_age_secs).then_some(json)
+        }))
+    }
+
+    pub fn put_similar_artists_cache(
+        &self,
+        artist_id: &str,
+        similar_json: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO similar_artists_cache (artist_id, similar_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(artist_id) DO UPDATE SET
+                 similar_json = excluded.similar_json,
+                 updated_at = excluded.updated_at",
+            params![artist_id, similar_json, now_epoch_secs()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_genre_mix_cache(
+        &self,
+        slug: &str,
+        max_age_secs: i64,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        let conn = self.conn.lock();
+        let row: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT title, tracks_json, updated_at FROM genre_mix_cache WHERE slug = ?1",
+                params![slug],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let now = now_epoch_secs();
+        Ok(row.and_then(|(title, json, updated_at)| {
+            (now.saturating_sub(updated_at) <= max_age_secs).then_some((title, json))
+        }))
+    }
+
+    pub fn put_genre_mix_cache(
+        &self,
+        slug: &str,
+        title: &str,
+        tracks_json: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO genre_mix_cache (slug, title, tracks_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(slug) DO UPDATE SET
+                 title = excluded.title,
+                 tracks_json = excluded.tracks_json,
+                 updated_at = excluded.updated_at",
+            params![slug, title, tracks_json, now_epoch_secs()],
+        )?;
+        Ok(())
+    }
+
+    /// Searches cached playlist tracks & play history offline by case-insensitive substring.
+    pub fn search_cached_track_jsons(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("%{needle}%");
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT track_json FROM (
+                 SELECT track_json, 0 AS prio FROM playlist_tracks WHERE LOWER(track_json) LIKE ?1
+                 UNION ALL
+                 SELECT track_json, 1 AS prio FROM play_history WHERE LOWER(track_json) LIKE ?1
+             ) ORDER BY prio ASC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![pattern, limit as i64], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn schema_version(&self) -> Result<u32, StoreError> {
@@ -1068,6 +1167,24 @@ fn configure_and_migrate(conn: &mut Connection) -> Result<(), StoreError> {
              );
              CREATE INDEX IF NOT EXISTS idx_playlist_folder_items_folder
                  ON playlist_folder_items (folder_id, sort_order ASC);",
+        )?;
+        tx.pragma_update(None, "user_version", 4_u32)?;
+        tx.commit()?;
+    }
+    if current_version < 5 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS similar_artists_cache (
+                 artist_id TEXT PRIMARY KEY,
+                 similar_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS genre_mix_cache (
+                 slug TEXT PRIMARY KEY,
+                 title TEXT NOT NULL,
+                 tracks_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );",
         )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;

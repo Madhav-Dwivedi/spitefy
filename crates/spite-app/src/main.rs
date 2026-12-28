@@ -5,6 +5,7 @@ mod bridge;
 mod covers;
 mod crash;
 mod fonts;
+mod keybindings;
 mod preset;
 mod renderer;
 mod shader;

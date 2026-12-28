@@ -189,6 +189,8 @@ pub fn parse_lrc(input: &str, provider: LyricsProvider) -> Option<Lyrics> {
             text,
             words,
             agent: None,
+            romanized: None,
+            translation: None,
         });
     }
 
@@ -216,6 +218,8 @@ pub fn parse_plain(input: &str, provider: LyricsProvider) -> Option<Lyrics> {
             text: l.to_owned(),
             words: Vec::new(),
             agent: None,
+            romanized: None,
+            translation: None,
         })
         .collect();
 

@@ -131,6 +131,8 @@ mod tests {
                 text: "Test line".to_owned(),
                 words: Vec::new(),
                 agent: None,
+                romanized: None,
+                translation: None,
             }],
             offset_ms: 350,
         };

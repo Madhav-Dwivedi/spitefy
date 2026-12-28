@@ -571,6 +571,8 @@ impl SpiteApp {
                             text: "I am on an island, no one to confide".into(),
                             words: Vec::new(),
                             agent: None,
+                            romanized: None,
+                            translation: None,
                         },
                         LyricLine {
                             start_ms: 120_000,
@@ -578,6 +580,8 @@ impl SpiteApp {
                             text: "Eight days straight, eight hours each and not one line".into(),
                             words: Vec::new(),
                             agent: None,
+                            romanized: None,
+                            translation: None,
                         },
                         LyricLine {
                             start_ms: 135_000,
@@ -585,6 +589,8 @@ impl SpiteApp {
                             text: "I can feel pressure start to possess my mind".into(),
                             words: Vec::new(),
                             agent: None,
+                            romanized: None,
+                            translation: None,
                         },
                         LyricLine {
                             start_ms: 152_000,
@@ -592,6 +598,8 @@ impl SpiteApp {
                             text: "So I'll take this beat I should delete to exercise".into(),
                             words: Vec::new(),
                             agent: None,
+                            romanized: None,
+                            translation: None,
                         },
                     ],
                 }))

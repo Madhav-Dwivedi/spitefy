@@ -3,6 +3,7 @@
 pub mod cache;
 pub mod lrc;
 pub mod providers;
+pub mod transliterate;
 pub mod ttml;
 
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,10 @@ pub struct LyricLine {
     pub words: Vec<LyricWord>,
     #[serde(default)]
     pub agent: Option<String>,
+    #[serde(default)]
+    pub romanized: Option<String>,
+    #[serde(default)]
+    pub translation: Option<String>,
 }
 
 /// Normalized lyrics document ready for display or disk caching.

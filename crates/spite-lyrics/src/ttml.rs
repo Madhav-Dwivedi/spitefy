@@ -161,6 +161,8 @@ pub fn parse_ttml(xml: &str, provider: LyricsProvider) -> Option<Lyrics> {
             text,
             words,
             agent,
+            romanized: None,
+            translation: None,
         });
     }
 

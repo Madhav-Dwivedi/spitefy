@@ -7,7 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+kakasi = "0.1"
 log.workspace = true
+pinyin = "0.10"
 reqwest.workspace = true
 roxmltree.workspace = true
 serde.workspace = true

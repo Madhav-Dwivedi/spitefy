@@ -14,11 +14,22 @@ use crate::state::UiState;
 use crate::theme;
 use crate::views::widgets;
 
-#[derive(Default)]
 pub struct KaraokeState {
     pub last_track_key: String,
     pub last_active_line: Option<usize>,
     pub manual_scroll_until: Option<Instant>,
+    pub show_romanized: bool,
+}
+
+impl Default for KaraokeState {
+    fn default() -> Self {
+        Self {
+            last_track_key: String::new(),
+            last_active_line: None,
+            manual_scroll_until: None,
+            show_romanized: true,
+        }
+    }
 }
 
 impl KaraokeState {
@@ -272,6 +283,30 @@ fn draw_loaded_lyrics(
                     resp.scroll_to_me(Some(Align::Center));
                 }
 
+                if karaoke.show_romanized
+                    && let Some(sub) = line.romanized.as_deref().or(line.translation.as_deref())
+                {
+                    let sub_col = if is_active {
+                        if on_dark_stage {
+                            Color32::from_rgba_unmultiplied(238, 240, 248, 200)
+                        } else {
+                            theme::text_dim()
+                        }
+                    } else if on_dark_stage {
+                        Color32::from_rgba_unmultiplied(220, 224, 236, 110)
+                    } else {
+                        theme::text_faint()
+                    };
+                    let sub_px = (font_size * 0.56).clamp(11.5, 16.5);
+                    if centered {
+                        ui.with_layout(egui::Layout::top_down(Align::Center), |ui| {
+                            ui.label(fonts::rich_regular(sub, sub_px, sub_col));
+                        });
+                    } else {
+                        ui.label(fonts::rich_regular(sub, sub_px, sub_col));
+                    }
+                }
+
                 let gap = if compact {
                     10.0
                 } else {
@@ -333,6 +368,21 @@ fn draw_loaded_lyrics(
                     track_key: track_key.to_owned(),
                     offset_ms: 0,
                 });
+            }
+        }
+
+        let has_romanized = lyrics
+            .lines
+            .iter()
+            .any(|l| l.romanized.is_some() || l.translation.is_some());
+        if has_romanized {
+            let rom_lbl = if karaoke.show_romanized {
+                "Romaji: On"
+            } else {
+                "Romaji: Off"
+            };
+            if small_chip(ui, rom_lbl, on_dark_stage).clicked() {
+                karaoke.show_romanized = !karaoke.show_romanized;
             }
         }
 

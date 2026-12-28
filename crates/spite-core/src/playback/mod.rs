@@ -1,5 +1,6 @@
 mod commands;
 mod local;
+pub mod queue;
 mod routing;
 mod state;
 #[cfg(test)]
@@ -23,6 +24,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use crate::jam::ConnectSessionMeta;
 use crate::model::{PlaybackSnapshot, PlaybackTarget, QueueSnapshot, TrackRef};
 
+pub use queue::VirtualQueue;
 pub use routing::{RouteTarget, choose_route};
 
 #[derive(Debug, Error)]
@@ -162,6 +164,7 @@ pub struct PlaybackController {
     local_shuffle: Mutex<bool>,
     local_repeat: Mutex<RepeatMode>,
     local_generation_handled: Mutex<u64>,
+    virtual_queue: Mutex<VirtualQueue>,
     cmd_lock: AsyncMutex<()>,
 }
 
@@ -195,6 +198,7 @@ impl PlaybackController {
             local_shuffle: Mutex::new(false),
             local_repeat: Mutex::new(RepeatMode::Off),
             local_generation_handled: Mutex::new(0),
+            virtual_queue: Mutex::new(VirtualQueue::default()),
             cmd_lock: AsyncMutex::new(()),
         })
     }
@@ -261,6 +265,7 @@ impl PlaybackController {
     }
 
     pub fn set_remote_upcoming(&self, upcoming: Vec<TrackRef>, autoplay_uris: Vec<String>) {
+        self.virtual_queue.lock().yield_to_remote();
         *self.soloist_base_queue.lock() = Vec::new();
         *self.remote_base_queue.lock() = upcoming;
         *self.extended_connect_tail.lock() = Vec::new();
@@ -268,5 +273,44 @@ impl PlaybackController {
             q.autoplay_uris = autoplay_uris;
         });
         self.refresh_context_lookahead_from_store();
+    }
+
+    pub fn play_next(&self, track: TrackRef) {
+        self.virtual_queue.lock().play_next(track);
+        self.refresh_virtual_queue_view();
+    }
+
+    pub fn queue_virtual_append(&self, track: TrackRef) {
+        self.virtual_queue.lock().append(track);
+        self.refresh_virtual_queue_view();
+    }
+
+    pub fn queue_reorder(&self, from: usize, to: usize) -> bool {
+        let changed = self.virtual_queue.lock().reorder(from, to);
+        if changed {
+            self.refresh_virtual_queue_view();
+        }
+        changed
+    }
+
+    pub fn queue_remove(&self, index: usize) -> bool {
+        let removed = self.virtual_queue.lock().remove(index).is_some();
+        if removed {
+            self.refresh_virtual_queue_view();
+        }
+        removed
+    }
+
+    pub fn queue_clear_up_next(&self) {
+        self.virtual_queue.lock().clear();
+        self.refresh_virtual_queue_view();
+    }
+
+    fn refresh_virtual_queue_view(&self) {
+        if matches!(self.snapshot_tx.borrow().target, PlaybackTarget::Local) {
+            self.rebuild_local_queue_snapshot();
+        } else {
+            self.rebuild_upcoming_queue();
+        }
     }
 }

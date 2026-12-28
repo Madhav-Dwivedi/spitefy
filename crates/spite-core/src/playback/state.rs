@@ -101,7 +101,12 @@ impl PlaybackController {
             .as_ref()
             .map(|t| t.uri.clone());
 
-        let (combined, lookahead_len) = {
+        let (combined, lookahead_len, vq_count, vq_active) = {
+            let vq_guard = self.virtual_queue.lock();
+            let vq_active = vq_guard.is_active();
+            let vq_items = vq_guard.items();
+            drop(vq_guard);
+
             let s_base = self.soloist_base_queue.lock().clone();
             let r_base = self.remote_base_queue.lock().clone();
             let tail = self.extended_connect_tail.lock().clone();
@@ -109,9 +114,20 @@ impl PlaybackController {
 
             let base = if !s_base.is_empty() { s_base } else { r_base };
             let mut out = Vec::with_capacity(
-                (base.len() + tail.len() + lookahead.len()).min(MAX_QUEUE_DEPTH),
+                (vq_items.len() + base.len() + tail.len() + lookahead.len()).min(MAX_QUEUE_DEPTH),
             );
             let mut seen = HashSet::new();
+            let mut vq_count = 0usize;
+            for t in vq_items {
+                if out.len() >= MAX_QUEUE_DEPTH {
+                    break;
+                }
+                if !t.uri.is_empty() {
+                    seen.insert(t.uri.clone());
+                    out.push(t);
+                    vq_count += 1;
+                }
+            }
             if let Some(ref cur) = current_uri {
                 seen.insert(cur.clone());
             }
@@ -133,7 +149,7 @@ impl PlaybackController {
                 }
             }
             let added_lookahead = out.len().saturating_sub(head_len);
-            (out, added_lookahead)
+            (out, added_lookahead, vq_count, vq_active)
         };
 
         let local_uris = self.prune_local_queued_uris(current_uri.as_deref(), &combined);
@@ -157,6 +173,14 @@ impl PlaybackController {
             }
             if q.context_lookahead_count != lookahead_len {
                 q.context_lookahead_count = lookahead_len;
+                changed = true;
+            }
+            if q.virtual_up_next_count != vq_count {
+                q.virtual_up_next_count = vq_count;
+                changed = true;
+            }
+            if q.virtual_queue_active != vq_active {
+                q.virtual_queue_active = vq_active;
                 changed = true;
             }
             changed

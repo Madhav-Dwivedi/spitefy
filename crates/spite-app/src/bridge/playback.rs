@@ -60,6 +60,31 @@ pub(super) async fn handle(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
+        UiRequest::PlayNext(track) => {
+            let title = track.name.clone();
+            engine.play_next(track);
+            let _ = tx.send(UiResponse::Toast(format!("Playing next: {title}")));
+        }
+        UiRequest::QueueReorder { from, to } => {
+            engine.queue_reorder(from, to);
+        }
+        UiRequest::QueueRemove(idx) => {
+            engine.queue_remove(idx);
+        }
+        UiRequest::QueueClearUpNext => {
+            engine.queue_clear_up_next();
+            let _ = tx.send(UiResponse::Toast("Cleared Up Next queue.".to_owned()));
+        }
+        UiRequest::SaveQueueAsPlaylist(name) => match engine.save_queue_as_playlist(&name).await {
+            Ok(saved_name) => {
+                let _ = tx.send(UiResponse::Toast(format!(
+                    "Saved queue as playlist \"{saved_name}\"."
+                )));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
         UiRequest::SetJamCompanion(on) => {
             engine.set_jam_companion(on);
             let _ = tx.send(UiResponse::Toast(if on {

@@ -379,6 +379,66 @@ impl AppEngine {
         Ok(())
     }
 
+    pub fn play_next(&self, track: TrackRef) {
+        self.playback.play_next(track);
+        self.sync_state();
+    }
+
+    pub fn queue_reorder(&self, from: usize, to: usize) -> bool {
+        let changed = self.playback.queue_reorder(from, to);
+        if changed {
+            self.sync_state();
+        }
+        changed
+    }
+
+    pub fn queue_remove(&self, index: usize) -> bool {
+        let removed = self.playback.queue_remove(index);
+        if removed {
+            self.sync_state();
+        }
+        removed
+    }
+
+    pub fn queue_clear_up_next(&self) {
+        self.playback.queue_clear_up_next();
+        self.sync_state();
+    }
+
+    pub async fn save_queue_as_playlist(&self, name: &str) -> Result<String, AppError> {
+        let trimmed = name.trim();
+        let final_name = if trimmed.is_empty() {
+            "Saved Queue"
+        } else {
+            trimmed
+        };
+        let mut uris: Vec<String> = Vec::new();
+        if let Some(cur) = self.playback.snapshot().current_track
+            && cur.uri.starts_with("spotify:track:")
+        {
+            uris.push(cur.uri);
+        }
+        for tr in self.playback.queue().upcoming {
+            if tr.uri.starts_with("spotify:track:") && !uris.contains(&tr.uri) {
+                uris.push(tr.uri);
+            }
+        }
+        if uris.is_empty() {
+            return Err(AppError::Message(
+                "No Spotify tracks in the current queue to save.".to_owned(),
+            ));
+        }
+        let created = self
+            .api
+            .create_playlist(final_name, Some("Saved from spitefy queue"), false)
+            .await?;
+        for chunk in uris.chunks(100) {
+            let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            self.api.add_playlist_items(&created.id, &refs, None).await?;
+        }
+        Ok(created.name)
+    }
+
     pub async fn activate_soloist(&self) -> Result<(), AppError> {
         if !self.soloist.status().logged_in {
             return Err(AppError::Message(self.soloist.not_ready_message()));

@@ -295,15 +295,27 @@ fn draw_queue(
         Vec::new()
     };
 
-    ui.label(fonts::rich_semibold(
-        if items.is_empty() {
-            "Up Next".to_owned()
-        } else {
-            format!("Up Next ({})", items.len())
-        },
-        13.0,
-        theme::text_dim(),
-    ));
+    let virtual_count = state.app.queue.virtual_up_next_count;
+    widgets::row_centered(ui, 28.0, |ui| {
+        ui.label(fonts::rich_semibold(
+            if items.is_empty() {
+                "Up Next".to_owned()
+            } else {
+                format!("Up Next ({})", items.len())
+            },
+            13.0,
+            theme::text_dim(),
+        ));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if !items.is_empty() && widgets::secondary_btn(ui, "Save Playlist").clicked() {
+                reqs.push(UiRequest::SaveQueueAsPlaylist("Spitefy Queue".to_owned()));
+            }
+            if virtual_count > 0 && widgets::secondary_btn(ui, "Clear").clicked() {
+                reqs.push(UiRequest::QueueClearUpNext);
+            }
+        });
+    });
     ui.add_space(6.0);
 
     if state.loading_queue && items.is_empty() {
@@ -357,7 +369,10 @@ fn draw_queue(
                     ));
                     ui.add_space(4.0);
                 }
-                let badge = if autoplay_uris.iter().any(|u| u == &tr.uri) {
+                let is_virtual_editable = idx < virtual_count;
+                let badge = if tr.uri.starts_with("spite:local:") {
+                    Some(("Local", theme::text_dim()))
+                } else if autoplay_uris.iter().any(|u| u == &tr.uri) {
                     Some(("Autoplay", accent))
                 } else if external_uris.iter().any(|u| u == &tr.uri) {
                     Some(("Jam", accent))
@@ -371,7 +386,66 @@ fn draw_queue(
                 } else {
                     tr.name.as_str()
                 };
-                let row = if let Some((badge_lbl, badge_col)) = badge {
+                let row = if is_virtual_editable {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let r = widgets::track_row(
+                            ui,
+                            covers,
+                            ("drawer_q", idx, &tr.uri),
+                            (w - 78.0).max(140.0),
+                            None,
+                            &tr.cover_url,
+                            title,
+                            &tr.artist_line(),
+                            None,
+                            tr.duration_ms,
+                            false,
+                            is_playing,
+                            !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id),
+                            accent,
+                            false,
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::ghost_icon_btn(ui, icon::X, 12.0, 22.0, "Remove").clicked()
+                            {
+                                reqs.push(UiRequest::QueueRemove(idx));
+                            }
+                            if idx + 1 < virtual_count
+                                && widgets::ghost_icon_btn(
+                                    ui,
+                                    icon::CHEVRON_DOWN,
+                                    12.0,
+                                    22.0,
+                                    "Move down",
+                                )
+                                .clicked()
+                            {
+                                reqs.push(UiRequest::QueueReorder {
+                                    from: idx,
+                                    to: idx + 1,
+                                });
+                            }
+                            if idx > 0
+                                && widgets::ghost_icon_btn(
+                                    ui,
+                                    icon::CHEVRON_UP,
+                                    12.0,
+                                    22.0,
+                                    "Move up",
+                                )
+                                .clicked()
+                            {
+                                reqs.push(UiRequest::QueueReorder {
+                                    from: idx,
+                                    to: idx - 1,
+                                });
+                            }
+                        });
+                        r
+                    })
+                    .inner
+                } else if let Some((badge_lbl, badge_col)) = badge {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let r = widgets::track_row(

@@ -277,6 +277,10 @@ pub struct QueueSnapshot {
     pub local_queued_uris: Vec<String>,
     #[serde(default)]
     pub context_lookahead_count: usize,
+    #[serde(default)]
+    pub virtual_up_next_count: usize,
+    #[serde(default)]
+    pub virtual_queue_active: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

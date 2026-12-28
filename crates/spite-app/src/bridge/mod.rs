@@ -252,6 +252,11 @@ fn classify_request(req: &UiRequest) -> RequestDomain {
         | UiRequest::SetShuffle(_)
         | UiRequest::SetRepeat(_)
         | UiRequest::AddToQueue(_)
+        | UiRequest::PlayNext(_)
+        | UiRequest::QueueReorder { .. }
+        | UiRequest::QueueRemove(_)
+        | UiRequest::QueueClearUpNext
+        | UiRequest::SaveQueueAsPlaylist(_)
         | UiRequest::SetJamCompanion(_)
         | UiRequest::SetJamSafeQueue(_)
         | UiRequest::DeactivateSoloist

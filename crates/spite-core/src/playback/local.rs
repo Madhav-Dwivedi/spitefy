@@ -23,13 +23,24 @@ impl PlaybackController {
 
     pub(super) fn rebuild_local_queue_snapshot(&self) {
         const MAX_QUEUE_DEPTH: usize = 85;
+        let vq_items = self.virtual_queue.lock().items();
+        let vq_active = self.virtual_queue.lock().is_active();
         let user_q: Vec<TrackRef> = self.local_user_queue.lock().iter().cloned().collect();
         let (tracks, idx) = self.local_queue.lock().clone();
         let shuffle = *self.local_shuffle.lock();
         let repeat = *self.local_repeat.lock();
 
         let mut upcoming = Vec::with_capacity(MAX_QUEUE_DEPTH);
-        let mut user_uris = Vec::with_capacity(user_q.len());
+        let mut user_uris = Vec::with_capacity(vq_items.len() + user_q.len());
+        let mut vq_count = 0usize;
+        for t in vq_items {
+            if upcoming.len() >= MAX_QUEUE_DEPTH {
+                break;
+            }
+            user_uris.push(t.uri.clone());
+            upcoming.push(t);
+            vq_count += 1;
+        }
         for t in user_q {
             if upcoming.len() >= MAX_QUEUE_DEPTH {
                 break;
@@ -59,6 +70,8 @@ impl PlaybackController {
             q.autoplay_uris.clear();
             q.local_queued_uris = user_uris;
             q.context_lookahead_count = 0;
+            q.virtual_up_next_count = vq_count;
+            q.virtual_queue_active = vq_active;
         });
     }
 
@@ -141,6 +154,27 @@ impl PlaybackController {
         }
 
         if advance {
+            let vnext_opt = self.virtual_queue.lock().pop_next();
+            if let Some(vnext) = vnext_opt {
+                if vnext.uri.starts_with("spite:local:") {
+                    return self.start_local_track_unlocked(vnext).await;
+                }
+                // Mixed queue handoff: Local -> Spotify Soloist
+                let _ = self.local_backend.stop().await;
+                self.snapshot_tx.send_modify(|cur| {
+                    if matches!(cur.target, PlaybackTarget::Local) {
+                        cur.target = PlaybackTarget::Soloist;
+                    }
+                });
+                if !self.soloist.status().is_active {
+                    let _ = self.soloist.send_command(SoloistCommand::Activate).await;
+                }
+                self.soloist
+                    .send_command(SoloistCommand::PlayUri(vnext.uri))
+                    .await?;
+                self.rebuild_upcoming_queue();
+                return Ok(());
+            }
             let queued_opt = self.local_user_queue.lock().pop_front();
             if let Some(queued) = queued_opt {
                 return self.start_local_track_unlocked(queued).await;

@@ -1,0 +1,191 @@
+//! Local Listening Stats & "Wrapped" aggregations built from SQLite `play_history`.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use spite_store::HistoryRecord;
+
+use crate::model::{TrackRef, TrackSource};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatsRange {
+    Days7,
+    #[default]
+    Days30,
+    Year,
+    AllTime,
+}
+
+impl StatsRange {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Days7 => "Last 7 Days",
+            Self::Days30 => "Last 30 Days",
+            Self::Year => "Past Year",
+            Self::AllTime => "All Time",
+        }
+    }
+
+    pub fn since_epoch(self) -> i64 {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        match self {
+            Self::Days7 => now.saturating_sub(7 * 86_400),
+            Self::Days30 => now.saturating_sub(30 * 86_400),
+            Self::Year => now.saturating_sub(365 * 86_400),
+            Self::AllTime => 0,
+        }
+    }
+
+    pub fn from_arg(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "7d" | "week" => Self::Days7,
+            "30d" | "month" => Self::Days30,
+            "year" | "365d" | "1y" => Self::Year,
+            _ => Self::AllTime,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListeningStats {
+    pub total_plays: u64,
+    pub total_ms: u64,
+    pub unique_tracks: usize,
+    pub unique_artists: usize,
+    pub local_plays: u64,
+    pub spotify_plays: u64,
+    pub top_tracks: Vec<(TrackRef, u64)>,
+    pub top_artists: Vec<(String, u64)>,
+    pub top_albums: Vec<(String, u64)>,
+    pub hourly_counts: [u32; 24],
+}
+
+pub fn compute_listening_stats(records: &[HistoryRecord], top_limit: usize) -> ListeningStats {
+    let mut stats = ListeningStats::default();
+    let mut track_counts: HashMap<String, (TrackRef, u64)> = HashMap::new();
+    let mut artist_counts: HashMap<String, u64> = HashMap::new();
+    let mut album_counts: HashMap<String, u64> = HashMap::new();
+    let mut unique_uris: HashSet<String> = HashSet::new();
+
+    for rec in records {
+        let Ok(track) = serde_json::from_str::<TrackRef>(&rec.track_json) else {
+            continue;
+        };
+        stats.total_plays += 1;
+        stats.total_ms += u64::from(track.duration_ms);
+        match track.source {
+            TrackSource::Local(_) => stats.local_plays += 1,
+            TrackSource::Spotify => stats.spotify_plays += 1,
+        }
+        let hour = ((rec.played_at.rem_euclid(86_400)) / 3600) as usize;
+        if hour < 24 {
+            stats.hourly_counts[hour] = stats.hourly_counts[hour].saturating_add(1);
+        }
+
+        if !track.uri.is_empty() {
+            unique_uris.insert(track.uri.clone());
+            track_counts
+                .entry(track.uri.clone())
+                .and_modify(|e| e.1 += 1)
+                .or_insert((track.clone(), 1));
+        }
+        for art in &track.artists {
+            let trimmed = art.trim();
+            if !trimmed.is_empty() {
+                *artist_counts.entry(trimmed.to_owned()).or_insert(0) += 1;
+            }
+        }
+        if !track.album_name.trim().is_empty() {
+            *album_counts
+                .entry(track.album_name.trim().to_owned())
+                .or_insert(0) += 1;
+        }
+    }
+
+    stats.unique_tracks = unique_uris.len();
+    stats.unique_artists = artist_counts.len();
+
+    let mut tracks_vec: Vec<(TrackRef, u64)> = track_counts.into_values().collect();
+    tracks_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
+    tracks_vec.truncate(top_limit);
+    stats.top_tracks = tracks_vec;
+
+    let mut artists_vec: Vec<(String, u64)> = artist_counts.into_iter().collect();
+    artists_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    artists_vec.truncate(top_limit);
+    stats.top_artists = artists_vec;
+
+    let mut albums_vec: Vec<(String, u64)> = album_counts.into_iter().collect();
+    albums_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    albums_vec.truncate(top_limit);
+    stats.top_albums = albums_vec;
+
+    stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_top_tracks_artists_and_hourly_distribution() {
+        let t1 = TrackRef {
+            id: "1".into(),
+            uri: "spotify:track:1".into(),
+            name: "Midnight".into(),
+            artists: vec!["Synth Artist".into()],
+            album_name: "Neon".into(),
+            duration_ms: 180_000,
+            source: TrackSource::Spotify,
+            ..TrackRef::default()
+        };
+        let t2 = TrackRef {
+            id: "2".into(),
+            uri: "spite:local:C:/a.flac".into(),
+            name: "Dawn".into(),
+            artists: vec!["Local Artist".into()],
+            album_name: "Morning".into(),
+            duration_ms: 200_000,
+            source: TrackSource::Local(std::path::PathBuf::from("C:/a.flac")),
+            ..TrackRef::default()
+        };
+        let recs = vec![
+            HistoryRecord {
+                id: 1,
+                uri: t1.uri.clone(),
+                track_json: serde_json::to_string(&t1).unwrap(),
+                context_uri: None,
+                played_at: 3600 * 14,
+            },
+            HistoryRecord {
+                id: 2,
+                uri: t1.uri.clone(),
+                track_json: serde_json::to_string(&t1).unwrap(),
+                context_uri: None,
+                played_at: 3600 * 14 + 300,
+            },
+            HistoryRecord {
+                id: 3,
+                uri: t2.uri.clone(),
+                track_json: serde_json::to_string(&t2).unwrap(),
+                context_uri: None,
+                played_at: 3600 * 22,
+            },
+        ];
+
+        let stats = compute_listening_stats(&recs, 5);
+        assert_eq!(stats.total_plays, 3);
+        assert_eq!(stats.spotify_plays, 2);
+        assert_eq!(stats.local_plays, 1);
+        assert_eq!(stats.unique_tracks, 2);
+        assert_eq!(stats.top_tracks[0].0.name, "Midnight");
+        assert_eq!(stats.top_tracks[0].1, 2);
+        assert_eq!(stats.hourly_counts[14], 2);
+        assert_eq!(stats.hourly_counts[22], 1);
+    }
+}

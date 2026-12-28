@@ -292,6 +292,13 @@ impl AppEngine {
         Ok(())
     }
 
+    pub fn listening_stats(&self, range: crate::stats::StatsRange) -> Result<crate::stats::ListeningStats, AppError> {
+        let rows = self
+            .store
+            .list_history_since(range.since_epoch(), 100_000)?;
+        Ok(crate::stats::compute_listening_stats(&rows, 15))
+    }
+
     pub fn set_auto_check_updates(&self, enabled: bool) -> Result<(), AppError> {
         self.save_settings(|s| s.auto_check_updates = enabled)?;
         Ok(())

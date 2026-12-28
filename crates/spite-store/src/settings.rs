@@ -64,6 +64,10 @@ pub struct AppSettings {
     pub dismissed_update_tag: String,
     #[serde(default = "default_true")]
     pub release_radar_notifications: bool,
+    #[serde(default)]
+    pub keybindings: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub global_hotkeys: std::collections::BTreeMap<String, String>,
 }
 
 fn default_true() -> bool {
@@ -110,6 +114,8 @@ impl Default for AppSettings {
             last_update_check_epoch: 0,
             dismissed_update_tag: String::new(),
             release_radar_notifications: default_true(),
+            keybindings: std::collections::BTreeMap::new(),
+            global_hotkeys: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -218,6 +224,8 @@ mod tests {
             last_update_check_epoch: 1700000000,
             dismissed_update_tag: "v0.3.0".into(),
             release_radar_notifications: false,
+            keybindings: std::collections::BTreeMap::new(),
+            global_hotkeys: std::collections::BTreeMap::new(),
         };
         original.save_atomic(&path).unwrap();
         let loaded = AppSettings::load_or_default(&path);

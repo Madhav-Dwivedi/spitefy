@@ -375,6 +375,7 @@ pub struct UiState {
 
     pub mini_player: bool,
     pub mini_always_on_top: bool,
+    pub mini_player_mode: u8, // 0=Card, 1=MicroBar, 2=LyricsStrip
     pub saved_window_size: Option<Vec2>,
     pub saved_window_maximized: bool,
 
@@ -542,6 +543,7 @@ impl UiState {
             last_nav_action_secs: -10.0,
             mini_player: false,
             mini_always_on_top: true,
+            mini_player_mode: 0,
             saved_window_size: None,
             saved_window_maximized: false,
             command_palette_open: false,

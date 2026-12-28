@@ -18,7 +18,24 @@ use crate::theme;
 use crate::views::{now_playing, titlebar, widgets};
 
 pub const MINI_SIZE: egui::Vec2 = vec2(388.0, 156.0);
-pub const MINI_MIN_SIZE: egui::Vec2 = vec2(320.0, 136.0);
+pub const MINI_MIN_SIZE: egui::Vec2 = vec2(320.0, 56.0);
+pub const MICRO_SIZE: egui::Vec2 = vec2(364.0, 66.0);
+pub const LYRICS_STRIP_SIZE: egui::Vec2 = vec2(468.0, 82.0);
+
+fn size_for_mode(mode: u8) -> egui::Vec2 {
+    match mode {
+        1 => MICRO_SIZE,
+        2 => LYRICS_STRIP_SIZE,
+        _ => MINI_SIZE,
+    }
+}
+
+pub fn cycle_mode(ctx: &egui::Context, state: &mut UiState) {
+    state.mini_player_mode = (state.mini_player_mode + 1) % 3;
+    ctx.send_viewport_cmd(ViewportCommand::InnerSize(size_for_mode(
+        state.mini_player_mode,
+    )));
+}
 
 pub fn toggle(ctx: &egui::Context, state: &mut UiState) {
     if !state.mini_player {
@@ -42,7 +59,9 @@ pub fn toggle(ctx: &egui::Context, state: &mut UiState) {
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(MINI_MIN_SIZE));
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(MINI_SIZE));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size_for_mode(
+            state.mini_player_mode,
+        )));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if state.mini_always_on_top {
             WindowLevel::AlwaysOnTop
         } else {
@@ -90,10 +109,23 @@ pub fn draw(
         || (active_p.app.page_bg == PageBg::Same
             && state.app.settings.bg_speed > 0.0
             && active_p.background.speed > 0.0);
-    if animated_bg {
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
-    } else if is_playing {
-        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    let minimized = ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
+    let hidden_in_tray = crate::win_tray::is_window_hidden();
+    if !minimized && !hidden_in_tray {
+        if animated_bg {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        } else if is_playing {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    if state.mini_player_mode == 1 {
+        draw_micro_bar(&mut content, inner, state, covers, accent, is_playing, reqs);
+        return;
+    }
+    if state.mini_player_mode == 2 {
+        draw_lyrics_strip(&mut content, inner, state, accent, pos_ms, is_playing, reqs);
+        return;
     }
 
     let scrubber_h = 22.0;
@@ -141,7 +173,7 @@ pub fn draw(
                     ui.spacing_mut().item_spacing.y = 2.0;
                     // Title + compact window chrome controls
                     let title_row_w = right_w;
-                    let btns_w = 80.0;
+                    let btns_w = 106.0;
                     let text_w = (title_row_w - btns_w - 6.0).max(60.0);
                     let (row_rect, _) = ui.allocate_exact_size(vec2(title_row_w, 24.0), Sense::hover());
                     let title = state
@@ -194,6 +226,17 @@ pub fn draw(
                     .clicked()
                     {
                         toggle(ui.ctx(), state);
+                    }
+                    if widgets::ghost_icon_btn(
+                        &mut b_ui,
+                        icon::MINIMIZE_2,
+                        13.0,
+                        24.0,
+                        "Switch Mini Player layout (Card / Micro / Lyrics)",
+                    )
+                    .clicked()
+                    {
+                        cycle_mode(ui.ctx(), state);
                     }
                     let pin_glyph = if state.mini_always_on_top {
                         icon::PIN
@@ -372,4 +415,203 @@ pub fn draw(
     });
 
     let _ = pos2(0.0, 0.0);
+}
+
+fn draw_micro_bar(
+    ui: &mut Ui,
+    inner: Rect,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    accent: Color32,
+    is_playing: bool,
+    reqs: &mut Vec<UiRequest>,
+) {
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let art_dim = inner.height().clamp(34.0, 44.0);
+        let (art_rect, art_resp) = ui.allocate_exact_size(vec2(art_dim, art_dim), Sense::click());
+        let cover_url = state
+            .app
+            .playback
+            .current_track
+            .as_ref()
+            .map(|t| t.cover_url.as_str())
+            .unwrap_or("");
+        widgets::paint_cover(
+            ui,
+            covers,
+            cover_url,
+            art_rect,
+            6.0,
+            false,
+            if art_resp.hovered() { 1.0 } else { 0.0 },
+            0.04,
+            0.20,
+            Color32::WHITE,
+        );
+        if art_resp.clicked() {
+            toggle(ui.ctx(), state);
+        }
+
+        let title = state
+            .app
+            .playback
+            .current_track
+            .as_ref()
+            .map(|t| t.name.as_str())
+            .unwrap_or("Nothing playing");
+        let text_w = (inner.width() - art_dim - 168.0).max(70.0);
+        let gal = widgets::truncate_to_width(
+            ui.painter(),
+            title,
+            fonts::semibold(13.0),
+            theme::text(),
+            text_w,
+        );
+        let (gr, _) = ui.allocate_exact_size(vec2(text_w, gal.size().y), Sense::hover());
+        ui.painter().galley(gr.min, gal, theme::text());
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if widgets::ghost_icon_btn(ui, icon::MAXIMIZE_2, 13.0, 24.0, "Expand").clicked() {
+                toggle(ui.ctx(), state);
+            }
+            if widgets::ghost_icon_btn(ui, icon::MINIMIZE_2, 13.0, 24.0, "Switch layout").clicked()
+            {
+                cycle_mode(ui.ctx(), state);
+            }
+            if widgets::ghost_icon_btn(ui, icon::SKIP_FORWARD, 13.5, 24.0, "Next").clicked() {
+                reqs.push(UiRequest::Next);
+            }
+            let pp_glyph = if is_playing { icon::PAUSE } else { icon::PLAY };
+            if widgets::ghost_icon_btn_colored(
+                ui,
+                pp_glyph,
+                14.5,
+                26.0,
+                theme::accent_fg(accent),
+                theme::text(),
+                if is_playing { "Pause" } else { "Play" },
+            )
+            .clicked()
+            {
+                reqs.push(if is_playing {
+                    UiRequest::Pause
+                } else {
+                    UiRequest::Play
+                });
+            }
+            if widgets::ghost_icon_btn(ui, icon::SKIP_BACK, 13.5, 24.0, "Previous").clicked() {
+                reqs.push(UiRequest::Prev);
+            }
+        });
+    });
+}
+
+fn draw_lyrics_strip(
+    ui: &mut Ui,
+    inner: Rect,
+    state: &mut UiState,
+    accent: Color32,
+    pos_ms: u32,
+    is_playing: bool,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let active_line = state
+        .app
+        .playback
+        .current_track
+        .as_ref()
+        .and_then(|t| state.lyrics_cache.get(&t.uri))
+        .and_then(|res| res.as_ref().ok())
+        .and_then(|opt| opt.as_ref())
+        .and_then(|lyr| {
+            lyr.active_line_at(pos_ms)
+                .and_then(|idx| lyr.lines.get(idx))
+                .map(|l| (l.text.clone(), l.romanized.clone()))
+        });
+
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let text_w = (inner.width() - 126.0).max(120.0);
+        ui.allocate_ui_with_layout(
+            vec2(text_w, inner.height()),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.add_space(4.0);
+                if let Some((line, rom)) = active_line {
+                    let gal = widgets::truncate_to_width(
+                        ui.painter(),
+                        &line,
+                        fonts::semibold(14.5),
+                        theme::text(),
+                        text_w,
+                    );
+                    let (gr, _) = ui.allocate_exact_size(vec2(text_w, gal.size().y), Sense::hover());
+                    ui.painter().galley(gr.min, gal, theme::text());
+                    if let Some(r) = rom {
+                        let rgal = widgets::truncate_to_width(
+                            ui.painter(),
+                            &r,
+                            fonts::regular(11.5),
+                            theme::text_dim(),
+                            text_w,
+                        );
+                        let (rr, _) =
+                            ui.allocate_exact_size(vec2(text_w, rgal.size().y), Sense::hover());
+                        ui.painter().galley(rr.min, rgal, theme::text_dim());
+                    }
+                } else {
+                    let fallback = state
+                        .app
+                        .playback
+                        .current_track
+                        .as_ref()
+                        .map(|t| format!("{} — {}", t.name, t.artist_line()))
+                        .unwrap_or_else(|| "No synced lyrics".to_owned());
+                    let gal = widgets::truncate_to_width(
+                        ui.painter(),
+                        &fallback,
+                        fonts::regular(13.0),
+                        theme::text_dim(),
+                        text_w,
+                    );
+                    let (gr, _) = ui.allocate_exact_size(vec2(text_w, gal.size().y), Sense::hover());
+                    ui.painter().galley(gr.min, gal, theme::text_dim());
+                }
+            },
+        );
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if widgets::ghost_icon_btn(ui, icon::MAXIMIZE_2, 13.0, 24.0, "Expand").clicked() {
+                toggle(ui.ctx(), state);
+            }
+            if widgets::ghost_icon_btn(ui, icon::MINIMIZE_2, 13.0, 24.0, "Switch layout").clicked()
+            {
+                cycle_mode(ui.ctx(), state);
+            }
+            if widgets::ghost_icon_btn(ui, icon::SKIP_FORWARD, 13.5, 24.0, "Next").clicked() {
+                reqs.push(UiRequest::Next);
+            }
+            let pp_glyph = if is_playing { icon::PAUSE } else { icon::PLAY };
+            if widgets::ghost_icon_btn_colored(
+                ui,
+                pp_glyph,
+                14.5,
+                26.0,
+                theme::accent_fg(accent),
+                theme::text(),
+                if is_playing { "Pause" } else { "Play" },
+            )
+            .clicked()
+            {
+                reqs.push(if is_playing {
+                    UiRequest::Pause
+                } else {
+                    UiRequest::Play
+                });
+            }
+        });
+    });
 }

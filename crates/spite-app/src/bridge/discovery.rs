@@ -171,13 +171,16 @@ pub(super) async fn handle(
             }
         },
         UiRequest::OpenExternalUrl(url) => {
-            if is_allowed_spotify_web_url(&url) {
+            let allowed = is_allowed_spotify_web_url(&url)
+                || url.starts_with("https://github.com/Madhav-Dwivedi/spitefy/")
+                || url == "ms-settings:apps-volume";
+            if allowed {
                 if let Err(err) = open_browser(&url) {
                     let _ = tx.send(UiResponse::Error(err));
                 }
             } else {
                 let _ = tx.send(UiResponse::Error(
-                    "Refused to open non-Spotify external URL.".to_owned(),
+                    "Refused to open untrusted external URL.".to_owned(),
                 ));
             }
         }

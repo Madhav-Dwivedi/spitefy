@@ -46,7 +46,8 @@ pub async fn fetch_lyrics(
         return Ok(None);
     }
 
-    if let Some(cached) = cache::load_cached(cache_dir, &query.track_key) {
+    if let Some(mut cached) = cache::load_cached(cache_dir, &query.track_key) {
+        crate::transliterate::romanize_lyrics(&mut cached);
         return Ok(Some(cached));
     }
 
@@ -56,6 +57,7 @@ pub async fn fetch_lyrics(
     }
 
     if let Some(mut lyrics) = resolved {
+        crate::transliterate::romanize_lyrics(&mut lyrics);
         cache::save_cached(cache_dir, &query.track_key, &lyrics);
         if let Some(override_ms) = cache::load_offset_override(cache_dir, &query.track_key) {
             lyrics.offset_ms = override_ms;

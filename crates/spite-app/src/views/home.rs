@@ -21,7 +21,96 @@ pub fn draw(
     let now = state.last_frame;
     let entered = state.page_changed_secs;
 
-    // Compact top header row
+    draw_home_header(ui, state, accent, reqs);
+    ui.add_space(10.0);
+
+    if !state.app.auth.connected {
+        empty_panel(
+            ui,
+            "You are not signed in to Spotify yet. Open Setup Wizard or Settings to connect your Spotify Personal-tier app.",
+        );
+        return;
+    }
+
+    if state.loading_home && !state.home_loaded {
+        widgets::row_centered(ui, 24.0, |ui| {
+            let r = ui
+                .allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover())
+                .0;
+            widgets::paint_loader(ui, r.center(), 8.0, accent);
+            ui.add_space(6.0);
+            ui.label(fonts::rich_regular(
+                "Loading your Spotify dashboard…",
+                13.5,
+                theme::text_dim(),
+            ));
+        });
+        return;
+    }
+
+    let playing_ctx = state.app.playback.context_uri.clone().unwrap_or_default();
+    let current_uri = state
+        .app
+        .playback
+        .current_track
+        .as_ref()
+        .map(|t| t.uri.clone())
+        .unwrap_or_default();
+    let filter = if state.page_filter_open {
+        state.page_filter_query.trim().to_owned()
+    } else {
+        String::new()
+    };
+
+    if arrive::step(ui, entered, now, 0).alpha > 0.01 {
+        draw_recent_playlists_section(ui, state, covers, &playing_ctx, &filter, accent, reqs);
+    }
+    ui.add_space(16.0);
+
+    let made_mixes = state.home.made_for_you.clone();
+    draw_made_for_you_shelf(
+        ui,
+        &made_mixes,
+        state.made_for_you_loading,
+        &filter,
+        state,
+        covers,
+        "home_made_for_you",
+        accent,
+        reqs,
+    );
+    ui.add_space(16.0);
+
+    if arrive::step(ui, entered, now, 1).alpha > 0.01 {
+        draw_quick_picks_section(ui, state, covers, &current_uri, &filter, accent, reqs);
+    }
+    ui.add_space(16.0);
+
+    if arrive::step(ui, entered, now, 2).alpha > 0.01 {
+        draw_top_tracks_section(ui, state, covers, &current_uri, &filter, accent, reqs);
+    }
+    ui.add_space(16.0);
+
+    if arrive::step(ui, entered, now, 3).alpha > 0.01 {
+        draw_home_mix_section(ui, state, covers, &current_uri, &filter, accent, reqs);
+    }
+    ui.add_space(16.0);
+
+    if arrive::step(ui, entered, now, 4).alpha > 0.01 && !state.home.saved_albums.is_empty() {
+        draw_saved_albums_section(ui, state, covers, &playing_ctx, &filter, accent, reqs);
+    }
+
+    if arrive::step(ui, entered, now, 5).alpha > 0.01 && !state.home.top_artists.is_empty() {
+        draw_top_artists_section(ui, state, covers, &playing_ctx, &filter, accent, reqs);
+    }
+}
+
+fn draw_home_header(
+    ui: &mut Ui,
+    state: &mut UiState,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
     widgets::row_centered(ui, 34.0, |ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.label(fonts::rich_bold("Home", 22.0, theme::text()));
@@ -50,461 +139,431 @@ pub fn draw(
             }
         });
     });
-    ui.add_space(10.0);
+}
 
-    if !state.app.auth.connected {
+fn draw_recent_playlists_section(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    playing_ctx: &str,
+    filter: &str,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let all_pls = &state.home.quick_playlists;
+    let pls: Vec<PlaylistSummary> = all_pls
+        .iter()
+        .filter(|pl| widgets::matches_filter(filter, &[&pl.name, &pl.owner_name]))
+        .take(16)
+        .cloned()
+        .collect();
+    if all_pls.is_empty() {
+        widgets::section_heading(
+            ui,
+            "Recently Played Playlists",
+            Some("Playlists from your listening history"),
+        );
+        ui.add_space(6.0);
         empty_panel(
             ui,
-            "You are not signed in to Spotify yet. Open Setup Wizard or Settings to connect your Spotify Personal-tier app.",
+            "No recently played playlists yet. Play any playlist to see it here!",
         );
-        return;
-    }
-
-    if state.loading_home && !state.home_loaded {
-        widgets::row_centered(ui, 24.0, |ui| {
-            let r = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover()).0;
-            widgets::paint_loader(ui, r.center(), 8.0, accent);
-            ui.add_space(6.0);
-            ui.label(fonts::rich_regular(
-                "Loading your Spotify dashboard…",
-                13.5,
-                theme::text_dim(),
-            ));
-        });
-        return;
-    }
-
-    let playing_ctx = state.app.playback.context_uri.clone().unwrap_or_default();
-    let current_uri = state
-        .app
-        .playback
-        .current_track
-        .as_ref()
-        .map(|t| t.uri.clone())
-        .unwrap_or_default();
-    let filter = if state.page_filter_open {
-        state.page_filter_query.trim().to_owned()
+    } else if pls.is_empty() {
+        widgets::section_heading(ui, "Recently Played Playlists", Some("Jump back in"));
+        ui.add_space(6.0);
+        empty_panel(
+            ui,
+            &format!("No Recently Played Playlists match \"{filter}\"."),
+        );
     } else {
-        String::new()
-    };
-
-    // Section 0: Recently Played Playlists shelf
-    let a0 = arrive::step(ui, entered, now, 0);
-    if a0.alpha > 0.01 {
-        let all_pls = &state.home.quick_playlists;
-        let pls: Vec<PlaylistSummary> = all_pls
-            .iter()
-            .filter(|pl| widgets::matches_filter(&filter, &[&pl.name, &pl.owner_name]))
-            .take(16)
-            .cloned()
-            .collect();
-        if all_pls.is_empty() {
-            widgets::section_heading(
-                ui,
-                "Recently Played Playlists",
-                Some("Playlists from your listening history"),
-            );
-            ui.add_space(6.0);
-            empty_panel(
-                ui,
-                "No recently played playlists yet. Play any playlist to see it here!",
-            );
-        } else if pls.is_empty() {
-            widgets::section_heading(ui, "Recently Played Playlists", Some("Jump back in"));
-            ui.add_space(6.0);
-            empty_panel(
-                ui,
-                &format!("No Recently Played Playlists match \"{filter}\"."),
-            );
-        } else {
-            widgets::horizontal_shelf(
-                ui,
-                "home_quick_playlists",
-                "Recently Played Playlists",
-                Some("Jump back in"),
-                192.0,
-                |ui| {
-                    for pl in &pls {
-                        let is_playing = playing_ctx == pl.uri;
-                        let card = widgets::media_card(
-                            ui,
-                            covers,
-                            ("home_pl", &pl.id),
-                            148.0,
-                            &pl.name,
-                            &format!("{} tracks", pl.track_count),
-                            &pl.cover_url,
-                            false,
-                            is_playing,
-                            accent,
+        widgets::horizontal_shelf(
+            ui,
+            "home_quick_playlists",
+            "Recently Played Playlists",
+            Some("Jump back in"),
+            192.0,
+            |ui| {
+                for pl in &pls {
+                    let is_playing = playing_ctx == pl.uri;
+                    let card = widgets::media_card(
+                        ui,
+                        covers,
+                        ("home_pl", &pl.id),
+                        148.0,
+                        &pl.name,
+                        &format!("{} tracks", pl.track_count),
+                        &pl.cover_url,
+                        false,
+                        is_playing,
+                        accent,
+                    );
+                    if card.play {
+                        reqs.push(UiRequest::PlayUri(pl.uri.clone()));
+                    } else if card.open {
+                        state.loading_detail = true;
+                        state.navigate(Route::Playlist(pl.id.clone()));
+                        reqs.push(UiRequest::LoadPlaylist(pl.id.clone()));
+                    } else if card.menu {
+                        let pos = card
+                            .menu_pos
+                            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                            .unwrap_or(ui.cursor().min);
+                        state.open_context_menu(
+                            ui.ctx(),
+                            pos,
+                            ContextMenuTarget::Playlist(pl.clone()),
                         );
-                        if card.play {
-                            reqs.push(UiRequest::PlayUri(pl.uri.clone()));
-                        } else if card.open {
-                            state.loading_detail = true;
-                            state.navigate(Route::Playlist(pl.id.clone()));
-                            reqs.push(UiRequest::LoadPlaylist(pl.id.clone()));
-                        } else if card.menu {
-                            let pos = card
-                                .menu_pos
-                                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                                .unwrap_or(ui.cursor().min);
-                            state.open_context_menu(
-                                ui.ctx(),
-                                pos,
-                                ContextMenuTarget::Playlist(pl.clone()),
-                            );
-                        }
                     }
-                },
-            );
-        }
+                }
+            },
+        );
     }
-    ui.add_space(16.0);
+}
 
-    // Section 0b: Personalized "Made For You" mixes (Daylist, Daily Mix, On Repeat, Repeat Rewind)
-    let made_mixes = state.home.made_for_you.clone();
-    draw_made_for_you_shelf(
+fn draw_quick_picks_section(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    current_uri: &str,
+    filter: &str,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let recent = state.home.recently_played.clone();
+    if recent.is_empty() {
+        widgets::section_heading(ui, "Quick Picks", Some("Recently played on Spotify"));
+        ui.add_space(6.0);
+        empty_panel(ui, "No recently played tracks yet.");
+        return;
+    }
+    let filtered: Vec<TrackRef> = recent
+        .into_iter()
+        .filter(|t| widgets::matches_filter(filter, &[&t.name, &t.artist_line(), &t.album_name]))
+        .collect();
+    if filtered.is_empty() {
+        widgets::section_heading(ui, "Quick Picks", Some("Recently played on Spotify"));
+        ui.add_space(6.0);
+        empty_panel(ui, &format!("No Quick Picks match \"{filter}\"."));
+    } else {
+        draw_song_grid(
+            ui,
+            &filtered,
+            24,
+            "home_recent",
+            "Quick Picks",
+            Some("Recently played on Spotify"),
+            current_uri,
+            state,
+            covers,
+            accent,
+            reqs,
+            |_| {},
+        );
+    }
+}
+
+fn draw_top_tracks_section(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    current_uri: &str,
+    filter: &str,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    const RANGES: [(TimeRange, &str); 3] = [
+        (TimeRange::ShortTerm, "4 Weeks"),
+        (TimeRange::MediumTerm, "6 Months"),
+        (TimeRange::LongTerm, "All Time"),
+    ];
+    let top_tracks = state.home.top_tracks.clone();
+    let filtered: Vec<TrackRef> = top_tracks
+        .iter()
+        .filter(|t| widgets::matches_filter(filter, &[&t.name, &t.artist_line(), &t.album_name]))
+        .cloned()
+        .collect();
+    if top_tracks.is_empty() || filtered.is_empty() {
+        widgets::row_wrapped_centered(ui, 34.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            widgets::section_heading(ui, "Your Top Tracks", None);
+            ui.add_space(4.0);
+            for (range, label) in RANGES {
+                if widgets::chip(ui, label, state.top_tracks_range == range, accent).clicked() {
+                    state.top_tracks_range = range;
+                    reqs.push(UiRequest::LoadTopTracks(range));
+                }
+            }
+        });
+        ui.add_space(6.0);
+        if top_tracks.is_empty() {
+            empty_panel(ui, "No top tracks returned for this range.");
+        } else {
+            empty_panel(ui, &format!("No Top Tracks match \"{filter}\"."));
+        }
+        return;
+    }
+    let mut next_range = None;
+    let active_range = state.top_tracks_range;
+    draw_song_grid(
         ui,
-        &made_mixes,
-        state.made_for_you_loading,
-        &filter,
+        &filtered,
+        24,
+        "home_top",
+        "Your Top Tracks",
+        None,
+        current_uri,
         state,
         covers,
-        "home_made_for_you",
         accent,
         reqs,
+        |ui| {
+            ui.add_space(4.0);
+            for (range, label) in RANGES {
+                if widgets::chip(ui, label, active_range == range, accent).clicked() {
+                    next_range = Some(range);
+                }
+            }
+        },
     );
-    ui.add_space(16.0);
+    if let Some(range) = next_range {
+        state.top_tracks_range = range;
+        reqs.push(UiRequest::LoadTopTracks(range));
+    }
+}
 
-    // Section 1: Quick Picks / Recently Played (3-4 column compact horizontal-paging grid)
-    let a1 = arrive::step(ui, entered, now, 1);
-    if a1.alpha > 0.01 {
-        let recent = state.home.recently_played.clone();
-        if recent.is_empty() {
-            widgets::section_heading(ui, "Quick Picks", Some("Recently played on Spotify"));
-            ui.add_space(6.0);
-            empty_panel(ui, "No recently played tracks yet.");
-        } else {
-            let filtered: Vec<TrackRef> = recent
-                .into_iter()
+fn draw_home_mix_section(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    current_uri: &str,
+    filter: &str,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let mix_opt = state.home.home_mix.clone();
+    match mix_opt {
+        Some(mix) if !mix.tracks.is_empty() => {
+            let filtered: Vec<TrackRef> = mix
+                .tracks
+                .iter()
                 .filter(|t| {
-                    widgets::matches_filter(&filter, &[&t.name, &t.artist_line(), &t.album_name])
+                    widgets::matches_filter(filter, &[&t.name, &t.artist_line(), &t.album_name])
                 })
+                .cloned()
                 .collect();
-            if filtered.is_empty() {
-                widgets::section_heading(ui, "Quick Picks", Some("Recently played on Spotify"));
-                ui.add_space(6.0);
-                empty_panel(ui, &format!("No Quick Picks match \"{filter}\"."));
+            let heading = format!("More Like {}", mix.seed_artist);
+            let subtitle = if mix.quota_limited {
+                "Cached mix (Spotify quota paused)"
+            } else if mix.cached_only {
+                "Cached mix from your history"
             } else {
+                mix.source.label()
+            };
+            if filtered.is_empty() {
+                widgets::section_heading(ui, &heading, Some(subtitle));
+                ui.add_space(6.0);
+                empty_panel(ui, &format!("No {heading} tracks match \"{filter}\"."));
+            } else {
+                let mut trigger_refresh = false;
+                let is_loading = state.home_mix_loading;
                 draw_song_grid(
                     ui,
                     &filtered,
                     24,
-                    "home_recent",
-                    "Quick Picks",
-                    Some("Recently played on Spotify"),
-                    &current_uri,
+                    "home_discovery_mix",
+                    &heading,
+                    Some(subtitle),
+                    current_uri,
                     state,
                     covers,
                     accent,
                     reqs,
-                    |_| {},
-                );
-            }
-        }
-    }
-    ui.add_space(16.0);
-
-    // Section 2: Top Tracks with inline range chips
-    let a2 = arrive::step(ui, entered, now, 2);
-    if a2.alpha > 0.01 {
-        let top_tracks = state.home.top_tracks.clone();
-        let filtered: Vec<TrackRef> = top_tracks
-            .iter()
-            .filter(|t| {
-                widgets::matches_filter(&filter, &[&t.name, &t.artist_line(), &t.album_name])
-            })
-            .cloned()
-            .collect();
-        if top_tracks.is_empty() || filtered.is_empty() {
-            widgets::row_wrapped_centered(ui, 34.0, |ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                widgets::section_heading(ui, "Your Top Tracks", None);
-                ui.add_space(4.0);
-                for (range, label) in [
-                    (TimeRange::ShortTerm, "4 Weeks"),
-                    (TimeRange::MediumTerm, "6 Months"),
-                    (TimeRange::LongTerm, "All Time"),
-                ] {
-                    if widgets::chip(ui, label, state.top_tracks_range == range, accent).clicked() {
-                        state.top_tracks_range = range;
-                        reqs.push(UiRequest::LoadTopTracks(range));
-                    }
-                }
-            });
-            ui.add_space(6.0);
-            if top_tracks.is_empty() {
-                empty_panel(ui, "No top tracks returned for this range.");
-            } else {
-                empty_panel(ui, &format!("No Top Tracks match \"{filter}\"."));
-            }
-        } else {
-            let mut next_range = None;
-            let active_range = state.top_tracks_range;
-            draw_song_grid(
-                ui,
-                &filtered,
-                24,
-                "home_top",
-                "Your Top Tracks",
-                None,
-                &current_uri,
-                state,
-                covers,
-                accent,
-                reqs,
-                |ui| {
-                    ui.add_space(4.0);
-                    for (range, label) in [
-                        (TimeRange::ShortTerm, "4 Weeks"),
-                        (TimeRange::MediumTerm, "6 Months"),
-                        (TimeRange::LongTerm, "All Time"),
-                    ] {
-                        if widgets::chip(ui, label, active_range == range, accent).clicked() {
-                            next_range = Some(range);
+                    |ui| {
+                        ui.add_space(6.0);
+                        if is_loading {
+                            let r = ui
+                                .allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover())
+                                .0;
+                            widgets::paint_loader(ui, r.center(), 7.0, accent);
+                        } else if widgets::secondary_btn(ui, "Refresh Mix").clicked() {
+                            trigger_refresh = true;
                         }
-                    }
-                },
-            );
-            if let Some(range) = next_range {
-                state.top_tracks_range = range;
-                reqs.push(UiRequest::LoadTopTracks(range));
-            }
-        }
-    }
-    ui.add_space(16.0);
-
-    // Section 3: Personalized cached "More Like [Seed]" Discovery Mix
-    let a3 = arrive::step(ui, entered, now, 3);
-    if a3.alpha > 0.01 {
-        let mix_opt = state.home.home_mix.clone();
-        match mix_opt {
-            Some(mix) if !mix.tracks.is_empty() => {
-                let filtered: Vec<TrackRef> = mix
-                    .tracks
-                    .iter()
-                    .filter(|t| {
-                        widgets::matches_filter(
-                            &filter,
-                            &[&t.name, &t.artist_line(), &t.album_name],
-                        )
-                    })
-                    .cloned()
-                    .collect();
-                let heading = format!("More Like {}", mix.seed_artist);
-                let subtitle = if mix.quota_limited {
-                    "Cached mix (Spotify quota paused)"
-                } else if mix.cached_only {
-                    "Cached mix from your history"
-                } else {
-                    mix.source.label()
-                };
-                if filtered.is_empty() {
-                    widgets::section_heading(ui, &heading, Some(subtitle));
-                    ui.add_space(6.0);
-                    empty_panel(ui, &format!("No {heading} tracks match \"{filter}\"."));
-                } else {
-                    let mut trigger_refresh = false;
-                    let is_loading = state.home_mix_loading;
-                    draw_song_grid(
-                        ui,
-                        &filtered,
-                        24,
-                        "home_discovery_mix",
-                        &heading,
-                        Some(subtitle),
-                        &current_uri,
-                        state,
-                        covers,
-                        accent,
-                        reqs,
-                        |ui| {
-                            ui.add_space(6.0);
-                            if is_loading {
-                                let r = ui
-                                    .allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover())
-                                    .0;
-                                widgets::paint_loader(ui, r.center(), 7.0, accent);
-                            } else if widgets::secondary_btn(ui, "Refresh Mix").clicked() {
-                                trigger_refresh = true;
-                            }
-                        },
-                    );
-                    if trigger_refresh {
-                        state.home_mix_loading = true;
-                        reqs.push(UiRequest::RefreshHomeMix);
-                    }
+                    },
+                );
+                if trigger_refresh {
+                    state.home_mix_loading = true;
+                    reqs.push(UiRequest::RefreshHomeMix);
                 }
             }
-            _ => {
-                widgets::section_heading(
-                    ui,
-                    "More Like Your Listening",
-                    Some("Hybrid ListenBrainz + Last.fm mix"),
-                );
-                ui.add_space(6.0);
-                Frame::NONE
-                    .fill(theme::glass(0.04))
-                    .stroke(Stroke::new(1.0, theme::glass(0.08)))
-                    .corner_radius(CornerRadius::same(theme::panel_radius()))
-                    .inner_margin(Margin::same(14))
-                    .show(ui, |ui| {
-                        widgets::row_wrapped_centered(ui, 34.0, |ui| {
-                            ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
-                            ui.label(fonts::rich_regular(
-                                "Build a personalized 'More Like' mix from your recent listening.",
-                                13.0,
-                                theme::text_dim(),
-                            ));
-                            if state.home_mix_loading {
-                                let r = ui
-                                    .allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover())
-                                    .0;
-                                widgets::paint_loader(ui, r.center(), 7.0, accent);
-                            } else if widgets::primary_btn(ui, "Build Mix", accent).clicked() {
-                                state.home_mix_loading = true;
-                                reqs.push(UiRequest::RefreshHomeMix);
-                            }
-                        });
+        }
+        _ => {
+            widgets::section_heading(
+                ui,
+                "More Like Your Listening",
+                Some("Hybrid ListenBrainz + Last.fm mix"),
+            );
+            ui.add_space(6.0);
+            Frame::NONE
+                .fill(theme::glass(0.04))
+                .stroke(Stroke::new(1.0, theme::glass(0.08)))
+                .corner_radius(CornerRadius::same(theme::panel_radius()))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    widgets::row_wrapped_centered(ui, 34.0, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+                        ui.label(fonts::rich_regular(
+                            "Build a personalized 'More Like' mix from your recent listening.",
+                            13.0,
+                            theme::text_dim(),
+                        ));
+                        if state.home_mix_loading {
+                            let r = ui
+                                .allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover())
+                                .0;
+                            widgets::paint_loader(ui, r.center(), 7.0, accent);
+                        } else if widgets::primary_btn(ui, "Build Mix", accent).clicked() {
+                            state.home_mix_loading = true;
+                            reqs.push(UiRequest::RefreshHomeMix);
+                        }
                     });
-            }
+                });
         }
     }
-    ui.add_space(16.0);
+}
 
-    // Section 4: Saved Albums shelf
-    let a4 = arrive::step(ui, entered, now, 4);
-    if a4.alpha > 0.01 && !state.home.saved_albums.is_empty() {
-        let albums: Vec<AlbumSummary> = state
-            .home
-            .saved_albums
-            .iter()
-            .filter(|alb| widgets::matches_filter(&filter, &[&alb.name, &alb.artists.join(" ")]))
-            .take(16)
-            .cloned()
-            .collect();
-        if albums.is_empty() {
-            widgets::section_heading(ui, "Saved Albums", Some("From your library"));
-            ui.add_space(6.0);
-            empty_panel(ui, &format!("No Saved Albums match \"{filter}\"."));
-            ui.add_space(16.0);
-        } else {
-            widgets::horizontal_shelf(
-                ui,
-                "home_saved_albums",
-                "Saved Albums",
-                Some("From your library"),
-                192.0,
-                |ui| {
-                    for alb in &albums {
-                        let is_playing = playing_ctx == alb.uri;
-                        let card = widgets::media_card(
-                            ui,
-                            covers,
-                            ("home_alb", &alb.id),
-                            148.0,
-                            &alb.name,
-                            &alb.artists.join(", "),
-                            &alb.cover_url,
-                            false,
-                            is_playing,
-                            accent,
+fn draw_saved_albums_section(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    playing_ctx: &str,
+    filter: &str,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let albums: Vec<AlbumSummary> = state
+        .home
+        .saved_albums
+        .iter()
+        .filter(|alb| widgets::matches_filter(filter, &[&alb.name, &alb.artists.join(" ")]))
+        .take(16)
+        .cloned()
+        .collect();
+    if albums.is_empty() {
+        widgets::section_heading(ui, "Saved Albums", Some("From your library"));
+        ui.add_space(6.0);
+        empty_panel(ui, &format!("No Saved Albums match \"{filter}\"."));
+        ui.add_space(16.0);
+    } else {
+        widgets::horizontal_shelf(
+            ui,
+            "home_saved_albums",
+            "Saved Albums",
+            Some("From your library"),
+            192.0,
+            |ui| {
+                for alb in &albums {
+                    let is_playing = playing_ctx == alb.uri;
+                    let card = widgets::media_card(
+                        ui,
+                        covers,
+                        ("home_alb", &alb.id),
+                        148.0,
+                        &alb.name,
+                        &alb.artists.join(", "),
+                        &alb.cover_url,
+                        false,
+                        is_playing,
+                        accent,
+                    );
+                    if card.play {
+                        reqs.push(UiRequest::PlayUri(alb.uri.clone()));
+                    } else if card.open {
+                        state.loading_detail = true;
+                        state.navigate(Route::Album(alb.id.clone()));
+                        reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
+                    } else if card.menu {
+                        let pos = card
+                            .menu_pos
+                            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                            .unwrap_or(ui.cursor().min);
+                        state.open_context_menu(
+                            ui.ctx(),
+                            pos,
+                            ContextMenuTarget::Album(alb.clone()),
                         );
-                        if card.play {
-                            reqs.push(UiRequest::PlayUri(alb.uri.clone()));
-                        } else if card.open {
-                            state.loading_detail = true;
-                            state.navigate(Route::Album(alb.id.clone()));
-                            reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
-                        } else if card.menu {
-                            let pos = card
-                                .menu_pos
-                                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                                .unwrap_or(ui.cursor().min);
-                            state.open_context_menu(
-                                ui.ctx(),
-                                pos,
-                                ContextMenuTarget::Album(alb.clone()),
-                            );
-                        }
                     }
-                },
-            );
-            ui.add_space(16.0);
-        }
+                }
+            },
+        );
+        ui.add_space(16.0);
     }
+}
 
-    // Section 5: Top Artists circular shelf
-    let a5 = arrive::step(ui, entered, now, 5);
-    if a5.alpha > 0.01 && !state.home.top_artists.is_empty() {
-        let artists: Vec<_> = state
-            .home
-            .top_artists
-            .iter()
-            .filter(|a| widgets::matches_filter(&filter, &[&a.name]))
-            .take(12)
-            .cloned()
-            .collect();
-        if artists.is_empty() {
-            widgets::section_heading(ui, "Top Artists", Some("Your heavy rotation"));
-            ui.add_space(6.0);
-            empty_panel(ui, &format!("No Top Artists match \"{filter}\"."));
-            ui.add_space(12.0);
-        } else {
-            widgets::horizontal_shelf(
-                ui,
-                "home_top_artists",
-                "Top Artists",
-                Some("Your heavy rotation"),
-                180.0,
-                |ui| {
-                    for artist in &artists {
-                        let is_playing = playing_ctx == artist.uri;
-                        let card = widgets::media_card(
-                            ui,
-                            covers,
-                            ("home_art", &artist.id),
-                            136.0,
-                            &artist.name,
-                            "Artist",
-                            &artist.image_url,
-                            true,
-                            is_playing,
-                            accent,
+fn draw_top_artists_section(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    playing_ctx: &str,
+    filter: &str,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let artists: Vec<_> = state
+        .home
+        .top_artists
+        .iter()
+        .filter(|a| widgets::matches_filter(filter, &[&a.name]))
+        .take(12)
+        .cloned()
+        .collect();
+    if artists.is_empty() {
+        widgets::section_heading(ui, "Top Artists", Some("Your heavy rotation"));
+        ui.add_space(6.0);
+        empty_panel(ui, &format!("No Top Artists match \"{filter}\"."));
+        ui.add_space(12.0);
+    } else {
+        widgets::horizontal_shelf(
+            ui,
+            "home_top_artists",
+            "Top Artists",
+            Some("Your heavy rotation"),
+            180.0,
+            |ui| {
+                for artist in &artists {
+                    let is_playing = playing_ctx == artist.uri;
+                    let card = widgets::media_card(
+                        ui,
+                        covers,
+                        ("home_art", &artist.id),
+                        136.0,
+                        &artist.name,
+                        "Artist",
+                        &artist.image_url,
+                        true,
+                        is_playing,
+                        accent,
+                    );
+                    if card.play {
+                        reqs.push(UiRequest::PlayUri(artist.uri.clone()));
+                    } else if card.open {
+                        state.loading_detail = true;
+                        state.navigate(Route::Artist(artist.id.clone()));
+                        reqs.push(UiRequest::LoadArtist(artist.id.clone()));
+                    } else if card.menu {
+                        let pos = card
+                            .menu_pos
+                            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                            .unwrap_or(ui.cursor().min);
+                        state.open_context_menu(
+                            ui.ctx(),
+                            pos,
+                            ContextMenuTarget::Artist(artist.clone()),
                         );
-                        if card.play {
-                            reqs.push(UiRequest::PlayUri(artist.uri.clone()));
-                        } else if card.open {
-                            state.loading_detail = true;
-                            state.navigate(Route::Artist(artist.id.clone()));
-                            reqs.push(UiRequest::LoadArtist(artist.id.clone()));
-                        } else if card.menu {
-                            let pos = card
-                                .menu_pos
-                                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                                .unwrap_or(ui.cursor().min);
-                            state.open_context_menu(
-                                ui.ctx(),
-                                pos,
-                                ContextMenuTarget::Artist(artist.clone()),
-                            );
-                        }
                     }
-                },
-            );
-            ui.add_space(12.0);
-        }
+                }
+            },
+        );
+        ui.add_space(12.0);
     }
 }
 

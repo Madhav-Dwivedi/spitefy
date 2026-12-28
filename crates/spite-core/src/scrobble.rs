@@ -369,11 +369,17 @@ impl ScrobbleManager {
         lastfm_enabled: bool,
         lastfm_api_key: String,
     ) {
-        {
+        let trimmed_key = lastfm_api_key.trim().to_owned();
+        let key_changed = {
             let mut cfg = self.config.lock();
+            let changed = cfg.lastfm_api_key != trimmed_key;
             cfg.listenbrainz_enabled = listenbrainz_enabled;
             cfg.lastfm_enabled = lastfm_enabled;
-            cfg.lastfm_api_key = lastfm_api_key.trim().to_owned();
+            cfg.lastfm_api_key = trimmed_key;
+            changed
+        };
+        if key_changed {
+            *self.pending_lastfm.lock() = None;
         }
         self.publish_status();
     }
@@ -426,6 +432,7 @@ impl ScrobbleManager {
             .await
             .map_err(|e| e.to_string())??;
         self.secrets.lock().lastfm_api_secret = Some(trimmed);
+        *self.pending_lastfm.lock() = None;
         *self.last_error.lock() = None;
         self.publish_status();
         Ok(())
@@ -488,9 +495,7 @@ impl ScrobbleManager {
             .ok_or_else(|| "Last.fm response did not include a request token.".to_owned())?
             .to_owned();
 
-        let auth_url = format!(
-            "https://www.last.fm/api/auth/?api_key={api_key}&token={token}"
-        );
+        let auth_url = build_lastfm_auth_url(&api_key, &token)?;
         *self.pending_lastfm.lock() = Some((token, auth_url.clone()));
         *self.last_error.lock() = None;
         self.publish_status();
@@ -947,6 +952,15 @@ impl ScrobbleManager {
     }
 }
 
+pub(crate) fn build_lastfm_auth_url(api_key: &str, token: &str) -> Result<String, String> {
+    url::Url::parse_with_params(
+        "https://www.last.fm/api/auth/",
+        &[("api_key", api_key), ("token", token)],
+    )
+    .map(|u| u.to_string())
+    .map_err(|e| format!("failed to construct Last.fm auth URL: {e}"))
+}
+
 fn read_keyring_secret(account: &str) -> Option<String> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, account).ok()?;
     match entry.get_password() {
@@ -1124,5 +1138,44 @@ mod tests {
         assert!(!after.lastfm_auth_pending);
         assert!(after.lastfm_auth_url.is_none());
         assert!(after.last_error.is_none());
+    }
+
+    #[test]
+    fn build_lastfm_auth_url_encodes_query_params() {
+        let built = build_lastfm_auth_url("key&evil=1", "tok with space+plus")
+            .expect("valid encoded URL");
+        let parsed = url::Url::parse(&built).unwrap();
+        assert_eq!(parsed.scheme(), "https");
+        assert_eq!(parsed.host_str(), Some("www.last.fm"));
+        assert_eq!(parsed.path(), "/api/auth/");
+        let pairs: std::collections::HashMap<String, String> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(pairs.get("api_key").map(String::as_str), Some("key&evil=1"));
+        assert_eq!(
+            pairs.get("token").map(String::as_str),
+            Some("tok with space+plus")
+        );
+    }
+
+    #[test]
+    fn updating_lastfm_api_key_clears_pending_auth() {
+        let mgr = ScrobbleManager::new(false, true, "k_orig".to_owned());
+        *mgr.pending_lastfm.lock() = Some((
+            "tok123".to_owned(),
+            "https://www.last.fm/api/auth/?api_key=k_orig&token=tok123".to_owned(),
+        ));
+        mgr.publish_status();
+        assert!(mgr.status().lastfm_auth_pending);
+
+        // Unchanged API key preserves pending authorization.
+        mgr.update_config(false, true, "  k_orig  ".to_owned());
+        assert!(mgr.status().lastfm_auth_pending);
+
+        // Changed API key clears stale pending authorization.
+        mgr.update_config(false, true, "k_new".to_owned());
+        assert!(!mgr.status().lastfm_auth_pending);
+        assert!(mgr.status().lastfm_auth_url.is_none());
     }
 }

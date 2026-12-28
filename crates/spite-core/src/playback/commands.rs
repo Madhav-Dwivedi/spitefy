@@ -326,6 +326,24 @@ impl PlaybackController {
         self.wait_if_soloist_starting().await;
         match self.resolve_route(None, false) {
             RouteTarget::Soloist { needs_activate } => {
+                let vnext_opt = self.virtual_queue.lock().pop_next();
+                if let Some(vnext) = vnext_opt {
+                    if vnext.uri.starts_with("spite:local:") {
+                        if self.soloist.status().is_active {
+                            let _ = self.soloist.send_command(SoloistCommand::Pause).await;
+                        }
+                        return self.start_local_track_unlocked(vnext).await;
+                    }
+                    if needs_activate {
+                        self.ensure_soloist_active().await?;
+                    }
+                    *self.last_local_play_at.lock() = Some(Instant::now());
+                    self.soloist
+                        .send_command(SoloistCommand::PlayUri(vnext.uri))
+                        .await?;
+                    self.rebuild_upcoming_queue();
+                    return Ok(());
+                }
                 if needs_activate {
                     self.ensure_soloist_active().await?;
                 }

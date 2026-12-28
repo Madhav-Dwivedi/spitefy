@@ -176,6 +176,13 @@ fn draw_track_menu(
             close = true;
         }
     }
+    if !track.uri.is_empty()
+        && !state.app.jam.is_active()
+        && menu_item(ui, row_w, icon::PLAY, "Play Next", false, accent).clicked()
+    {
+        reqs.push(UiRequest::PlayNext(track.clone()));
+        close = true;
+    }
     if !track.id.is_empty() {
         let saved = state.saved_track_ids.contains(&track.id);
         let lbl = if saved {

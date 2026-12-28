@@ -46,6 +46,15 @@ pub async fn fetch_lyrics(
         return Ok(None);
     }
 
+    // Check sidecar `.lrc` next to local audio files before hitting online providers.
+    if let Some(mut local_lyrics) = try_load_sidecar_lrc(&query.track_key) {
+        crate::transliterate::romanize_lyrics(&mut local_lyrics);
+        if let Some(override_ms) = cache::load_offset_override(cache_dir, &query.track_key) {
+            local_lyrics.offset_ms = override_ms;
+        }
+        return Ok(Some(local_lyrics));
+    }
+
     if let Some(mut cached) = cache::load_cached(cache_dir, &query.track_key) {
         crate::transliterate::romanize_lyrics(&mut cached);
         return Ok(Some(cached));
@@ -255,6 +264,24 @@ fn parse_lrclib_item(item: &LrclibTrack) -> Option<Lyrics> {
         return lrc::parse_plain(plain, LyricsProvider::Lrclib);
     }
     None
+}
+
+fn try_load_sidecar_lrc(track_key: &str) -> Option<Lyrics> {
+    let raw_path = track_key
+        .strip_prefix("spite:local:")
+        .or_else(|| track_key.strip_prefix("file:///"))
+        .unwrap_or(track_key);
+    let audio_path = Path::new(raw_path);
+    if !audio_path.is_absolute() {
+        return None;
+    }
+    let lrc_path = audio_path.with_extension("lrc");
+    if !lrc_path.is_file() {
+        return None;
+    }
+    let content = std::fs::read_to_string(&lrc_path).ok()?;
+    lrc::parse_lrc(&content, LyricsProvider::Local)
+        .or_else(|| lrc::parse_plain(&content, LyricsProvider::Local))
 }
 
 #[cfg(test)]

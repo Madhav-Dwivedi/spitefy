@@ -33,6 +33,7 @@ impl SyncKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LyricsProvider {
+    Local,
     Unison,
     Lrclib,
 }
@@ -40,6 +41,7 @@ pub enum LyricsProvider {
 impl LyricsProvider {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Local => "Local",
             Self::Unison => "Unison",
             Self::Lrclib => "LRCLib",
         }

@@ -1,9 +1,11 @@
-//! Local audio file scanner, tag extractor, and `rodio`-backed playback engine.
+//! Local audio file scanner, tag extractor, real-time DSP, and `rodio`-backed playback engine.
 
+pub mod dsp;
 pub mod metadata;
 pub mod player;
 pub mod scanner;
 
+pub use dsp::{EQ_BAND_FREQS_HZ, EqConfig, SharedDspParams};
 pub use metadata::{
     LocalTrackMeta, SUPPORTED_EXTENSIONS, local_uri_from_path, path_from_local_uri, read_metadata,
 };

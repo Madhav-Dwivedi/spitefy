@@ -40,6 +40,13 @@ enum PaletteAction {
     OpenAlbum(String),
     OpenArtist(String),
     SetTheme(String, String),
+    LoadGenreMix(String, String),
+    SleepMinutes(u64),
+    SleepEndOfTrack,
+    SleepCancel,
+    CheckForUpdates,
+    ClearUpNext,
+    SaveQueueAsPlaylist,
 }
 
 struct PaletteEntry {
@@ -378,6 +385,55 @@ fn build_palette_entries(state: &UiState) -> Vec<PaletteEntry> {
         ),
         (
             icon::SPARKLES,
+            "Check for Updates",
+            "Check GitHub Releases for a newer spitefy version",
+            "System",
+            PaletteAction::CheckForUpdates,
+        ),
+        (
+            icon::TRASH_2,
+            "Clear Up Next Queue",
+            "Clear user-queued tracks in Spitefy Virtual Queue",
+            "Queue",
+            PaletteAction::ClearUpNext,
+        ),
+        (
+            icon::PLUS,
+            "Save Queue as Playlist",
+            "Save current Spotify queue tracks as a new playlist",
+            "Queue",
+            PaletteAction::SaveQueueAsPlaylist,
+        ),
+        (
+            icon::REPEAT,
+            "Sleep Timer: 15 minutes",
+            "Pause playback automatically in 15 minutes",
+            "Timer",
+            PaletteAction::SleepMinutes(15),
+        ),
+        (
+            icon::REPEAT,
+            "Sleep Timer: 30 minutes",
+            "Pause playback automatically in 30 minutes",
+            "Timer",
+            PaletteAction::SleepMinutes(30),
+        ),
+        (
+            icon::REPEAT,
+            "Sleep Timer: End of Track",
+            "Pause playback when the current song finishes",
+            "Timer",
+            PaletteAction::SleepEndOfTrack,
+        ),
+        (
+            icon::X,
+            "Cancel Sleep Timer",
+            "Turn off any active sleep timer",
+            "Timer",
+            PaletteAction::SleepCancel,
+        ),
+        (
+            icon::SPARKLES,
             "Setup Wizard",
             "Spotify Client ID & Soloist configuration",
             "Navigate",
@@ -596,6 +652,20 @@ fn build_palette_entries(state: &UiState) -> Vec<PaletteEntry> {
     }
 
     out.truncate(16);
+    for card in spite_discovery::GENRE_BROWSE_CARDS {
+        if q.is_empty()
+            || widgets::matches_filter(&q, &[card.title, card.subtitle, card.tag, "genre", "mix"])
+        {
+            out.push(PaletteEntry {
+                glyph: icon::COMPASS,
+                title: format!("Genre Mix: {}", card.title),
+                subtitle: card.subtitle.to_owned(),
+                badge: "Genre",
+                action: PaletteAction::LoadGenreMix(card.slug.to_owned(), card.title.to_owned()),
+            });
+        }
+    }
+
     out
 }
 
@@ -725,6 +795,45 @@ fn execute_palette_action(
             state.app.settings.theme_id = id.clone();
             reqs.push(UiRequest::SetTheme(id));
             state.set_toast(format!("Switched theme to {name}."));
+        }
+        PaletteAction::LoadGenreMix(slug, title) => {
+            state.now_playing_open = false;
+            state.made_for_you_loading = true;
+            state.set_toast(format!("Loading {title} mix…"));
+            reqs.push(UiRequest::LoadGenreMix {
+                slug,
+                force_refresh: false,
+            });
+        }
+        PaletteAction::SleepMinutes(mins) => {
+            state.sleep_timer.after_current_track = false;
+            state.sleep_timer.last_track_uri = None;
+            state.sleep_timer.end_time_secs = Some(state.last_frame + (mins * 60) as f64);
+            state.set_toast(format!("Sleep timer set for {mins} minutes."));
+        }
+        PaletteAction::SleepEndOfTrack => {
+            state.sleep_timer.end_time_secs = None;
+            state.sleep_timer.after_current_track = true;
+            state.sleep_timer.last_track_uri = state
+                .app
+                .playback
+                .current_track
+                .as_ref()
+                .map(|t| t.uri.clone());
+            state.set_toast("Sleep timer set for end of current track.");
+        }
+        PaletteAction::SleepCancel => {
+            state.sleep_timer.clear();
+            state.set_toast("Sleep timer cancelled.");
+        }
+        PaletteAction::CheckForUpdates => {
+            reqs.push(UiRequest::CheckForUpdates { force: true });
+        }
+        PaletteAction::ClearUpNext => {
+            reqs.push(UiRequest::QueueClearUpNext);
+        }
+        PaletteAction::SaveQueueAsPlaylist => {
+            reqs.push(UiRequest::SaveQueueAsPlaylist("Spitefy Queue".to_owned()));
         }
     }
 }

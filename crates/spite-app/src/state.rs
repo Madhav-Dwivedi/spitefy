@@ -11,6 +11,65 @@ use spite_discovery::{
 };
 use spite_store::{BlocklistEntry, PlaylistFolder};
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackSelectionState {
+    pub selected: std::collections::BTreeSet<usize>,
+    pub anchor: Option<usize>,
+}
+
+#[allow(dead_code)]
+impl TrackSelectionState {
+    pub fn clear(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.selected.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.selected.len()
+    }
+
+    pub fn contains(&self, idx: usize) -> bool {
+        self.selected.contains(&idx)
+    }
+
+    pub fn select_all(&mut self, count: usize) {
+        self.selected.clear();
+        for i in 0..count {
+            self.selected.insert(i);
+        }
+        self.anchor = if count > 0 { Some(0) } else { None };
+    }
+
+    pub fn handle_click(&mut self, idx: usize, ctrl: bool, shift: bool) {
+        if shift {
+            let start = self.anchor.unwrap_or(idx);
+            let (lo, hi) = if start <= idx { (start, idx) } else { (idx, start) };
+            if !ctrl {
+                self.selected.clear();
+            }
+            for i in lo..=hi {
+                self.selected.insert(i);
+            }
+            if self.anchor.is_none() {
+                self.anchor = Some(idx);
+            }
+        } else if ctrl {
+            if !self.selected.remove(&idx) {
+                self.selected.insert(idx);
+            }
+            self.anchor = Some(idx);
+        } else {
+            self.selected.clear();
+            self.selected.insert(idx);
+            self.anchor = Some(idx);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum ContextMenuTarget {
     Track {
@@ -253,6 +312,7 @@ pub struct UiState {
     pub import_folders_json: String,
     pub sidebar_drag_playlist_id: Option<String>,
     pub sidebar_drag_width: Option<f32>,
+    pub track_selection: TrackSelectionState,
 
     pub drawer_open: bool,
     pub drawer_tab: DrawerTab,
@@ -428,6 +488,7 @@ impl UiState {
             import_folders_json: String::new(),
             sidebar_drag_playlist_id: None,
             sidebar_drag_width: None,
+            track_selection: TrackSelectionState::default(),
             drawer_open: false,
             drawer_tab: DrawerTab::Queue,
             now_playing_open: false,
@@ -553,6 +614,7 @@ impl UiState {
         self.context_menu = None;
         self.playlist_drag = None;
         self.sidebar_drag_playlist_id = None;
+        self.track_selection.clear();
         self.duplicate_add_confirm = None;
     }
 
@@ -611,6 +673,27 @@ impl UiState {
 mod tests {
     use super::*;
     use crate::theme::format_ms;
+
+    #[test]
+    fn track_selection_supports_ctrl_shift_and_clear() {
+        let mut sel = TrackSelectionState::default();
+        sel.handle_click(2, false, false);
+        assert_eq!(sel.len(), 1);
+        assert!(sel.contains(2));
+
+        sel.handle_click(5, false, true);
+        assert_eq!(sel.len(), 4);
+        assert!(sel.contains(2) && sel.contains(3) && sel.contains(4) && sel.contains(5));
+
+        sel.handle_click(3, true, false);
+        assert!(!sel.contains(3));
+        assert_eq!(sel.len(), 3);
+
+        sel.select_all(6);
+        assert_eq!(sel.len(), 6);
+        sel.clear();
+        assert!(sel.is_empty());
+    }
 
     #[test]
     fn route_history_back_and_forward_work() {

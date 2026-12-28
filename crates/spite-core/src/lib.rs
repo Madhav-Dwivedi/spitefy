@@ -9,6 +9,8 @@ pub mod jam;
 pub mod model;
 pub mod playback;
 pub mod scrobble;
+pub mod smart_playlist;
+pub mod stats;
 pub mod updater;
 
 pub use autoplay::{AutoplayCoordinator, AutoplayDecision, AutoplayTriggerContext, should_trigger_autoplay};
@@ -25,6 +27,11 @@ pub use playback::{
     CoreLocalAudioBackend, LocalPlaybackBackend, PlaybackController, RouteTarget, choose_route,
 };
 pub use scrobble::ScrobbleStatus;
+pub use smart_playlist::{
+    DuplicateHit, MatchMode, SmartPlaylistSpec, SmartRule, evaluate_smart_playlist,
+    export_playlist_csv, export_playlist_m3u8, export_playlist_xspf, find_playlist_duplicates,
+};
+pub use stats::{ListeningStats, StatsRange, compute_listening_stats};
 pub use updater::{ReleaseInfo, UpdateCheckOutcome, UpdateState};
 pub use spite_discovery::MadeForYouKind;
 pub use spite_lyrics::providers::TrackQuery;

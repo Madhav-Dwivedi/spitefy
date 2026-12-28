@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const SCHEMA_VERSION: u32 = 5;
+const SCHEMA_VERSION: u32 = 6;
 static FOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
@@ -221,6 +221,33 @@ impl Store {
         )?;
         let rows = stmt
             .query_map(params![pattern, limit as i64], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_history_since(
+        &self,
+        since_epoch: i64,
+        limit: usize,
+    ) -> Result<Vec<HistoryRecord>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, uri, track_json, context_uri, played_at
+             FROM play_history
+             WHERE played_at >= ?1
+             ORDER BY played_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![since_epoch, limit as i64], |r| {
+                Ok(HistoryRecord {
+                    id: r.get(0)?,
+                    uri: r.get(1)?,
+                    track_json: r.get(2)?,
+                    context_uri: r.get(3)?,
+                    played_at: r.get(4)?,
+                })
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -1183,6 +1210,21 @@ fn configure_and_migrate(conn: &mut Connection) -> Result<(), StoreError> {
                  slug TEXT PRIMARY KEY,
                  title TEXT NOT NULL,
                  tracks_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );",
+        )?;
+        tx.pragma_update(None, "user_version", 5_u32)?;
+        tx.commit()?;
+    }
+    if current_version < 6 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS smart_playlists (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 rules_json TEXT NOT NULL,
+                 sort_by TEXT NOT NULL,
+                 limit_count INTEGER,
                  updated_at INTEGER NOT NULL
              );",
         )?;

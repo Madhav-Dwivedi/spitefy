@@ -79,6 +79,7 @@ async fn run_command(engine: &Arc<AppEngine>, args: &[String]) -> Result<(), Str
         "scrobble" => cmd_scrobble(engine, &args[1..]),
         "discord" => cmd_discord(engine, &args[1..]),
         "update" => cmd_update(engine, &args[1..]).await,
+        "stats" => cmd_stats(engine, &args[1..]),
         other => Err(format!("unknown command '{other}'. Run 'spite-cli --help'.")),
     }
 }
@@ -1044,6 +1045,40 @@ fn print_usage() {
     println!("  scrobble status                    Show ListenBrainz / Last.fm scrobbling status");
     println!("  discord status                     Show Discord Rich Presence status");
     println!("  update check                       Check GitHub Releases for a newer spitefy build");
+    println!("  stats [7d|30d|year|all]            Show Local Wrapped listening statistics");
+}
+
+fn cmd_stats(engine: &AppEngine, args: &[String]) -> Result<(), String> {
+    let range = args
+        .first()
+        .map(|s| spite_core::StatsRange::from_arg(s))
+        .unwrap_or(spite_core::StatsRange::Days30);
+    let stats = engine.listening_stats(range).map_err(|e| e.to_string())?;
+    println!("=== spitefy Listening Stats ({}) ===", range.label());
+    println!(
+        "Total plays: {} ({} min) · Unique tracks: {} · Unique artists: {}",
+        stats.total_plays,
+        stats.total_ms / 60_000,
+        stats.unique_tracks,
+        stats.unique_artists
+    );
+    println!(
+        "Breakdown: Spotify {} · Local {}",
+        stats.spotify_plays, stats.local_plays
+    );
+    if !stats.top_tracks.is_empty() {
+        println!("\nTop Tracks:");
+        for (i, (tr, cnt)) in stats.top_tracks.iter().take(5).enumerate() {
+            println!("  {}. {} — {} ({} plays)", i + 1, tr.name, tr.artist_line(), cnt);
+        }
+    }
+    if !stats.top_artists.is_empty() {
+        println!("\nTop Artists:");
+        for (i, (art, cnt)) in stats.top_artists.iter().take(5).enumerate() {
+            println!("  {}. {} ({} plays)", i + 1, art, cnt);
+        }
+    }
+    Ok(())
 }
 
 async fn cmd_update(engine: &AppEngine, args: &[String]) -> Result<(), String> {

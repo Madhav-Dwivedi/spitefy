@@ -31,11 +31,34 @@ pub fn draw(
         );
         if edit.changed() {
             state.title_search_input = state.search_input.clone();
+            let trimmed = state.search_input.trim();
+            if trimmed.is_empty() {
+                state.search_debounce_at = None;
+                state.active_search_query.clear();
+                state.loading_search = false;
+                state.search = spite_core::SearchBundle::default();
+            } else if state.app.auth.connected {
+                state.search_debounce_at = Some(state.last_frame + 0.25);
+            }
+        }
+        if let Some(fire_at) = state.search_debounce_at {
+            if state.last_frame >= fire_at {
+                state.search_debounce_at = None;
+                let q = state.search_input.trim().to_owned();
+                if !q.is_empty() && q != state.active_search_query && state.app.auth.connected {
+                    state.active_search_query = q.clone();
+                    state.loading_search = true;
+                    reqs.push(UiRequest::Search(q));
+                }
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+            }
         }
         if cleared {
             state.search_input.clear();
             state.title_search_input.clear();
             state.active_search_query.clear();
+            state.search_debounce_at = None;
             state.loading_search = false;
             state.search = spite_core::SearchBundle::default();
         }
@@ -43,11 +66,14 @@ pub fn draw(
         if (widgets::primary_btn(ui, "Search", accent).clicked() || enter)
             && !state.search_input.trim().is_empty()
         {
+            state.search_debounce_at = None;
             let q = state.search_input.trim().to_owned();
             state.title_search_input = q.clone();
             state.active_search_query = q.clone();
-            state.loading_search = true;
-            reqs.push(UiRequest::Search(q));
+            if state.app.auth.connected {
+                state.loading_search = true;
+                reqs.push(UiRequest::Search(q));
+            }
         }
         if state.loading_search {
             ui.add_space(4.0);
@@ -56,18 +82,30 @@ pub fn draw(
             ui.label(fonts::rich_regular("Searching…", 13.0, theme::text_dim()));
         }
     });
-    ui.add_space(18.0);
+    ui.add_space(12.0);
 
-    if !state.app.auth.connected {
-        home::empty_panel(ui, "Sign in with Spotify to search the catalog.");
-        return;
+    let typed_q = state.search_input.trim().to_owned();
+    if !typed_q.is_empty() {
+        widgets::row_wrapped_centered(ui, 30.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for (idx, lbl) in [
+                (0u8, "All"),
+                (1u8, "Local Files"),
+                (2u8, "Songs"),
+                (3u8, "Artists"),
+                (4u8, "Albums"),
+                (5u8, "Playlists"),
+            ] {
+                if widgets::chip(ui, lbl, state.search_scope == idx, accent).clicked() {
+                    state.search_scope = idx;
+                }
+            }
+        });
+        ui.add_space(14.0);
     }
 
-    if state.search.query.is_empty() {
-        home::empty_panel(
-            ui,
-            "Type a query above or press Ctrl+K to search Spotify songs, artists, albums, and playlists.",
-        );
+    if typed_q.is_empty() {
+        draw_genre_browse_cards(ui, state, accent, reqs);
         return;
     }
 
@@ -80,6 +118,88 @@ pub fn draw(
         .unwrap_or_default();
     let playing_ctx = state.app.playback.context_uri.clone().unwrap_or_default();
     let is_playing = state.app.playback.status == PlaybackStatus::Playing;
+
+    // Instant local files search (works online & offline)
+    if state.search_scope == 0 || state.search_scope == 1 {
+        let local_hits: Vec<_> = state
+            .local_tracks
+            .iter()
+            .filter(|t| {
+                widgets::matches_filter(&typed_q, &[&t.name, &t.artist_line(), &t.album_name])
+            })
+            .take(12)
+            .cloned()
+            .collect();
+        if !local_hits.is_empty() {
+            widgets::section_heading(ui, "Local Files", None);
+            ui.add_space(8.0);
+            let width = ui.available_width();
+            for (idx, tr) in local_hits.iter().enumerate() {
+                let is_cur = tr.uri == current_uri;
+                let row = widgets::track_row(
+                    ui,
+                    covers,
+                    ("search_local", idx, &tr.uri),
+                    width,
+                    Some(idx),
+                    &tr.cover_url,
+                    &tr.name,
+                    &tr.artist_line(),
+                    (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
+                    tr.duration_ms,
+                    is_cur,
+                    is_playing,
+                    false,
+                    accent,
+                    false,
+                );
+                if row.play {
+                    if is_cur {
+                        reqs.push(if is_playing {
+                            UiRequest::Pause
+                        } else {
+                            UiRequest::Play
+                        });
+                    } else {
+                        reqs.push(UiRequest::PlayLocalTracks {
+                            tracks: local_hits.clone(),
+                            start_index: idx,
+                        });
+                    }
+                } else if row.menu {
+                    let pos = row
+                        .menu_pos
+                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        .unwrap_or(row.rect.center());
+                    state.open_context_menu(
+                        ui.ctx(),
+                        pos,
+                        ContextMenuTarget::Track {
+                            track: tr.clone(),
+                            playlist_ctx: None,
+                        },
+                    );
+                }
+            }
+            ui.add_space(20.0);
+        } else if state.search_scope == 1 {
+            home::empty_panel(ui, &format!("No local files match \"{typed_q}\"."));
+            return;
+        }
+    }
+
+    if state.search_scope == 1 {
+        return;
+    }
+
+    if !state.app.auth.connected {
+        home::empty_panel(ui, "Sign in with Spotify to search the online catalog.");
+        return;
+    }
+
+    if state.search.query.is_empty() {
+        return;
+    }
     let filter = if state.page_filter_open {
         state.page_filter_query.trim().to_owned()
     } else {
@@ -93,10 +213,9 @@ pub fn draw(
         .filter(|t| widgets::matches_filter(&filter, &[&t.name, &t.artist_line(), &t.album_name]))
         .cloned()
         .collect();
-    if !tracks.is_empty() {
+    if (state.search_scope == 0 || state.search_scope == 2) && !tracks.is_empty() {
         widgets::section_heading(ui, "Songs", None);
         ui.add_space(8.0);
-        let uris: Vec<String> = tracks.iter().map(|t| t.uri.clone()).collect();
         let width = ui.available_width();
         for (idx, tr) in tracks.iter().enumerate() {
             let is_cur = tr.uri == current_uri;
@@ -126,10 +245,7 @@ pub fn draw(
                         reqs.push(UiRequest::Play);
                     }
                 } else {
-                    reqs.push(UiRequest::PlayTrackList {
-                        uris: uris.clone(),
-                        start_index: idx,
-                    });
+                    reqs.push(UiRequest::PlaySearchTrack(tr.clone()));
                 }
             } else if row.toggle_save && !tr.id.is_empty() {
                 reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
@@ -339,5 +455,102 @@ pub fn draw(
                 });
             }
         }
+    }
+}
+
+fn draw_genre_browse_cards(
+    ui: &mut Ui,
+    state: &mut UiState,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    widgets::section_heading(ui, "Browse Genres & Moods", None);
+    ui.add_space(4.0);
+    ui.label(fonts::rich_regular(
+        "Click any genre or mood to generate an instant playable mix, or start typing above for live search.",
+        13.0,
+        theme::text_dim(),
+    ));
+    ui.add_space(14.0);
+
+    let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 196.0, 12.0);
+    let card_h = 94.0;
+    for chunk in spite_discovery::GENRE_BROWSE_CARDS.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            for card in chunk {
+                let base_col = Color32::from_rgb(
+                    card.accent_rgb[0],
+                    card.accent_rgb[1],
+                    card.accent_rgb[2],
+                );
+                let (rect, resp) =
+                    ui.allocate_exact_size(vec2(card_w, card_h), egui::Sense::click());
+                let hovered = resp.hovered();
+                if ui.is_rect_visible(rect) {
+                    let p = ui.painter();
+                    let fill = if hovered {
+                        theme::with_alpha(base_col, 0.34)
+                    } else {
+                        theme::with_alpha(base_col, 0.22)
+                    };
+                    p.rect_filled(rect, egui::CornerRadius::same(12), fill);
+                    p.rect_stroke(
+                        rect,
+                        egui::CornerRadius::same(12),
+                        egui::Stroke::new(
+                            1.0,
+                            theme::with_alpha(base_col, if hovered { 0.72 } else { 0.42 }),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    let title_pos = rect.min + vec2(14.0, 14.0);
+                    p.text(
+                        title_pos,
+                        egui::Align2::LEFT_TOP,
+                        card.title,
+                        fonts::semibold(15.5),
+                        theme::text(),
+                    );
+                    let sub_pos = rect.min + vec2(14.0, 38.0);
+                    p.text(
+                        sub_pos,
+                        egui::Align2::LEFT_TOP,
+                        card.subtitle,
+                        fonts::regular(11.5),
+                        theme::text_dim(),
+                    );
+                }
+                if resp.clicked() {
+                    if !state.app.auth.connected {
+                        state.set_toast("Sign in with Spotify to open Genre Mixes.");
+                    } else if !state.made_for_you_loading {
+                        state.made_for_you_loading = true;
+                        state.set_toast(format!("Loading {} mix…", card.title));
+                        reqs.push(UiRequest::LoadGenreMix {
+                            slug: card.slug.to_owned(),
+                            force_refresh: false,
+                        });
+                    }
+                }
+            }
+        });
+        ui.add_space(12.0);
+    }
+
+    if state.made_for_you_loading {
+        ui.add_space(6.0);
+        widgets::row_centered(ui, 24.0, |ui| {
+            let r = ui
+                .allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover())
+                .0;
+            widgets::paint_loader(ui, r.center(), 6.5, accent);
+            ui.add_space(4.0);
+            ui.label(fonts::rich_regular(
+                "Building genre mix…",
+                12.5,
+                theme::text_dim(),
+            ));
+        });
     }
 }

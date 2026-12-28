@@ -77,6 +77,7 @@ pub enum UiRequest {
     SetRepeat(RepeatMode),
     AddToQueue(String),
     PlayNext(TrackRef),
+    PlaySearchTrack(TrackRef),
     QueueReorder { from: usize, to: usize },
     QueueRemove(usize),
     QueueClearUpNext,
@@ -93,6 +94,7 @@ pub enum UiRequest {
     LoadTopTracks(TimeRange),
     RefreshHomeMix,
     LoadMadeForYou { force_refresh: bool },
+    LoadGenreMix { slug: String, force_refresh: bool },
     LoadDiscover { fresh_days: u16 },
     BuildRadio {
         generation: u64,
@@ -229,6 +231,7 @@ pub enum UiResponse {
     },
     HomeMixLoaded(Option<HomeDiscoveryMix>),
     MadeForYouLoaded(Vec<PersonalMix>),
+    GenreMixLoaded(PersonalMix),
     PlaylistFoldersLoaded(Vec<PlaylistFolder>),
     PlaylistFoldersExported(String),
     DiscoverLoaded(DiscoverFeed),

@@ -166,6 +166,12 @@ impl SpiteApp {
                 self.state.lb_playlist_resolved = Some(resolved);
                 self.state.lb_playlist_loading = false;
             }
+            UiResponse::GenreMixLoaded(mix) => {
+                self.state.made_for_you_loading = false;
+                let id = mix.id.clone();
+                self.state.active_mix = Some(mix);
+                self.state.navigate(Route::Mix(id));
+            }
             UiResponse::BlocklistLoaded(entries) => {
                 self.state.blocklist_entries = entries;
                 self.state.blocklist_loaded = true;

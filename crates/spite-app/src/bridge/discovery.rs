@@ -40,6 +40,18 @@ pub(super) async fn handle(
                 }
             }
         }
+        UiRequest::LoadGenreMix {
+            slug,
+            force_refresh,
+        } => match engine.load_genre_mix(&slug, force_refresh).await {
+            Ok(mix) => {
+                check_saved_batch(engine, &mix.tracks, tx).await;
+                let _ = tx.send(UiResponse::GenreMixLoaded(mix));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
         UiRequest::LoadDiscover { fresh_days } => match engine.load_discover(fresh_days).await {
             Ok(feed) => {
                 let _ = tx.send(UiResponse::DiscoverLoaded(feed));

@@ -85,6 +85,33 @@ impl LastFmClient {
         parse_similar_tracks_json(&body)
     }
 
+    pub async fn tag_top_tracks(
+        &self,
+        api_key: &str,
+        tag: &str,
+        limit: usize,
+    ) -> Result<Vec<LastFmTopTrack>, LastFmError> {
+        let key = api_key.trim();
+        let tag = tag.trim();
+        if key.is_empty() || tag.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lim = limit.clamp(1, 50).to_string();
+        let body = self
+            .get_json(
+                key,
+                &[
+                    ("method", "tag.getTopTracks"),
+                    ("tag", tag),
+                    ("limit", lim.as_str()),
+                    ("api_key", key),
+                    ("format", "json"),
+                ],
+            )
+            .await?;
+        parse_tag_top_tracks_json(&body)
+    }
+
     pub async fn artist_similar(
         &self,
         api_key: &str,
@@ -330,6 +357,43 @@ pub fn parse_artist_top_tracks_json(
             name: name.to_owned(),
             artist: artist.to_owned(),
             playcount,
+        });
+    }
+    Ok(out)
+}
+
+pub fn parse_tag_top_tracks_json(body: &str) -> Result<Vec<LastFmTopTrack>, LastFmError> {
+    let root: Value =
+        serde_json::from_str(body).map_err(|e| LastFmError::Decode(e.to_string()))?;
+    let Some(arr) = root
+        .get("tracks")
+        .and_then(|v| v.get("track"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let artist = item
+            .get("artist")
+            .and_then(|a| a.get("name").or(Some(a)))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if name.is_empty() || artist.is_empty() {
+            continue;
+        }
+        out.push(LastFmTopTrack {
+            name,
+            artist,
+            playcount: 0,
         });
     }
     Ok(out)

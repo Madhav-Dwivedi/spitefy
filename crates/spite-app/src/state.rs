@@ -214,6 +214,8 @@ pub struct UiState {
     pub title_search_input: String,
     pub search_input: String,
     pub active_search_query: String,
+    pub search_debounce_at: Option<f64>,
+    pub search_scope: u8, // 0=All, 1=Local, 2=Songs, 3=Artists, 4=Albums, 5=Playlists
     pub search: SearchBundle,
 
     pub library: LibraryOverview,
@@ -391,6 +393,8 @@ impl UiState {
             title_search_input: String::new(),
             search_input: String::new(),
             active_search_query: String::new(),
+            search_debounce_at: None,
+            search_scope: 0,
             search: SearchBundle::default(),
             library: LibraryOverview::default(),
             library_loaded: false,

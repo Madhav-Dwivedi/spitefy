@@ -46,6 +46,10 @@ pub fn draw_artist(
     draw_artist_top_tracks(ui, &detail, &filter, state, covers, accent, reqs);
     ui.add_space(24.0);
     draw_artist_releases(ui, &detail, &filter, state, covers, accent, reqs);
+    if !detail.similar_artists.is_empty() {
+        ui.add_space(24.0);
+        draw_similar_artists(ui, &detail, state, covers, accent, reqs);
+    }
 }
 
 fn draw_artist_header(
@@ -249,6 +253,58 @@ fn draw_artist_releases(
                         ui.ctx(),
                         pos,
                         ContextMenuTarget::Album((*alb).clone()),
+                    );
+                }
+            }
+        });
+        ui.add_space(14.0);
+    }
+}
+
+fn draw_similar_artists(
+    ui: &mut Ui,
+    detail: &ArtistDetail,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    ui.label(fonts::rich_semibold("Fans Also Like", 18.0, theme::text()));
+    ui.add_space(10.0);
+
+    let playing_ctx = state.app.playback.context_uri.clone().unwrap_or_default();
+    let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 160.0, 14.0);
+    for chunk in detail.similar_artists.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            for art in chunk {
+                let card = widgets::media_card(
+                    ui,
+                    covers,
+                    ("sim_art", &art.id),
+                    card_w,
+                    &art.name,
+                    "Artist",
+                    &art.image_url,
+                    true,
+                    playing_ctx == art.uri,
+                    accent,
+                );
+                if card.play {
+                    reqs.push(UiRequest::PlayUri(art.uri.clone()));
+                } else if card.open {
+                    state.loading_detail = true;
+                    state.navigate(Route::Artist(art.id.clone()));
+                    reqs.push(UiRequest::LoadArtist(art.id.clone()));
+                } else if card.menu {
+                    let pos = card
+                        .menu_pos
+                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        .unwrap_or(ui.cursor().min);
+                    state.open_context_menu(
+                        ui.ctx(),
+                        pos,
+                        ContextMenuTarget::Artist(art.clone()),
                     );
                 }
             }

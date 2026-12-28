@@ -655,13 +655,26 @@ impl AppEngine {
         let following = propagate_critical_api_err(follow_res)?
             .and_then(|v| v.into_iter().next())
             .unwrap_or(false);
-        let top_tracks = self
-            .discovery
-            .artist_top_tracks(&artist.name, 10)
-            .await
+        let lastfm_key = self.settings.lock().lastfm_api_key.clone();
+        let (top_tracks_raw, similar_raw) = tokio::join!(
+            self.discovery.artist_top_tracks(&artist.name, 10),
+            self.discovery
+                .similar_artists(&artist.id, &artist.name, &lastfm_key, 8),
+        );
+        let top_tracks = top_tracks_raw
             .unwrap_or_default()
             .iter()
             .map(TrackRef::from_api_track)
+            .collect();
+        let similar_artists = similar_raw
+            .into_iter()
+            .map(|a| ArtistSummary {
+                id: a.id,
+                uri: a.uri,
+                name: a.name,
+                image_url: a.images.first().map(|i| i.url.clone()).unwrap_or_default(),
+                genres: a.genres,
+            })
             .collect();
         Ok(ArtistDetail {
             artist: ArtistSummary {
@@ -678,7 +691,59 @@ impl AppEngine {
             following,
             top_tracks,
             albums,
+            similar_artists,
         })
+    }
+
+    pub async fn load_genre_mix(
+        &self,
+        slug: &str,
+        force_refresh: bool,
+    ) -> Result<crate::model::PersonalMix, AppError> {
+        let lastfm_key = self.settings.lock().lastfm_api_key.clone();
+        let mix = self
+            .discovery
+            .load_genre_mix(slug, &lastfm_key, force_refresh)
+            .await?;
+        Ok(crate::model::PersonalMix::from(&mix))
+    }
+
+    /// Plays a single track chosen from Search and, when Autoplay is enabled,
+    /// seamlessly queues a handful of similar radio tracks behind it.
+    pub async fn play_search_track(&self, track: TrackRef) -> Result<(), AppError> {
+        self.playback.play_uri(&track.uri).await?;
+        if self.settings.lock().autoplay_enabled
+            && track.uri.starts_with("spotify:track:")
+            && !self.state().jam.is_active()
+        {
+            let engine = self.discovery.clone();
+            let playback = self.playback.clone();
+            let lastfm_key = self.settings.lock().lastfm_api_key.clone();
+            let seed_name = track.name.clone();
+            let seed_artist = track.artists.first().cloned().unwrap_or_default();
+            let seed_uri = track.uri.clone();
+            tokio::spawn(async move {
+                let opts = spite_discovery::RadioOptions {
+                    seed: spite_discovery::RadioSeed::Track {
+                        name: seed_name,
+                        artist: seed_artist,
+                    },
+                    popularity: spite_discovery::DiscoveryPopularity::Balanced,
+                    limit: 10,
+                    exclude_uris: vec![seed_uri.clone()],
+                    lastfm_api_key: (!lastfm_key.trim().is_empty()).then_some(lastfm_key),
+                    max_spotify_searches: 8,
+                    allow_network_resolve: true,
+                    include_seed_track: false,
+                };
+                if let Ok(radio) = engine.build_radio(opts).await {
+                    for t in radio.tracks.into_iter().filter(|t| t.uri != seed_uri).take(5) {
+                        playback.queue_virtual_append(TrackRef::from_api_track(&t));
+                    }
+                }
+            });
+        }
+        Ok(())
     }
 
     pub async fn toggle_follow_artist(&self, artist_id: &str) -> Result<bool, AppError> {

@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 use thiserror::Error;
 use tokio::sync::{oneshot, watch};
 
+use crate::dsp::{DspSource, EqConfig, SharedDspParams};
 use crate::metadata::path_from_local_uri;
 
 #[derive(Debug, Error)]
@@ -43,6 +45,10 @@ enum AudioCmd {
         volume: u8,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    QueueNext {
+        uri_or_path: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Pause(oneshot::Sender<Result<(), String>>),
     Resume(oneshot::Sender<Result<(), String>>),
     Seek {
@@ -59,6 +65,7 @@ enum AudioCmd {
 pub struct LocalAudioEngine {
     cmd_tx: Sender<AudioCmd>,
     state_rx: watch::Receiver<LocalAudioState>,
+    dsp: Arc<SharedDspParams>,
 }
 
 impl Default for LocalAudioEngine {
@@ -71,12 +78,38 @@ impl LocalAudioEngine {
     pub fn new() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (state_tx, state_rx) = watch::channel(LocalAudioState::default());
+        let dsp = Arc::new(SharedDspParams::default());
+        let dsp_thread = Arc::clone(&dsp);
 
         let _ = std::thread::Builder::new()
             .name("spite-audio".to_owned())
-            .spawn(move || audio_thread(cmd_rx, state_tx));
+            .spawn(move || audio_thread(cmd_rx, state_tx, dsp_thread));
 
-        Self { cmd_tx, state_rx }
+        Self {
+            cmd_tx,
+            state_rx,
+            dsp,
+        }
+    }
+
+    pub fn set_eq_config(&self, cfg: EqConfig) {
+        self.dsp.update(cfg);
+    }
+
+    pub fn eq_config(&self) -> EqConfig {
+        self.dsp.snapshot().1
+    }
+
+    pub async fn queue_next_gapless(&self, uri_or_path: &str) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(AudioCmd::QueueNext {
+                uri_or_path: uri_or_path.to_owned(),
+                reply: tx,
+            })
+            .map_err(|_| "local audio worker stopped".to_owned())?;
+        rx.await
+            .map_err(|_| "local audio reply dropped".to_owned())?
     }
 
     pub fn subscribe(&self) -> watch::Receiver<LocalAudioState> {
@@ -149,7 +182,11 @@ impl Drop for LocalAudioEngine {
     }
 }
 
-fn audio_thread(cmd_rx: mpsc::Receiver<AudioCmd>, state_tx: watch::Sender<LocalAudioState>) {
+fn audio_thread(
+    cmd_rx: mpsc::Receiver<AudioCmd>,
+    state_tx: watch::Sender<LocalAudioState>,
+    dsp: Arc<SharedDspParams>,
+) {
     let mut sink: Option<MixerDeviceSink> = None;
     let mut player: Option<Player> = None;
     let mut state = LocalAudioState::default();
@@ -218,6 +255,22 @@ fn audio_thread(cmd_rx: mpsc::Receiver<AudioCmd>, state_tx: watch::Sender<LocalA
                         let _ = reply.send(Err("no local track loaded".to_owned()));
                     }
                 }
+                AudioCmd::QueueNext { uri_or_path, reply } => {
+                    let res = (|| -> Result<(), String> {
+                        let Some(ref active_player) = player else {
+                            return Err("no active local player for gapless queue".to_owned());
+                        };
+                        let path = path_from_local_uri(&uri_or_path)
+                            .ok_or_else(|| format!("invalid local audio URI: {uri_or_path}"))?;
+                        let file = File::open(&path)
+                            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+                        let source = Decoder::try_from(BufReader::new(file))
+                            .map_err(|e| format!("failed to decode {}: {e}", path.display()))?;
+                        active_player.append(DspSource::new(source, Arc::clone(&dsp)));
+                        Ok(())
+                    })();
+                    let _ = reply.send(res);
+                }
                 AudioCmd::Play {
                     uri_or_path,
                     volume: play_vol,
@@ -242,13 +295,14 @@ fn audio_thread(cmd_rx: mpsc::Receiver<AudioCmd>, state_tx: watch::Sender<LocalA
                             .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
                         let source = Decoder::try_from(BufReader::new(file))
                             .map_err(|e| format!("failed to decode {}: {e}", path.display()))?;
+                        let processed = DspSource::new(source, Arc::clone(&dsp));
                         let new_player = Player::connect_new(
                             sink.as_ref()
                                 .expect("sink initialized above")
                                 .mixer(),
                         );
                         new_player.set_volume(f32::from(volume) / 100.0);
-                        new_player.append(source);
+                        new_player.append(processed);
                         new_player.play();
 
                         state.generation = state.generation.saturating_add(1);

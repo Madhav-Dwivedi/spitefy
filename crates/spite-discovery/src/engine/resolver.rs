@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -483,10 +482,7 @@ impl DiscoveryEngine {
 }
 
 pub(super) fn now_epoch_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    spite_store::now_epoch_secs()
 }
 
 pub(super) fn sanitize_search_term(raw: &str) -> String {

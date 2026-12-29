@@ -276,6 +276,7 @@ async fn run_in_order(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum RequestDomain {
     Settings,
     Playback,
@@ -527,6 +528,30 @@ mod tests {
         );
         assert_eq!(parse_dotenv_var("SPOTIFY_CLIENT_ID=\"   \"", "SPOTIFY_CLIENT_ID"), None);
         assert_eq!(parse_dotenv_var("OTHER=123", "SPOTIFY_CLIENT_ID"), None);
+    }
+
+    #[test]
+    fn classify_request_routes_all_four_domains() {
+        assert_eq!(
+            classify_request(&UiRequest::ImportSpotifyHistory("x.zip".into())),
+            RequestDomain::Settings
+        );
+        assert_eq!(
+            classify_request(&UiRequest::SetReccoBeatsEnabled(true)),
+            RequestDomain::Settings
+        );
+        assert_eq!(
+            classify_request(&UiRequest::Play),
+            RequestDomain::Playback
+        );
+        assert_eq!(
+            classify_request(&UiRequest::LoadLibrary),
+            RequestDomain::Library
+        );
+        assert_eq!(
+            classify_request(&UiRequest::RefreshHomeMix),
+            RequestDomain::Discovery
+        );
     }
 
     #[test]

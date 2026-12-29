@@ -388,16 +388,6 @@ fn artist_credit_in_taste(credit: &str, taste_set: &HashSet<String>) -> bool {
     })
 }
 
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = year - if month <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let m = month + if month > 2 { -3 } else { 9 };
-    let doy = (153 * m + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 fn release_within_days(release_date: &str, days: u16, now_secs: i64) -> bool {
     let trimmed = release_date.trim();
     if trimmed.is_empty() {
@@ -417,7 +407,7 @@ fn release_within_days(release_date: &str, days: u16, now_secs: i64) -> bool {
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(15)
         .clamp(1, 31);
-    let rel_days = days_from_civil(year, month, day);
+    let rel_days = spite_store::days_from_civil(year, month, day);
     let today_days = now_secs.div_euclid(86_400);
     today_days - rel_days <= i64::from(days)
 }

@@ -561,17 +561,6 @@ impl AppEngine {
 }
 
 #[cfg(windows)]
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = year - if month <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let m = month + if month > 2 { -3 } else { 9 };
-    let doy = (153 * m + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-#[cfg(windows)]
 fn local_hour_and_utc_offset() -> (u8, i64) {
     #[repr(C)]
     struct SystemTimeWin {
@@ -603,7 +592,7 @@ fn local_hour_and_utc_offset() -> (u8, i64) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let local_days = days_from_civil(
+    let local_days = spite_store::days_from_civil(
         i64::from(local.w_year),
         i64::from(local.w_month.clamp(1, 12)),
         i64::from(local.w_day.clamp(1, 31)),

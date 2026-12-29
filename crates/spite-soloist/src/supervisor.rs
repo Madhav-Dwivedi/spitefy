@@ -1361,8 +1361,15 @@ impl SoloistManager {
             ) {
                 let addr = addr.trim();
                 let port: u16 = port.trim().parse().unwrap_or(0);
-                if !addr.is_empty() && port > 0 {
-                    return WsDiscovery::Ready(format!("ws://{addr}:{port}"));
+                if let Ok(ip) = addr.parse::<std::net::IpAddr>()
+                    && ip.is_loopback()
+                    && port > 0
+                {
+                    let url = match ip {
+                        std::net::IpAddr::V4(v4) => format!("ws://{v4}:{port}"),
+                        std::net::IpAddr::V6(v6) => format!("ws://[{v6}]:{port}"),
+                    };
+                    return WsDiscovery::Ready(url);
                 }
             }
             if let Some(code) = self.reap_child_if_exited() {

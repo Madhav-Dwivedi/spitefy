@@ -97,6 +97,37 @@ pub fn format_utc_timestamp(unix_secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02} UTC")
 }
 
+fn redact_secrets(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for token in raw.split_inclusive(char::is_whitespace) {
+        let lower = token.to_ascii_lowercase();
+        if lower.contains("access_token=")
+            || lower.contains("refresh_token=")
+            || lower.contains("api_key=")
+            || lower.contains("client_secret=")
+            || lower.starts_with("bq") && token.trim().len() > 40
+            || (lower.contains("://") && lower.contains('@'))
+        {
+            out.push_str("[REDACTED] ");
+        } else {
+            out.push_str(token);
+        }
+    }
+    // Scrub "Bearer <token>"
+    let mut cleaned = out;
+    while let Some(idx) = cleaned.to_ascii_lowercase().find("bearer ") {
+        let start = idx + 7;
+        let end = cleaned[start..]
+            .find(char::is_whitespace)
+            .map_or(cleaned.len(), |off| start + off);
+        if &cleaned[start..end] == "[REDACTED]" {
+            break;
+        }
+        cleaned.replace_range(start..end, "[REDACTED]");
+    }
+    cleaned
+}
+
 pub fn format_crash_report(
     unix_secs: u64,
     kind: &str,
@@ -105,6 +136,7 @@ pub fn format_crash_report(
     message: &str,
     backtrace: &str,
 ) -> String {
+    let safe_message = redact_secrets(message);
     format!(
         "spitefy crash report ({kind})\n\
          version:   {}\n\
@@ -112,7 +144,7 @@ pub fn format_crash_report(
          timestamp: {} (unix {unix_secs})\n\
          thread:    {thread}\n\
          location:  {location}\n\
-         message:   {message}\n\n\
+         message:   {safe_message}\n\n\
          backtrace:\n{backtrace}\n",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,

@@ -102,6 +102,13 @@ pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImpor
             if is_video_history_filename(fname) {
                 continue;
             }
+            let meta_len = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+            if meta_len > 64 * 1024 * 1024 {
+                return Err(format!(
+                    "history file {} exceeds 64 MB limit",
+                    file.display()
+                ));
+            }
             let raw = std::fs::read_to_string(&file)
                 .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
             ingest_json_array(&raw, &mut summary, &mut history_rows, &mut skip_events);
@@ -115,8 +122,11 @@ pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImpor
             .map_err(|e| format!("failed opening zip {}: {e}", path.display()))?;
         let mut archive = zip::ZipArchive::new(file)
             .map_err(|e| format!("invalid zip archive {}: {e}", path.display()))?;
+        const MAX_ZIP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_ZIP_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+        let mut total_extracted: u64 = 0;
         for idx in 0..archive.len() {
-            let mut entry = archive
+            let entry = archive
                 .by_index(idx)
                 .map_err(|e| format!("failed reading zip entry {idx}: {e}"))?;
             if entry.is_dir() {
@@ -127,7 +137,15 @@ pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImpor
                 continue;
             }
             let mut raw = String::new();
-            if entry.read_to_string(&mut raw).is_ok() {
+            let mut capped = entry.take(MAX_ZIP_ENTRY_BYTES + 1);
+            if capped.read_to_string(&mut raw).is_ok() {
+                if raw.len() as u64 > MAX_ZIP_ENTRY_BYTES {
+                    return Err(format!("zip entry '{name}' exceeds 64 MB safety limit"));
+                }
+                total_extracted = total_extracted.saturating_add(raw.len() as u64);
+                if total_extracted > MAX_ZIP_TOTAL_BYTES {
+                    return Err("zip archive exceeds 256 MB total decompressed limit".to_owned());
+                }
                 ingest_json_array(&raw, &mut summary, &mut history_rows, &mut skip_events);
             }
         }

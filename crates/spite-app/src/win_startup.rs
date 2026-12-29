@@ -17,8 +17,8 @@ pub fn format_run_command(exe_path: &Path, mode: &str) -> Option<String> {
 pub fn apply_startup_mode(mode: &str) -> Result<(), String> {
     use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
-        RegOpenKeyExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
     };
     use windows::core::PCWSTR;
 
@@ -33,14 +33,31 @@ pub fn apply_startup_mode(mode: &str) -> Result<(), String> {
 
     unsafe {
         let mut hkey = HKEY::default();
-        let open_err = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            Some(0),
-            KEY_SET_VALUE,
-            &mut hkey,
-        );
+        let open_err = if cmd.is_some() {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+        } else {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
         if open_err.is_err() {
+            if cmd.is_none() && open_err == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
             return Err(format!("could not open Windows Run registry key: {open_err:?}"));
         }
 

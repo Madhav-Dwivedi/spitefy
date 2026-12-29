@@ -187,11 +187,23 @@ pub(super) async fn handle(
             }
         },
         UiRequest::OpenExternalUrl(url) => {
-            let allowed = is_allowed_spotify_web_url(&url)
-                || url.starts_with("https://github.com/Madhav-Dwivedi/spitefy/")
-                || url == "ms-settings:apps-volume";
+            let trimmed = url.trim();
+            let has_bad_chars = trimmed.chars().any(|c| c.is_control() || c.is_whitespace());
+            let allowed_github = !has_bad_chars
+                && reqwest::Url::parse(trimmed).is_ok_and(|parsed| {
+                    parsed.scheme() == "https"
+                        && parsed.username().is_empty()
+                        && parsed.password().is_none()
+                        && parsed.host_str() == Some("github.com")
+                        && parsed.path().starts_with("/Madhav-Dwivedi/spitefy/")
+                        && !parsed.path().contains("..")
+                });
+            let allowed = !has_bad_chars
+                && (is_allowed_spotify_web_url(trimmed)
+                    || allowed_github
+                    || trimmed == "ms-settings:apps-volume");
             if allowed {
-                if let Err(err) = open_browser(&url) {
+                if let Err(err) = open_browser(trimmed) {
                     let _ = tx.send(UiResponse::Error(err));
                 }
             } else {

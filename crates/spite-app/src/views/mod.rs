@@ -215,23 +215,28 @@ impl SpiteApp {
     }
 
     fn handle_spotify_uri(&mut self, uri: &str, reqs: &mut Vec<UiRequest>) {
+        let valid_id = |id: &str| {
+            !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+        };
         if let Some(id) = uri.strip_prefix("spotify:playlist:")
-            && !id.is_empty()
+            && valid_id(id)
         {
             self.state.navigate(Route::Playlist(id.to_owned()));
             self.sync_route_load(reqs);
         } else if let Some(id) = uri.strip_prefix("spotify:album:")
-            && !id.is_empty()
+            && valid_id(id)
         {
             self.state.navigate(Route::Album(id.to_owned()));
             self.sync_route_load(reqs);
         } else if let Some(id) = uri.strip_prefix("spotify:artist:")
-            && !id.is_empty()
+            && valid_id(id)
         {
             self.state.navigate(Route::Artist(id.to_owned()));
             self.sync_route_load(reqs);
-        } else if uri.starts_with("spotify:") {
-            reqs.push(UiRequest::PlayUri(uri.to_owned()));
+        } else if let Some(id) = uri.strip_prefix("spotify:track:")
+            && valid_id(id)
+        {
+            reqs.push(UiRequest::PlayUri(format!("spotify:track:{id}")));
         }
     }
 

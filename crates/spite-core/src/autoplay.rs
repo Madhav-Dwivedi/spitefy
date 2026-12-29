@@ -406,6 +406,7 @@ impl AutoplayCoordinator {
         popularity: DiscoveryPopularity,
         lastfm_api_key: Option<String>,
         reccobeats_enabled: bool,
+        allow_explicit: bool,
         on_state_change: impl Fn(),
     ) -> bool {
         let seed_track = match snapshot.current_track.as_ref() {
@@ -596,6 +597,10 @@ impl AutoplayCoordinator {
         }
 
         let mut added_count = 0_usize;
+
+        if !allow_explicit {
+            candidate_tracks.retain(|t| !t.explicit);
+        }
 
         for track in candidate_tracks.into_iter().take(needed) {
             {

@@ -163,15 +163,87 @@ impl AppEngine {
     }
 
     pub fn set_local_eq(&self, cfg: spite_store::LocalEqSettings) -> Result<(), AppError> {
-        self.playback.set_local_eq(spite_audio::EqConfig {
-            enabled: cfg.enabled,
-            bands_db: cfg.bands_db,
-            preamp_db: cfg.preamp_db,
-            replaygain_enabled: cfg.replaygain_enabled,
-            ..spite_audio::EqConfig::default()
-        });
-        self.save_settings(|s| s.local_eq = cfg)?;
+        let updated = self.save_settings(|s| s.local_eq = cfg)?;
+        self.apply_local_dsp_settings(&updated);
         Ok(())
+    }
+
+    pub fn set_local_gapless(&self, enabled: bool) -> Result<(), AppError> {
+        self.save_settings(|s| s.gapless_playback = enabled)?;
+        self.playback.set_local_gapless(enabled);
+        Ok(())
+    }
+
+    pub fn set_local_crossfade_secs(&self, secs: u8) -> Result<(), AppError> {
+        let clamped = secs.min(12);
+        self.save_settings(|s| s.crossfade_secs = clamped)?;
+        self.playback.set_local_crossfade_secs(clamped);
+        Ok(())
+    }
+
+    pub fn set_mono_audio(&self, enabled: bool) -> Result<(), AppError> {
+        let updated = self.save_settings(|s| s.mono_audio = enabled)?;
+        self.apply_local_dsp_settings(&updated);
+        Ok(())
+    }
+
+    pub fn set_normalization_level(&self, level: String) -> Result<(), AppError> {
+        let norm = spite_audio::NormalizationLevel::from_key(&level);
+        let updated = self.save_settings(|s| s.normalization_level = norm.key().to_owned())?;
+        self.apply_local_dsp_settings(&updated);
+        Ok(())
+    }
+
+    pub fn set_proxy_config(&self, mode: String, url: String) -> Result<(), AppError> {
+        spite_store::validate_proxy_config(&mode, &url).map_err(AppError::Message)?;
+        let clean_mode = mode.trim().to_ascii_lowercase();
+        let clean_url = url.trim().to_owned();
+        self.save_settings(|s| {
+            s.proxy_mode = clean_mode;
+            s.proxy_url = clean_url;
+        })?;
+        Ok(())
+    }
+
+    fn apply_local_dsp_settings(&self, s: &spite_store::AppSettings) {
+        self.playback.set_local_eq(spite_audio::EqConfig {
+            enabled: s.local_eq.enabled,
+            bands_db: s.local_eq.bands_db,
+            preamp_db: s.local_eq.preamp_db,
+            replaygain_enabled: s.local_eq.replaygain_enabled,
+            normalization_level: spite_audio::NormalizationLevel::from_key(&s.normalization_level),
+            mono_downmix: s.mono_audio,
+        });
+    }
+
+    pub fn storage_usage(&self) -> StorageUsageSummary {
+        let db_bytes = std::fs::metadata(&self.paths.db_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let cover_cache_bytes = dir_size_bytes(&self.paths.data_dir.join("covers"))
+            + dir_size_bytes(&self.paths.data_dir.join("local_covers"));
+        let soloist_cache_bytes = dir_size_bytes(&self.paths.soloist_root.join("cache"));
+        let logs_bytes = dir_size_bytes(&self.paths.logs_dir);
+        StorageUsageSummary {
+            db_bytes,
+            cover_cache_bytes,
+            soloist_cache_bytes,
+            logs_bytes,
+        }
+    }
+
+    pub fn clear_cover_cache(&self) -> Result<u64, AppError> {
+        let mut freed = 0_u64;
+        for sub in ["covers", "local_covers"] {
+            let dir = self.paths.data_dir.join(sub);
+            freed = freed.saturating_add(clear_dir_contents(&dir));
+        }
+        Ok(freed)
+    }
+
+    pub fn clear_soloist_cache(&self) -> Result<u64, AppError> {
+        let dir = self.paths.soloist_root.join("cache");
+        Ok(clear_dir_contents(&dir))
     }
 
     pub fn list_local_output_devices(&self) -> Vec<String> {
@@ -761,4 +833,59 @@ impl AppEngine {
         self.sync_state();
         Ok(summary)
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StorageUsageSummary {
+    pub db_bytes: u64,
+    pub cover_cache_bytes: u64,
+    pub soloist_cache_bytes: u64,
+    pub logs_bytes: u64,
+}
+
+impl StorageUsageSummary {
+    pub fn total_bytes(self) -> u64 {
+        self.db_bytes
+            .saturating_add(self.cover_cache_bytes)
+            .saturating_add(self.soloist_cache_bytes)
+            .saturating_add(self.logs_bytes)
+    }
+}
+
+fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0_u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&p));
+        } else if let Ok(meta) = entry.metadata() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+fn clear_dir_contents(path: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut freed = 0_u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let sz = dir_size_bytes(&p);
+            if std::fs::remove_dir_all(&p).is_ok() {
+                freed = freed.saturating_add(sz);
+            }
+        } else if let Ok(meta) = entry.metadata() {
+            let sz = meta.len();
+            if std::fs::remove_file(&p).is_ok() {
+                freed = freed.saturating_add(sz);
+            }
+        }
+    }
+    freed
 }

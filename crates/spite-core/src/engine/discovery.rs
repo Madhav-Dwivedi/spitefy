@@ -269,12 +269,13 @@ impl AppEngine {
         target_valence: Option<f32>,
         target_bpm: Option<f32>,
     ) -> Result<RadioMixResult, AppError> {
-        let (key, reccobeats_enabled) = {
+        let (key, reccobeats_enabled, allow_explicit) = {
             let s = self.settings.lock();
             let trimmed = s.lastfm_api_key.trim();
             (
                 (!trimmed.is_empty()).then(|| trimmed.to_owned()),
                 s.reccobeats_enabled,
+                s.allow_explicit,
             )
         };
         let mut mix = self
@@ -304,6 +305,9 @@ impl AppEngine {
                     limit,
                 )
                 .await;
+        }
+        if !allow_explicit {
+            mix.tracks.retain(|t| !t.explicit);
         }
         let mix = self
             .discovery
@@ -534,11 +538,16 @@ impl AppEngine {
         let snapshot = self.playback.snapshot();
         let queue = self.playback.queue();
         let connected = self.auth.status().connected;
-        let (popularity, lastfm_key, reccobeats_enabled) = {
+        let (popularity, lastfm_key, reccobeats_enabled, allow_explicit) = {
             let s = self.settings.lock();
             let pop = DiscoveryPopularity::from_key(&s.discovery_popularity);
             let k = s.lastfm_api_key.trim();
-            (pop, (!k.is_empty()).then(|| k.to_owned()), s.reccobeats_enabled)
+            (
+                pop,
+                (!k.is_empty()).then(|| k.to_owned()),
+                s.reccobeats_enabled,
+                s.allow_explicit,
+            )
         };
         let added = self
             .autoplay
@@ -552,6 +561,7 @@ impl AppEngine {
                 popularity,
                 lastfm_key,
                 reccobeats_enabled,
+                allow_explicit,
                 || self.sync_state(),
             )
             .await;

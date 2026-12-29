@@ -169,6 +169,38 @@ pub(super) async fn handle(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
+        UiRequest::ImportSpotifyHistory(raw_path) => {
+            let eng = Arc::clone(engine);
+            let trimmed = raw_path.trim().trim_matches('"').to_owned();
+            let res = tokio::task::spawn_blocking(move || {
+                eng.import_spotify_history(std::path::Path::new(&trimmed))
+            })
+            .await;
+            match res {
+                Ok(Ok(summary)) => {
+                    let _ = tx.send(UiResponse::Toast(format!(
+                        "Imported {} plays ({} duplicates skipped, {} skips tracked) from {} file(s).",
+                        summary.imported_plays,
+                        summary.duplicates_skipped,
+                        summary.skips_recorded,
+                        summary.files_processed,
+                    )));
+                    let range = spite_core::StatsRange::AllTime;
+                    if let Ok(stats) = engine.listening_stats(range) {
+                        let _ = tx.send(UiResponse::ListeningStatsLoaded {
+                            range,
+                            stats: Box::new(stats),
+                        });
+                    }
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("History import task failed: {err}")));
+                }
+            }
+        }
         UiRequest::SetTheme(theme_id) => {
             save_setting(engine, mutation_lock, tx, |s| s.theme_id = theme_id).await;
         }

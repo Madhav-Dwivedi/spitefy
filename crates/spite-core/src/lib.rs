@@ -5,6 +5,7 @@
 pub mod autoplay;
 pub mod discord;
 pub mod engine;
+pub mod history_import;
 pub mod jam;
 pub mod model;
 pub mod playback;
@@ -16,6 +17,7 @@ pub mod updater;
 pub use autoplay::{AutoplayCoordinator, AutoplayDecision, AutoplayTriggerContext, should_trigger_autoplay};
 pub use discord::DiscordRpcStatus;
 pub use engine::{AppCommand, AppEngine, AppError, AppEvent, LibraryOverview, PagedList};
+pub use history_import::{HistoryImportSummary, import_spotify_history};
 pub use jam::{ConnectSessionMeta, JamCoordinator, validate_jam_invite_url};
 pub use model::{
     AlbumSummary, AppState, ArtistDetail, ArtistSummary, AutoplayState, AutoplayStatus,

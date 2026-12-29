@@ -37,6 +37,7 @@ pub enum UiRequest {
     SetDiscoveryPopularity(DiscoveryPopularity),
     SetDiscoveryRecencyWindow(RecencyWindow),
     SetReccoBeatsEnabled(bool),
+    ImportSpotifyHistory(String),
     SetTheme(String),
     SetFloatingPlayerBar(bool),
     SetDynamicAccent(bool),

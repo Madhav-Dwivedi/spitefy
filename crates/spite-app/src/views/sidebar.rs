@@ -840,7 +840,33 @@ fn draw_playlist_row(
             .sidebar_drag_playlist_id
             .as_deref()
             .is_some_and(|id| id == pl.id);
-        if dragging_this {
+        let track_drop_hover = state.track_drag.is_some() && hovered;
+        if track_drop_hover {
+            p.rect_filled(row_rect, r, theme::with_alpha(accent, 0.22));
+            p.rect_stroke(
+                row_rect,
+                r,
+                Stroke::new(1.5, theme::with_alpha(accent, 0.85)),
+                StrokeKind::Inside,
+            );
+            if ui.input(|i| i.pointer.any_released())
+                && let Some(drag) = state.track_drag.take()
+            {
+                let mut added = 0usize;
+                for tr in drag.tracks {
+                    if tr.uri.starts_with("spotify:track:") {
+                        reqs.push(UiRequest::AddToPlaylist {
+                            playlist_id: pl.id.clone(),
+                            track_uri: tr.uri,
+                        });
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    state.set_toast(format!("Adding {added} track(s) to \"{}\".", pl.name));
+                }
+            }
+        } else if dragging_this {
             p.rect_filled(row_rect, r, theme::with_alpha(accent, 0.12));
         } else if selected {
             p.rect_filled(row_rect, r, theme::glass(0.11));

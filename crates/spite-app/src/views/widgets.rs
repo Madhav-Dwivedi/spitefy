@@ -742,6 +742,95 @@ pub fn song_grid_shelf(
     ui.data_mut(|d| d.insert_temp(offset_id, clamped));
 }
 
+/// Paints a subtle selection border & tint over a track row when multi-selected.
+pub fn paint_row_selection(ui: &Ui, rect: Rect, selected: bool, accent: Color32) {
+    if !selected || !ui.is_rect_visible(rect) {
+        return;
+    }
+    let r = CornerRadius::same(preset::active().app.row_look.radius.clamp(0.0, 24.0) as u8);
+    ui.painter()
+        .rect_filled(rect, r, theme::with_alpha(accent, 0.14));
+    ui.painter().rect_stroke(
+        rect,
+        r,
+        Stroke::new(1.0, theme::with_alpha(accent, 0.55)),
+        StrokeKind::Inside,
+    );
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct BulkActionChoice {
+    pub play_next: bool,
+    pub add_to_queue: bool,
+    pub remove_from_playlist: bool,
+    pub clear: bool,
+}
+
+/// Floating action bar shown when 2+ tracks are selected in a track table.
+pub fn bulk_action_bar(
+    ui: &mut Ui,
+    count: usize,
+    accent: Color32,
+    can_remove: bool,
+) -> BulkActionChoice {
+    let mut choice = BulkActionChoice::default();
+    Frame::NONE
+        .fill(theme::with_alpha(accent, 0.14))
+        .stroke(Stroke::new(1.0, theme::with_alpha(accent, 0.45)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            row_wrapped_centered(ui, 30.0, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                ui.label(fonts::rich_semibold(
+                    format!("{count} tracks selected"),
+                    13.0,
+                    theme::text(),
+                ));
+                ui.add_space(6.0);
+                if primary_btn(ui, "Play Next", accent).clicked() {
+                    choice.play_next = true;
+                }
+                if secondary_btn(ui, "Add to Queue").clicked() {
+                    choice.add_to_queue = true;
+                }
+                if can_remove && secondary_btn(ui, "Remove from Playlist").clicked() {
+                    choice.remove_from_playlist = true;
+                }
+                if secondary_btn(ui, "Clear (Esc)").clicked() {
+                    choice.clear = true;
+                }
+            });
+        });
+    choice
+}
+
+/// Floating ghost badge near the pointer while dragging one or more tracks.
+pub fn paint_track_drag_ghost(ctx: &egui::Context, label: &str, count: usize, accent: Color32) {
+    let Some(pos) = ctx.pointer_latest_pos() else {
+        return;
+    };
+    egui::Area::new(Id::unique("track_drag_ghost"))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .fixed_pos(pos + vec2(14.0, 14.0))
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(theme::panel(0.92))
+                .stroke(Stroke::new(1.2, theme::with_alpha(accent, 0.85)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    let text = if count > 1 {
+                        format!("{count} tracks · Drop on playlist or Queue")
+                    } else {
+                        format!("{label} · Drop on playlist or Queue")
+                    };
+                    ui.label(fonts::rich_semibold(text, 12.0, theme::text()));
+                });
+        });
+}
+
 /// Borderless track row styled from `preset::active().app.row_look`.
 #[allow(clippy::too_many_arguments)]
 pub fn track_row(
@@ -877,7 +966,7 @@ fn track_row_inner(
     is_saved: bool,
     accent: Color32,
     show_like: bool,
-    reorderable: bool,
+    _reorderable: bool,
     show_thumb: bool,
 ) -> RowResponse {
     let app = &preset::active().app;
@@ -885,11 +974,7 @@ fn track_row_inner(
     let h_px = look.height.max(42.0);
     let thumb_px = look.thumb_px.clamp(32.0, h_px - 8.0);
     let id = ui.make_persistent_id(&id_salt);
-    let sense = if reorderable {
-        Sense::click_and_drag()
-    } else {
-        Sense::click()
-    };
+    let sense = Sense::click_and_drag();
     let (alloc_rect, resp) = ui.allocate_exact_size(vec2(width, h_px), sense);
     let hovered = resp.hovered() || ui.rect_contains_pointer(alloc_rect);
     let h = theme::anim_bool(ui.ctx(), id.with("h"), hovered, 0.12);
@@ -898,8 +983,8 @@ fn track_row_inner(
     let mut out = RowResponse {
         hovered,
         rect: alloc_rect,
-        drag_started: reorderable && resp.drag_started(),
-        dragging: reorderable && resp.dragged(),
+        drag_started: resp.drag_started(),
+        dragging: resp.dragged(),
         ..Default::default()
     };
 

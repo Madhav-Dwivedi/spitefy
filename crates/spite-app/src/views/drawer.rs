@@ -81,6 +81,30 @@ pub fn draw(
         );
     }
 
+    // Universal track drop target on Queue drawer
+    if state.track_drag.is_some()
+        && state.drawer_tab == DrawerTab::Queue
+        && ui.rect_contains_pointer(inner)
+    {
+        ui.painter().rect_stroke(
+            inner.shrink(2.0),
+            CornerRadius::same(theme::panel_radius()),
+            Stroke::new(2.0, theme::with_alpha(accent, 0.85)),
+            egui::StrokeKind::Inside,
+        );
+        if ui.input(|i| i.pointer.any_released())
+            && let Some(drag) = state.track_drag.take()
+        {
+            let count = drag.tracks.len();
+            for tr in drag.tracks.into_iter().rev() {
+                reqs.push(UiRequest::PlayNext(tr));
+            }
+            if count > 0 {
+                state.set_toast(format!("Added {count} track(s) to Up Next."));
+            }
+        }
+    }
+
     Frame::NONE
         .inner_margin(Margin {
             left: 14,

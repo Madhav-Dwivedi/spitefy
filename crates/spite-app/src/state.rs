@@ -98,6 +98,12 @@ pub struct PlaylistDrag {
     pub snapshot_id: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct TrackDrag {
+    pub tracks: Vec<TrackRef>,
+    pub label: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
     Setup,
@@ -396,6 +402,7 @@ pub struct UiState {
     pub settings_overlay_open: bool,
     pub context_menu: Option<ContextMenuState>,
     pub playlist_drag: Option<PlaylistDrag>,
+    pub track_drag: Option<TrackDrag>,
 
     pub loading_home: bool,
     pub loading_discover: bool,
@@ -583,6 +590,7 @@ impl UiState {
             settings_overlay_open: false,
             context_menu: None,
             playlist_drag: None,
+            track_drag: None,
             loading_home: false,
             loading_discover: false,
             loading_radio: false,
@@ -659,6 +667,7 @@ impl UiState {
         self.edit_playlist_open = false;
         self.context_menu = None;
         self.playlist_drag = None;
+        self.track_drag = None;
         self.sidebar_drag_playlist_id = None;
         self.track_selection.clear();
         self.duplicate_add_confirm = None;

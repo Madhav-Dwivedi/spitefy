@@ -6,7 +6,7 @@ use spite_core::PlaybackStatus;
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
 use crate::fonts;
-use crate::state::{ContextMenuTarget, LibraryTab, Route, TrackSort, UiState};
+use crate::state::{ContextMenuTarget, LibraryTab, Route, TrackDrag, TrackSort, UiState};
 use crate::theme;
 use crate::views::{arrive, home, widgets};
 
@@ -233,6 +233,44 @@ pub fn draw(
             }
             let uris: Vec<String> = tracks.iter().map(|t| t.uri.clone()).collect();
             let width = ui.available_width();
+            if !ui.ctx().egui_wants_keyboard_input() {
+                if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
+                    state.track_selection.select_all(tracks.len());
+                } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    && !state.track_selection.is_empty()
+                {
+                    state.track_selection.clear();
+                }
+            }
+            if state.track_selection.len() >= 2 {
+                let choice =
+                    widgets::bulk_action_bar(ui, state.track_selection.len(), accent, false);
+                let selected_tracks: Vec<spite_core::TrackRef> = state
+                    .track_selection
+                    .selected
+                    .iter()
+                    .filter_map(|&i| tracks.get(i).cloned())
+                    .collect();
+                if choice.play_next {
+                    for tr in selected_tracks.iter().rev() {
+                        reqs.push(UiRequest::PlayNext(tr.clone()));
+                    }
+                    state.set_toast(format!(
+                        "Added {} track(s) to Up Next.",
+                        selected_tracks.len()
+                    ));
+                    state.track_selection.clear();
+                } else if choice.add_to_queue {
+                    for tr in &selected_tracks {
+                        reqs.push(UiRequest::AddToQueue(tr.uri.clone()));
+                    }
+                    state.set_toast(format!("Queued {} track(s).", selected_tracks.len()));
+                    state.track_selection.clear();
+                } else if choice.clear {
+                    state.track_selection.clear();
+                }
+                ui.add_space(6.0);
+            }
             for (idx, tr) in tracks.iter().enumerate() {
                 let is_cur = tr.uri == current_uri;
                 let row = widgets::track_row(
@@ -252,8 +290,35 @@ pub fn draw(
                     accent,
                     true,
                 );
+                widgets::paint_row_selection(
+                    ui,
+                    row.rect,
+                    state.track_selection.contains(idx),
+                    accent,
+                );
+                if row.drag_started {
+                    let dragged = if state.track_selection.contains(idx)
+                        && state.track_selection.len() > 1
+                    {
+                        state
+                            .track_selection
+                            .selected
+                            .iter()
+                            .filter_map(|&i| tracks.get(i).cloned())
+                            .collect()
+                    } else {
+                        vec![tr.clone()]
+                    };
+                    state.track_drag = Some(TrackDrag {
+                        label: tr.name.clone(),
+                        tracks: dragged,
+                    });
+                }
+                let (mod_ctrl, mod_shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
                 if row.play {
-                    if is_cur {
+                    if mod_ctrl || mod_shift {
+                        state.track_selection.handle_click(idx, mod_ctrl, mod_shift);
+                    } else if is_cur {
                         if is_playing {
                             reqs.push(UiRequest::Pause);
                         } else {
@@ -732,6 +797,32 @@ fn draw_local_files(
     ui.add_space(6.0);
 
     let width = ui.available_width();
+    if state.track_selection.len() >= 2 {
+        let choice = widgets::bulk_action_bar(ui, state.track_selection.len(), accent, false);
+        let selected_tracks: Vec<spite_core::TrackRef> = state
+            .track_selection
+            .selected
+            .iter()
+            .filter_map(|&i| tracks.get(i).cloned())
+            .collect();
+        if choice.play_next {
+            for tr in selected_tracks.iter().rev() {
+                reqs.push(UiRequest::PlayNext(tr.clone()));
+            }
+            state.set_toast(format!("Added {} track(s) to Up Next.", selected_tracks.len()));
+            state.track_selection.clear();
+        } else if choice.add_to_queue {
+            for tr in &selected_tracks {
+                reqs.push(UiRequest::AddToQueue(tr.uri.clone()));
+            }
+            state.set_toast(format!("Queued {} track(s).", selected_tracks.len()));
+            state.track_selection.clear();
+        } else if choice.clear {
+            state.track_selection.clear();
+        }
+        ui.add_space(6.0);
+    }
+    let (mod_ctrl, mod_shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
     for (idx, tr) in tracks.iter().enumerate() {
         let is_cur = tr.uri == current_uri;
         let row = widgets::track_row(
@@ -751,8 +842,33 @@ fn draw_local_files(
             accent,
             true,
         );
+        widgets::paint_row_selection(
+            ui,
+            row.rect,
+            state.track_selection.contains(idx),
+            accent,
+        );
+        if row.drag_started {
+            let dragged = if state.track_selection.contains(idx) && state.track_selection.len() > 1
+            {
+                state
+                    .track_selection
+                    .selected
+                    .iter()
+                    .filter_map(|&i| tracks.get(i).cloned())
+                    .collect()
+            } else {
+                vec![tr.clone()]
+            };
+            state.track_drag = Some(TrackDrag {
+                label: tr.name.clone(),
+                tracks: dragged,
+            });
+        }
         if row.play {
-            if is_cur {
+            if mod_ctrl || mod_shift {
+                state.track_selection.handle_click(idx, mod_ctrl, mod_shift);
+            } else if is_cur {
                 if is_playing {
                     reqs.push(UiRequest::Pause);
                 } else {

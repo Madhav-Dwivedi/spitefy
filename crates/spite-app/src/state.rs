@@ -6,7 +6,7 @@ use spite_api::{Album, ConnectQueue, Playlist, TimeRange};
 use spite_core::{
     AlbumSummary, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, DuplicateHit, HistoryEntry,
     HomeDashboard, LibraryOverview, ListeningStats, Lyrics, PersonalMix, PlaylistSummary,
-    SearchBundle, SmartPlaylistSpec, StatsRange, TrackRef,
+    SearchBundle, SmartPlaylistSpec, StatsRange, StorageUsageSummary, TrackRef,
 };
 use spite_discovery::{
     CreatedForPlaylist, DiscoveryPopularity, FlowMode, RadioMixResult, ResolvedLbPlaylist,
@@ -317,6 +317,9 @@ pub struct UiState {
     pub shortcut_capture_target: Option<(bool, String)>,
     pub local_audio_devices: Vec<String>,
     pub local_audio_devices_loaded: bool,
+    pub storage_usage: Option<StorageUsageSummary>,
+    pub storage_usage_loaded: bool,
+    pub proxy_url_input: String,
     pub release_radar_notified: bool,
     pub theme_studio: crate::views::theme_studio::ThemeStudioDraft,
 
@@ -477,6 +480,7 @@ impl UiState {
         let radio_popularity =
             DiscoveryPopularity::from_key(&initial_app.settings.discovery_popularity);
         let cache_limit_input = initial_app.settings.soloist_cache_limit_mb.to_string();
+        let proxy_url_input = initial_app.settings.proxy_url.clone();
         let sidebar_collapsed = initial_app.settings.sidebar_collapsed;
         let sidebar_width = initial_app.settings.sidebar_width.clamp(180.0, 360.0);
 
@@ -537,6 +541,9 @@ impl UiState {
             shortcut_capture_target: None,
             local_audio_devices: Vec::new(),
             local_audio_devices_loaded: false,
+            storage_usage: None,
+            storage_usage_loaded: false,
+            proxy_url_input,
             release_radar_notified: false,
             theme_studio: crate::views::theme_studio::ThemeStudioDraft::default(),
             playlist_detail: None,

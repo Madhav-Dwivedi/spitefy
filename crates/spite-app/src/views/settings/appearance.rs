@@ -419,5 +419,117 @@ pub(super) fn draw_window(
                 ));
             });
         });
+        ui.add_space(12.0);
+
+        widgets::row_centered(ui, 36.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let mut notify = state.app.settings.track_change_notifications;
+            if widgets::toggle_switch(ui, &mut notify, accent).changed() {
+                state.app.settings.track_change_notifications = notify;
+                reqs.push(UiRequest::SetTrackChangeNotifications(notify));
+            }
+            ui.vertical(|ui| {
+                ui.label(fonts::rich_semibold(
+                    "Show desktop notifications when song changes",
+                    14.0,
+                    theme::text(),
+                ));
+                ui.label(fonts::rich_regular(
+                    "Displays a Windows tray notification with the track title and artist on track change.",
+                    12.0,
+                    theme::text_faint(),
+                ));
+            });
+        });
+        ui.add_space(12.0);
+
+        widgets::row_wrapped_centered(ui, 34.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            ui.label(fonts::rich_regular(
+                "Launch on Windows Startup:",
+                13.5,
+                theme::text_dim(),
+            ));
+            for (key, label) in [
+                ("off", "Off"),
+                ("open", "Open"),
+                ("minimized", "Minimized"),
+            ] {
+                let sel = state.app.settings.startup_mode.eq_ignore_ascii_case(key);
+                if widgets::chip(ui, label, sel, accent).clicked() {
+                    state.app.settings.startup_mode = key.to_owned();
+                    reqs.push(UiRequest::SetStartupMode(key.to_owned()));
+                }
+            }
+        });
+    });
+
+    ui.add_space(16.0);
+
+    section_card(ui, |ui| {
+        ui.label(fonts::rich_semibold("Display & Density", 16.5, theme::text()));
+        ui.add_space(12.0);
+
+        widgets::row_wrapped_centered(ui, 34.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            ui.label(fonts::rich_regular("UI Zoom:", 13.5, theme::text_dim()));
+            for (scale, label) in [
+                (0.85_f32, "85%"),
+                (0.90, "90%"),
+                (1.00, "100%"),
+                (1.10, "110%"),
+                (1.25, "125%"),
+            ] {
+                let sel = (state.app.settings.ui_scale - scale).abs() < 0.02;
+                if widgets::chip(ui, label, sel, accent).clicked() {
+                    state.app.settings.ui_scale = scale;
+                    reqs.push(UiRequest::SetUiScale(scale));
+                }
+            }
+        });
+        ui.add_space(12.0);
+
+        widgets::row_centered(ui, 36.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let mut compact = state.app.settings.compact_track_rows;
+            if widgets::toggle_switch(ui, &mut compact, accent).changed() {
+                state.app.settings.compact_track_rows = compact;
+                reqs.push(UiRequest::SetCompactTrackRows(compact));
+            }
+            ui.vertical(|ui| {
+                ui.label(fonts::rich_semibold(
+                    "Compact track list density",
+                    14.0,
+                    theme::text(),
+                ));
+                ui.label(fonts::rich_regular(
+                    "Reduces track row height so more songs fit on screen at once.",
+                    12.0,
+                    theme::text_faint(),
+                ));
+            });
+        });
+        ui.add_space(12.0);
+
+        widgets::row_centered(ui, 36.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let mut show_unavail = state.app.settings.show_unavailable_tracks;
+            if widgets::toggle_switch(ui, &mut show_unavail, accent).changed() {
+                state.app.settings.show_unavailable_tracks = show_unavail;
+                reqs.push(UiRequest::SetShowUnavailableTracks(show_unavail));
+            }
+            ui.vertical(|ui| {
+                ui.label(fonts::rich_semibold(
+                    "Show unavailable songs in playlists",
+                    14.0,
+                    theme::text(),
+                ));
+                ui.label(fonts::rich_regular(
+                    "Display region-locked or removed playlist entries.",
+                    12.0,
+                    theme::text_faint(),
+                ));
+            });
+        });
     });
 }

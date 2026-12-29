@@ -106,6 +106,120 @@ pub(super) fn draw_playback(
             }
         });
     });
+
+    ui.add_space(16.0);
+
+    section_card(ui, |ui| {
+        ui.label(fonts::rich_semibold(
+            "Local Audio Transitions, DSP & Content",
+            16.5,
+            theme::text(),
+        ));
+        ui.add_space(12.0);
+
+        widgets::row_centered(ui, 36.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let mut gapless = state.app.settings.gapless_playback;
+            if widgets::toggle_switch(ui, &mut gapless, accent).changed() {
+                state.app.settings.gapless_playback = gapless;
+                reqs.push(UiRequest::SetGaplessPlayback(gapless));
+            }
+            ui.vertical(|ui| {
+                ui.label(fonts::rich_semibold(
+                    "Gapless playback (Local Files)",
+                    14.0,
+                    theme::text(),
+                ));
+                ui.label(fonts::rich_regular(
+                    "Pre-queues the next local track onto the active audio sink for zero-gap album transitions when Crossfade is 0s.",
+                    12.0,
+                    theme::text_faint(),
+                ));
+            });
+        });
+        ui.add_space(12.0);
+
+        widgets::row_wrapped_centered(ui, 34.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+            ui.label(fonts::rich_regular(
+                "Crossfade (Local Files):",
+                13.5,
+                theme::text_dim(),
+            ));
+            let mut xfade = state.app.settings.crossfade_secs as i32;
+            let slider = egui::Slider::new(&mut xfade, 0..=12).suffix(" s");
+            if ui.add(slider).changed() {
+                let secs = xfade.clamp(0, 12) as u8;
+                state.app.settings.crossfade_secs = secs;
+                reqs.push(UiRequest::SetCrossfadeSecs(secs));
+            }
+        });
+        ui.add_space(12.0);
+
+        widgets::row_centered(ui, 36.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let mut mono = state.app.settings.mono_audio;
+            if widgets::toggle_switch(ui, &mut mono, accent).changed() {
+                state.app.settings.mono_audio = mono;
+                reqs.push(UiRequest::SetMonoAudio(mono));
+            }
+            ui.vertical(|ui| {
+                ui.label(fonts::rich_semibold(
+                    "Mono audio (Local Files)",
+                    14.0,
+                    theme::text(),
+                ));
+                ui.label(fonts::rich_regular(
+                    "Combines left and right stereo channels into identical mono output.",
+                    12.0,
+                    theme::text_faint(),
+                ));
+            });
+        });
+        ui.add_space(12.0);
+
+        widgets::row_wrapped_centered(ui, 34.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            ui.label(fonts::rich_regular(
+                "Volume Normalization Level (Local Files):",
+                13.5,
+                theme::text_dim(),
+            ));
+            for (key, label) in [
+                ("quiet", "Quiet (-19 LUFS)"),
+                ("normal", "Normal (-14 LUFS)"),
+                ("loud", "Loud (-11 LUFS)"),
+            ] {
+                let sel = state.app.settings.normalization_level.eq_ignore_ascii_case(key);
+                if widgets::chip(ui, label, sel, accent).clicked() {
+                    state.app.settings.normalization_level = key.to_owned();
+                    reqs.push(UiRequest::SetNormalizationLevel(key.to_owned()));
+                }
+            }
+        });
+        ui.add_space(12.0);
+
+        widgets::row_centered(ui, 36.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let mut allow_exp = state.app.settings.allow_explicit;
+            if widgets::toggle_switch(ui, &mut allow_exp, accent).changed() {
+                state.app.settings.allow_explicit = allow_exp;
+                reqs.push(UiRequest::SetAllowExplicit(allow_exp));
+            }
+            ui.vertical(|ui| {
+                ui.label(fonts::rich_semibold(
+                    "Allow explicit content",
+                    14.0,
+                    theme::text(),
+                ));
+                ui.label(fonts::rich_regular(
+                    "When off, explicit tracks are skipped in Autoplay and Radio mixes.",
+                    12.0,
+                    theme::text_faint(),
+                ));
+            });
+        });
+    });
 }
 
 pub(super) fn draw_shortcuts(

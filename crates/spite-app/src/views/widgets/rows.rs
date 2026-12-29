@@ -100,8 +100,18 @@ pub fn paint_track_drag_ghost(ctx: &egui::Context, label: &str, count: usize, ac
         });
 }
 
+static COMPACT_ROWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_compact_rows(compact: bool) {
+    COMPACT_ROWS.store(compact, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn track_row_height() -> f32 {
-    preset::active().app.row_look.height.max(42.0)
+    if COMPACT_ROWS.load(std::sync::atomic::Ordering::Relaxed) {
+        36.0
+    } else {
+        preset::active().app.row_look.height.max(42.0)
+    }
 }
 
 /// Borderless track row styled from `preset::active().app.row_look`.

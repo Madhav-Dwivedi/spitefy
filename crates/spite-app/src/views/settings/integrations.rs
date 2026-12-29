@@ -496,6 +496,10 @@ pub(super) fn draw_data(
             theme::text(),
         ));
         ui.add_space(10.0);
+        if !state.storage_usage_loaded {
+            state.storage_usage_loaded = true;
+            reqs.push(UiRequest::LoadStorageUsage);
+        }
         let s = &state.app.store_stats;
         ui.label(fonts::rich_regular(
             format!(
@@ -510,6 +514,35 @@ pub(super) fn draw_data(
             13.0,
             theme::text_dim(),
         ));
+        if let Some(u) = state.storage_usage {
+            let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+            ui.add_space(6.0);
+            ui.label(fonts::rich_regular(
+                format!(
+                    "Disk Usage — Total: {:.1} MB (SQLite DB: {:.1} MB · Cover Cache: {:.1} MB · Soloist Cache: {:.1} MB · Logs: {:.1} MB)",
+                    mb(u.total_bytes()),
+                    mb(u.db_bytes),
+                    mb(u.cover_cache_bytes),
+                    mb(u.soloist_cache_bytes),
+                    mb(u.logs_bytes),
+                ),
+                12.5,
+                theme::text_dim(),
+            ));
+        }
+        ui.add_space(8.0);
+        widgets::row_wrapped_centered(ui, 34.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            if widgets::secondary_btn(ui, "Refresh Usage").clicked() {
+                reqs.push(UiRequest::LoadStorageUsage);
+            }
+            if widgets::secondary_btn(ui, "Clear Cover Cache").clicked() {
+                reqs.push(UiRequest::ClearCoverCache);
+            }
+            if widgets::secondary_btn(ui, "Clear Soloist Cache").clicked() {
+                reqs.push(UiRequest::ClearSoloistCache);
+            }
+        });
         ui.add_space(8.0);
         ui.label(fonts::rich_mono(
             format!("Themes directory: {}", themes_dir.display()),
@@ -534,5 +567,51 @@ pub(super) fn draw_data(
                 theme::text_dim(),
             ));
         });
+    });
+
+    ui.add_space(16.0);
+
+    section_card(ui, |ui| {
+        ui.label(fonts::rich_semibold("Network & Proxy", 16.5, theme::text()));
+        ui.add_space(10.0);
+        widgets::row_wrapped_centered(ui, 34.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            ui.label(fonts::rich_regular("Proxy Mode:", 13.0, theme::text_dim()));
+            for (key, label) in [
+                ("system", "System Proxy (Default)"),
+                ("none", "No Proxy"),
+                ("manual", "Manual (HTTP / SOCKS5)"),
+            ] {
+                let sel = state.app.settings.proxy_mode.eq_ignore_ascii_case(key);
+                if widgets::chip(ui, label, sel, accent).clicked() {
+                    state.app.settings.proxy_mode = key.to_owned();
+                    if key != "manual" {
+                        reqs.push(UiRequest::SetProxyConfig {
+                            mode: key.to_owned(),
+                            url: state.proxy_url_input.clone(),
+                        });
+                    }
+                }
+            }
+        });
+        if state.app.settings.proxy_mode.eq_ignore_ascii_case("manual") {
+            ui.add_space(8.0);
+            widgets::row_wrapped_centered(ui, 34.0, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                ui.label(fonts::rich_regular("Proxy URL:", 13.0, theme::text_dim()));
+                widgets::text_input(
+                    ui,
+                    &mut state.proxy_url_input,
+                    300.0,
+                    "http://127.0.0.1:8080 or socks5://127.0.0.1:1080",
+                );
+                if widgets::primary_btn(ui, "Save Proxy", accent).clicked() {
+                    reqs.push(UiRequest::SetProxyConfig {
+                        mode: "manual".to_owned(),
+                        url: state.proxy_url_input.clone(),
+                    });
+                }
+            });
+        }
     });
 }

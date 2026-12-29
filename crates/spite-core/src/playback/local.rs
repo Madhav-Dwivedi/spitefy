@@ -335,43 +335,66 @@ impl PlaybackController {
             return;
         }
 
-        // 1. Detect seamless gapless promotion: `rodio::Player` switched to the pre-queued track.
+        // 1. Detect seamless gapless promotion: `rodio::Player` switched to the pre-queued track
+        //    and bumped `st.generation` past `queued_at_gen`.
         if let Some(ref active_path) = st.path {
-            let promoted = {
-                let mut gq = self.gapless_queued.lock();
-                if let Some((ref tr, _, _)) = *gq
-                    && path_from_local_uri(&tr.uri).as_deref() == Some(active_path.as_path())
+            let maybe_match = {
+                let gq = self.gapless_queued.lock();
+                gq.as_ref().is_some_and(|(tr, _, _, queued_at_gen)| {
+                    st.generation > *queued_at_gen
+                        && path_from_local_uri(&tr.uri).as_deref() == Some(active_path.as_path())
+                })
+            };
+            if maybe_match {
+                let _cmd = self.cmd_lock.lock().await;
+                let promoted = if matches!(self.snapshot_tx.borrow().target, PlaybackTarget::Local)
                 {
-                    gq.take()
+                    let mut gq = self.gapless_queued.lock();
+                    if let Some((ref tr, _, _, queued_at_gen)) = *gq
+                        && st.generation > queued_at_gen
+                        && path_from_local_uri(&tr.uri).as_deref() == Some(active_path.as_path())
+                    {
+                        gq.take()
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            };
-            if let Some((next_track, from_vq, next_idx)) = promoted {
-                if from_vq {
-                    let _ = self.virtual_queue.lock().pop_next();
-                } else if let Some(idx) = next_idx {
-                    let mut lq = self.local_queue.lock();
-                    if idx < lq.0.len() {
-                        lq.1 = idx;
+                };
+                if let Some((next_track, from_vq, next_idx, _)) = promoted {
+                    if from_vq {
+                        let _ = self.virtual_queue.lock().pop_next();
+                    } else if let Some(idx) = next_idx {
+                        let mut lq = self.local_queue.lock();
+                        if idx < lq.0.len() {
+                            lq.1 = idx;
+                        }
+                    }
+                    self.record_local_play(&next_track);
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let already_finished = st.status == LocalPlaybackStatus::Idle
+                        && st.finished_generation == st.generation;
+                    self.snapshot_tx.send_modify(|cur| {
+                        cur.current_track = Some(next_track);
+                        cur.status = if already_finished {
+                            PlaybackStatus::Idle
+                        } else {
+                            PlaybackStatus::Playing
+                        };
+                        cur.position = SoloistPosition {
+                            position_ms: st.position_ms,
+                            timestamp_ms: if already_finished { 0 } else { now_ms },
+                            speed: 1.0,
+                        };
+                    });
+                    self.rebuild_local_queue_snapshot();
+                    if !already_finished {
+                        return;
                     }
                 }
-                self.record_local_play(&next_track);
-                let now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                self.snapshot_tx.send_modify(|cur| {
-                    cur.current_track = Some(next_track);
-                    cur.status = PlaybackStatus::Playing;
-                    cur.position = SoloistPosition {
-                        position_ms: st.position_ms,
-                        timestamp_ms: now_ms,
-                        speed: 1.0,
-                    };
-                });
-                self.rebuild_local_queue_snapshot();
-                return;
             }
         }
 
@@ -448,9 +471,14 @@ impl PlaybackController {
                 let xfade_secs = self.local_crossfade_secs.load(std::sync::atomic::Ordering::Relaxed);
                 let gapless_on = self.local_gapless_enabled.load(std::sync::atomic::Ordering::Relaxed);
                 let repeat = *self.local_repeat.lock();
-                if xfade_secs > 0 && repeat != RepeatMode::Track {
-                    let lead_ms = u32::from(xfade_secs).saturating_mul(1_000);
-                    if remaining_ms <= lead_ms && remaining_ms > 200 {
+                if xfade_secs > 0 && repeat != RepeatMode::Track && st.position_ms > 500 {
+                    let lead_ms = u32::from(xfade_secs)
+                        .saturating_mul(1_000)
+                        .min(duration_ms / 3);
+                    if remaining_ms <= lead_ms
+                        && remaining_ms > 200
+                        && self.peek_next_local_for_gapless().is_some()
+                    {
                         let should_xfade = {
                             let mut handled = self.local_generation_handled.lock();
                             if *handled < st.generation {
@@ -462,7 +490,13 @@ impl PlaybackController {
                         };
                         if should_xfade {
                             let _cmd = self.cmd_lock.lock().await;
-                            if matches!(self.snapshot_tx.borrow().target, PlaybackTarget::Local) {
+                            let superseded = self
+                                .local_backend
+                                .subscribe_state()
+                                .is_some_and(|rx| rx.borrow().generation != st.generation);
+                            if !superseded
+                                && matches!(self.snapshot_tx.borrow().target, PlaybackTarget::Local)
+                            {
                                 self.advance_after_finish().await;
                             }
                         }
@@ -473,11 +507,26 @@ impl PlaybackController {
                     && self.gapless_queued.lock().is_none()
                     && repeat != RepeatMode::Track
                 {
-                    let candidate = self.peek_next_local_for_gapless();
-                    if let Some((next_track, from_vq, next_idx)) = candidate
-                        && self.local_backend.queue_next_gapless(&next_track.uri).await.is_ok()
+                    let _cmd = self.cmd_lock.lock().await;
+                    let superseded = self
+                        .local_backend
+                        .subscribe_state()
+                        .is_some_and(|rx| rx.borrow().generation != st.generation);
+                    if !superseded
+                        && matches!(self.snapshot_tx.borrow().target, PlaybackTarget::Local)
+                        && self.gapless_queued.lock().is_none()
                     {
-                        *self.gapless_queued.lock() = Some((next_track, from_vq, next_idx));
+                        let candidate = self.peek_next_local_for_gapless();
+                        if let Some((next_track, from_vq, next_idx)) = candidate
+                            && self
+                                .local_backend
+                                .queue_next_gapless(&next_track.uri)
+                                .await
+                                .is_ok()
+                        {
+                            *self.gapless_queued.lock() =
+                                Some((next_track, from_vq, next_idx, st.generation));
+                        }
                     }
                 }
             }

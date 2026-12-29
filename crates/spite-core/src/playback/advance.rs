@@ -134,6 +134,7 @@ impl PlaybackController {
         };
         *self.handed_to_soloist.lock() = true;
         if let Err(err) = self.soloist.send_command(command).await {
+            *self.handed_to_soloist.lock() = false;
             self.virtual_queue.lock().play_next(track);
             return Err(err.into());
         }
@@ -163,9 +164,7 @@ impl PlaybackController {
     pub(super) async fn continue_local_list(&self) -> Result<(), PlaybackError> {
         *self.local_list_bridge.lock() = None;
         self.step_local_unlocked(true, false).await?;
-        if self.is_local_session() {
-            self.pause_soloist_for_local().await;
-        }
+        self.pause_soloist_for_local().await;
         Ok(())
     }
 
@@ -208,6 +207,7 @@ impl PlaybackController {
     }
 
     pub async fn yield_local_to_soloist(&self) {
+        let _cmd = self.cmd_lock.lock().await;
         self.stop_local_if_active().await;
         self.set_optimistic_soloist_target();
     }

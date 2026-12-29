@@ -128,9 +128,17 @@ impl EqConfig {
 
     pub fn clamped(mut self) -> Self {
         for b in &mut self.bands_db {
-            *b = b.clamp(-12.0, 12.0);
+            *b = if b.is_finite() {
+                b.clamp(-12.0, 12.0)
+            } else {
+                0.0
+            };
         }
-        self.preamp_db = self.preamp_db.clamp(-12.0, 12.0);
+        self.preamp_db = if self.preamp_db.is_finite() {
+            self.preamp_db.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
         self
     }
 }
@@ -243,6 +251,9 @@ const LIMIT_KNEE: f32 = 0.95;
 /// Value and slope are continuous at the knee, so loud passages do not crackle.
 #[inline]
 fn soft_limit(sample: f32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
     let level = sample.abs();
     if level <= LIMIT_KNEE {
         return sample;
@@ -277,7 +288,11 @@ impl<S: Source<Item = f32>> DspSource<S> {
         let sample_rate = inner.sample_rate().get().max(8000) as f32;
         let (applied_gen, config) = params.snapshot();
         let coeffs = compute_coeffs(sample_rate, &config);
-        let track_gain_db = track_gain_db.clamp(-18.0, 18.0);
+        let track_gain_db = if track_gain_db.is_finite() {
+            track_gain_db.clamp(-18.0, 18.0)
+        } else {
+            0.0
+        };
         let gain = compute_gain(track_gain_db, &config);
         Self {
             inner,
@@ -298,10 +313,24 @@ impl<S: Source<Item = f32>> DspSource<S> {
     }
 
     fn refresh_if_needed(&mut self) {
+        let cur_channels = self.inner.channels().get().max(1) as usize;
+        let cur_rate = self.inner.sample_rate().get().max(8000) as f32;
+        let format_changed = cur_channels != self.channels || (cur_rate - self.sample_rate).abs() > 1.0;
+        if format_changed {
+            self.channels = cur_channels;
+            self.sample_rate = cur_rate;
+            self.states = vec![[BiquadState::default(); 10]; cur_channels];
+            self.pending_frame.reserve(cur_channels);
+            self.coeffs = compute_coeffs(self.sample_rate, &self.config);
+        }
         if self.params.generation() != self.applied_gen {
             let (rev, cfg) = self.params.snapshot();
+            let eq_toggled = self.config.enabled != cfg.enabled;
             self.applied_gen = rev;
             self.config = cfg;
+            if eq_toggled {
+                self.states = vec![[BiquadState::default(); 10]; self.channels];
+            }
             self.coeffs = compute_coeffs(self.sample_rate, &self.config);
             self.gain = compute_gain(self.track_gain_db, &self.config);
         }

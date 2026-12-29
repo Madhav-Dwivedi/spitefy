@@ -1,12 +1,13 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::time::now_epoch_secs;
 
 const SCHEMA_VERSION: u32 = 8;
 static FOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -150,13 +151,6 @@ pub struct StoreStats {
     pub discovery_mappings: u64,
     #[serde(default)]
     pub blocklist_entries: u64,
-}
-
-fn now_epoch_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
 }
 
 /// Thread-safe handle to the bundled SQLite store.
@@ -1343,12 +1337,23 @@ impl Store {
         &self,
         rows: &[(String, String, Option<String>, i64)],
     ) -> Result<(usize, usize), StoreError> {
+        let (newly_inserted, dupes) = self.insert_history_batch_returning_new(rows)?;
+        Ok((newly_inserted.len(), dupes))
+    }
+
+    /// Bulk-inserts history rows, skipping any `(uri, played_at)` already present.
+    /// Returns `(newly_inserted_uri_and_ts, duplicate_count)` so callers can update
+    /// derived feedback counters idempotently.
+    pub fn insert_history_batch_returning_new(
+        &self,
+        rows: &[(String, String, Option<String>, i64)],
+    ) -> Result<(Vec<(String, i64)>, usize), StoreError> {
         if rows.is_empty() {
-            return Ok((0, 0));
+            return Ok((Vec::new(), 0));
         }
         let mut guard = self.conn.lock();
         let tx = guard.transaction()?;
-        let mut inserted = 0_usize;
+        let mut newly_inserted = Vec::new();
         let mut duplicates = 0_usize;
         {
             let mut exists_stmt = tx.prepare(
@@ -1367,12 +1372,12 @@ impl Store {
                     duplicates += 1;
                 } else {
                     insert_stmt.execute(params![uri, track_json, context_uri, played_at])?;
-                    inserted += 1;
+                    newly_inserted.push((uri.clone(), *played_at));
                 }
             }
         }
         tx.commit()?;
-        Ok((inserted, duplicates))
+        Ok((newly_inserted, duplicates))
     }
 
     // -----------------------------------------------------------------------

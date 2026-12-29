@@ -57,18 +57,8 @@ pub fn parse_spotify_timestamp_epoch(raw: &str) -> Option<i64> {
     {
         return None;
     }
-    let days = days_from_civil(year, month, day);
+    let days = spite_store::days_from_civil(year, month, day);
     Some(days * 86_400 + hour * 3600 + minute * 60 + second.min(59))
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let m = month + if month > 2 { -3 } else { 9 };
-    let doy = (153 * m + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 fn is_video_history_filename(name: &str) -> bool {
@@ -92,7 +82,7 @@ pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImpor
     }
     let mut summary = HistoryImportSummary::default();
     let mut history_rows: Vec<(String, String, Option<String>, i64)> = Vec::new();
-    let mut feedback_deltas: HashMap<String, FeedbackDelta> = HashMap::new();
+    let mut skip_events: HashMap<String, Vec<i64>> = HashMap::new();
 
     if path.is_dir() {
         let entries = std::fs::read_dir(path)
@@ -114,7 +104,7 @@ pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImpor
             }
             let raw = std::fs::read_to_string(&file)
                 .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
-            ingest_json_array(&raw, &mut summary, &mut history_rows, &mut feedback_deltas);
+            ingest_json_array(&raw, &mut summary, &mut history_rows, &mut skip_events);
         }
     } else if path
         .extension()
@@ -138,7 +128,7 @@ pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImpor
             }
             let mut raw = String::new();
             if entry.read_to_string(&mut raw).is_ok() {
-                ingest_json_array(&raw, &mut summary, &mut history_rows, &mut feedback_deltas);
+                ingest_json_array(&raw, &mut summary, &mut history_rows, &mut skip_events);
             }
         }
     } else {
@@ -146,16 +136,40 @@ pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImpor
         if !is_video_history_filename(fname) {
             let raw = std::fs::read_to_string(path)
                 .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-            ingest_json_array(&raw, &mut summary, &mut history_rows, &mut feedback_deltas);
+            ingest_json_array(&raw, &mut summary, &mut history_rows, &mut skip_events);
         }
     }
 
+    let mut feedback_deltas: HashMap<String, FeedbackDelta> = HashMap::new();
     if !history_rows.is_empty() {
-        let (inserted, dupes) = store
-            .insert_history_batch_dedup(&history_rows)
+        let (newly_inserted, dupes) = store
+            .insert_history_batch_returning_new(&history_rows)
             .map_err(|e| format!("SQLite history import failed: {e}"))?;
-        summary.imported_plays = inserted;
+        summary.imported_plays = newly_inserted.len();
         summary.duplicates_skipped = dupes;
+        for (uri, played_at) in newly_inserted {
+            let delta = feedback_deltas.entry(uri).or_default();
+            delta.completed = delta.completed.saturating_add(1);
+            delta.last_played = delta.last_played.max(played_at);
+        }
+    }
+
+    let existing_fb = store.list_track_feedback().unwrap_or_default();
+    for (uri, mut timestamps) in skip_events {
+        timestamps.sort_unstable();
+        timestamps.dedup();
+        let prev_last_skip = existing_fb.get(&uri).map_or(0, |f| f.last_skipped_at);
+        let new_skips: Vec<i64> = timestamps
+            .into_iter()
+            .filter(|&ts| ts > prev_last_skip)
+            .collect();
+        if !new_skips.is_empty() {
+            let delta = feedback_deltas.entry(uri).or_default();
+            delta.skips = delta.skips.saturating_add(new_skips.len() as u32);
+            if let Some(&max_ts) = new_skips.last() {
+                delta.last_skipped = delta.last_skipped.max(max_ts);
+            }
+        }
     }
 
     for (uri, delta) in feedback_deltas {
@@ -175,7 +189,7 @@ fn ingest_json_array(
     raw: &str,
     summary: &mut HistoryImportSummary,
     history_rows: &mut Vec<(String, String, Option<String>, i64)>,
-    feedback_deltas: &mut HashMap<String, FeedbackDelta>,
+    skip_events: &mut HashMap<String, Vec<i64>>,
 ) {
     let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
         return;
@@ -252,16 +266,12 @@ fn ingest_json_array(
             .trim()
             .to_owned();
 
-        let delta = feedback_deltas.entry(uri.clone()).or_default();
         if ms_played < MIN_VALID_PLAY_MS {
             summary.skips_recorded += 1;
-            delta.skips = delta.skips.saturating_add(1);
-            delta.last_skipped = delta.last_skipped.max(played_at);
+            skip_events.entry(uri).or_default().push(played_at);
             continue;
         }
 
-        delta.completed = delta.completed.saturating_add(1);
-        delta.last_played = delta.last_played.max(played_at);
         summary.earliest_epoch = Some(
             summary
                 .earliest_epoch
@@ -357,14 +367,14 @@ mod tests {
         assert_eq!(first.skips_recorded, 1);
         assert_eq!(first.non_music_skipped, 1);
 
-        // Re-importing the same archive skips duplicates cleanly.
+        // Re-importing the same archive is idempotent for both play_history and track_feedback.
         let second = import_spotify_history(&store, &zip_path).unwrap();
         assert_eq!(second.imported_plays, 0);
         assert_eq!(second.duplicates_skipped, 1);
 
         let fb = store.list_track_feedback().unwrap();
-        assert_eq!(fb["spotify:track:7MXVkk9YMctZqd1Srtv4MB"].completed_plays, 2);
-        assert_eq!(fb["spotify:track:4uLU6hMCjMI75M1A2tKUQC"].skip_count, 2);
+        assert_eq!(fb["spotify:track:7MXVkk9YMctZqd1Srtv4MB"].completed_plays, 1);
+        assert_eq!(fb["spotify:track:4uLU6hMCjMI75M1A2tKUQC"].skip_count, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

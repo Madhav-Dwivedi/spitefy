@@ -5,11 +5,11 @@
 //! SQLite `audio_features_cache` table.
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use spite_store::{AudioFeaturesRow, Store};
+use spite_store::{AudioFeaturesRow, Store, now_epoch_secs};
 use thiserror::Error;
 
 const DEFAULT_BASE_URL: &str = "https://api.reccobeats.com";
@@ -444,13 +444,6 @@ pub fn parse_recommendations_payload(payload: &serde_json::Value) -> Vec<ReccoBe
         });
     }
     out
-}
-
-fn now_epoch_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
 }
 
 #[cfg(test)]

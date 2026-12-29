@@ -16,6 +16,7 @@ mod views;
 mod win_backdrop;
 mod win_hotkeys;
 mod win_smtc;
+mod win_startup;
 mod win_taskbar;
 mod win_tray;
 
@@ -87,6 +88,7 @@ fn main() -> eframe::Result<()> {
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
     if backdrop_active {
         viewport = viewport.with_transparent(true);
     }
@@ -141,6 +143,10 @@ fn main() -> eframe::Result<()> {
             let bg = shader::Background::register(cc);
             let app = views::SpiteApp::new(cc, bg, raw_hwnd, initial_uri.clone())
                 .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.into() })?;
+            if start_minimized {
+                cc.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
 
             started.set(true);
 

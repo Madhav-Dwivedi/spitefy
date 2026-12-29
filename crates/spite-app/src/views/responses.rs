@@ -69,8 +69,15 @@ impl SpiteApp {
                 }
             }
             UiResponse::Event(ev) => match *ev {
-                AppEvent::TrackChanged(_)
-                | AppEvent::PlaybackUpdated(_)
+                AppEvent::TrackChanged(track) => {
+                    if self.state.app.settings.track_change_notifications
+                        && !track.name.trim().is_empty()
+                    {
+                        let body = format!("{} — {}", track.name, track.artist_line());
+                        crate::win_tray::show_balloon("Now Playing", &body);
+                    }
+                }
+                AppEvent::PlaybackUpdated(_)
                 | AppEvent::AuthUpdated(_)
                 | AppEvent::SoloistUpdated(_) => {}
                 AppEvent::Toast(msg) => self.state.set_toast(msg),
@@ -489,6 +496,10 @@ impl SpiteApp {
             UiResponse::LocalAudioDevicesLoaded(devs) => {
                 self.state.local_audio_devices = devs;
                 self.state.local_audio_devices_loaded = true;
+            }
+            UiResponse::StorageUsageLoaded(usage) => {
+                self.state.storage_usage = Some(usage);
+                self.state.storage_usage_loaded = true;
             }
             UiResponse::Toast(msg) => self.state.set_toast(msg),
             UiResponse::Error(err) => {

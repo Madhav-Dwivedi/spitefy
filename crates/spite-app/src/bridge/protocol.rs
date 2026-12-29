@@ -6,7 +6,7 @@ use spite_core::{
     AlbumSummary, AppEvent, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HistoryEntry,
     HomeDashboard, HomeDiscoveryMix, LibraryOverview, ListeningStats, Lyrics, PagedList,
     PersonalMix, PlaylistSummary, ReleaseInfo, SearchBundle, SmartPlaylistSpec, StatsRange,
-    TrackQuery, TrackRef, UpdateState,
+    StorageUsageSummary, TrackQuery, TrackRef, UpdateState,
 };
 use spite_discovery::{
     CreatedForPlaylist, DiscoveryPopularity, FlowMode, RadioMixResult, RadioSeed, RecencyWindow,
@@ -236,6 +236,23 @@ pub enum UiRequest {
     SetReleaseRadarNotifications(bool),
     SetAudioOutputDevice(Option<String>),
     LoadLocalAudioDevices,
+    SetGaplessPlayback(bool),
+    SetCrossfadeSecs(u8),
+    SetMonoAudio(bool),
+    SetNormalizationLevel(String),
+    SetAllowExplicit(bool),
+    SetShowUnavailableTracks(bool),
+    SetCompactTrackRows(bool),
+    SetUiScale(f32),
+    SetTrackChangeNotifications(bool),
+    SetStartupMode(String),
+    SetProxyConfig {
+        mode: String,
+        url: String,
+    },
+    LoadStorageUsage,
+    ClearCoverCache,
+    ClearSoloistCache,
 
     LoadListeningStats(StatsRange),
     LoadSmartPlaylists,
@@ -339,6 +356,7 @@ pub enum UiResponse {
         tracks: Vec<TrackRef>,
     },
     LocalAudioDevicesLoaded(Vec<String>),
+    StorageUsageLoaded(StorageUsageSummary),
     Toast(String),
     Error(String),
 }

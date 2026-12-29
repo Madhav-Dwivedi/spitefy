@@ -1193,6 +1193,11 @@ impl eframe::App for SpiteApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let target_zoom = self.state.app.settings.ui_scale.clamp(0.85, 1.25);
+        if (ctx.zoom_factor() - target_zoom).abs() > 0.01 {
+            ctx.set_zoom_factor(target_zoom);
+        }
+        widgets::set_compact_rows(self.state.app.settings.compact_track_rows);
         self.covers.drain(&ctx);
 
         let now = ctx.input(|i| i.time);

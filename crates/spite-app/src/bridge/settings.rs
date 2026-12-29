@@ -477,6 +477,117 @@ async fn handle_integrations_and_updates(
                 .unwrap_or_default();
             let _ = tx.send(UiResponse::LocalAudioDevicesLoaded(devs));
         }
+        UiRequest::SetGaplessPlayback(enabled) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_local_gapless(enabled) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetCrossfadeSecs(secs) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_local_crossfade_secs(secs) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetMonoAudio(enabled) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_mono_audio(enabled) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetNormalizationLevel(level) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_normalization_level(level) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetAllowExplicit(allow) => {
+            save_setting(engine, mutation_lock, tx, |s| s.allow_explicit = allow).await;
+        }
+        UiRequest::SetShowUnavailableTracks(show) => {
+            save_setting(engine, mutation_lock, tx, |s| {
+                s.show_unavailable_tracks = show
+            })
+            .await;
+        }
+        UiRequest::SetCompactTrackRows(compact) => {
+            save_setting(engine, mutation_lock, tx, |s| {
+                s.compact_track_rows = compact
+            })
+            .await;
+        }
+        UiRequest::SetUiScale(scale) => {
+            let clamped = scale.clamp(0.85, 1.25);
+            save_setting(engine, mutation_lock, tx, |s| s.ui_scale = clamped).await;
+        }
+        UiRequest::SetTrackChangeNotifications(on) => {
+            save_setting(engine, mutation_lock, tx, |s| {
+                s.track_change_notifications = on
+            })
+            .await;
+        }
+        UiRequest::SetStartupMode(mode) => {
+            let mode_clone = mode.clone();
+            match crate::win_startup::apply_startup_mode(&mode_clone) {
+                Ok(()) => {
+                    save_setting(engine, mutation_lock, tx, |s| s.startup_mode = mode).await;
+                    let _ = tx.send(UiResponse::Toast(
+                        "Windows startup preference updated.".to_owned(),
+                    ));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err));
+                }
+            }
+        }
+        UiRequest::SetProxyConfig { mode, url } => {
+            let _guard = mutation_lock.lock().await;
+            match engine.set_proxy_config(mode, url) {
+                Ok(()) => {
+                    let _ = tx.send(UiResponse::Toast(
+                        "Proxy settings saved — restart spitefy to apply.".to_owned(),
+                    ));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+            }
+        }
+        UiRequest::LoadStorageUsage => {
+            let eng = Arc::clone(engine);
+            if let Ok(usage) = tokio::task::spawn_blocking(move || eng.storage_usage()).await {
+                let _ = tx.send(UiResponse::StorageUsageLoaded(usage));
+            }
+        }
+        UiRequest::ClearCoverCache => {
+            let eng = Arc::clone(engine);
+            if let Ok(Ok(freed)) = tokio::task::spawn_blocking(move || eng.clear_cover_cache()).await
+            {
+                let _ = tx.send(UiResponse::Toast(format!(
+                    "Cleared {:.1} MB of cached cover art.",
+                    freed as f64 / (1024.0 * 1024.0)
+                )));
+                let eng2 = Arc::clone(engine);
+                if let Ok(usage) = tokio::task::spawn_blocking(move || eng2.storage_usage()).await {
+                    let _ = tx.send(UiResponse::StorageUsageLoaded(usage));
+                }
+            }
+        }
+        UiRequest::ClearSoloistCache => {
+            let eng = Arc::clone(engine);
+            if let Ok(Ok(freed)) =
+                tokio::task::spawn_blocking(move || eng.clear_soloist_cache()).await
+            {
+                let _ = tx.send(UiResponse::Toast(format!(
+                    "Cleared {:.1} MB of Soloist audio cache.",
+                    freed as f64 / (1024.0 * 1024.0)
+                )));
+                let eng2 = Arc::clone(engine);
+                if let Ok(usage) = tokio::task::spawn_blocking(move || eng2.storage_usage()).await {
+                    let _ = tx.send(UiResponse::StorageUsageLoaded(usage));
+                }
+            }
+        }
         UiRequest::DismissUpdateTag(tag) => {
             if let Err(err) = engine.dismiss_update_tag(&tag) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));

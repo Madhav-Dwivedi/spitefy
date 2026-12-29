@@ -343,7 +343,21 @@ fn classify_request(req: &UiRequest) -> RequestDomain {
         | UiRequest::SetGlobalHotkeys(_)
         | UiRequest::SetReleaseRadarNotifications(_)
         | UiRequest::SetAudioOutputDevice(_)
-        | UiRequest::LoadLocalAudioDevices => RequestDomain::Settings,
+        | UiRequest::LoadLocalAudioDevices
+        | UiRequest::SetGaplessPlayback(_)
+        | UiRequest::SetCrossfadeSecs(_)
+        | UiRequest::SetMonoAudio(_)
+        | UiRequest::SetNormalizationLevel(_)
+        | UiRequest::SetAllowExplicit(_)
+        | UiRequest::SetShowUnavailableTracks(_)
+        | UiRequest::SetCompactTrackRows(_)
+        | UiRequest::SetUiScale(_)
+        | UiRequest::SetTrackChangeNotifications(_)
+        | UiRequest::SetStartupMode(_)
+        | UiRequest::SetProxyConfig { .. }
+        | UiRequest::LoadStorageUsage
+        | UiRequest::ClearCoverCache
+        | UiRequest::ClearSoloistCache => RequestDomain::Settings,
 
         UiRequest::Play
         | UiRequest::PlayUri(_)

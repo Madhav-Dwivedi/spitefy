@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 lofty.workspace = true
 log.workspace = true
+notify = "8"
 parking_lot.workspace = true
 rodio.workspace = true
 serde.workspace = true

@@ -9,6 +9,28 @@ use crate::db::StoreError;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalEqSettings {
+    pub enabled: bool,
+    pub bands_db: [f32; 10],
+    pub preamp_db: f32,
+    pub replaygain_enabled: bool,
+    pub preset: String,
+}
+
+impl Default for LocalEqSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bands_db: [0.0; 10],
+            preamp_db: 0.0,
+            replaygain_enabled: false,
+            preset: "flat".to_owned(),
+        }
+    }
+}
+
 /// User-facing application settings persisted atomically as human-readable JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -68,6 +90,8 @@ pub struct AppSettings {
     pub keybindings: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub global_hotkeys: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub local_eq: LocalEqSettings,
 }
 
 fn default_true() -> bool {
@@ -116,6 +140,7 @@ impl Default for AppSettings {
             release_radar_notifications: default_true(),
             keybindings: std::collections::BTreeMap::new(),
             global_hotkeys: std::collections::BTreeMap::new(),
+            local_eq: LocalEqSettings::default(),
         }
     }
 }
@@ -226,6 +251,7 @@ mod tests {
             release_radar_notifications: false,
             keybindings: std::collections::BTreeMap::new(),
             global_hotkeys: std::collections::BTreeMap::new(),
+            local_eq: LocalEqSettings::default(),
         };
         original.save_atomic(&path).unwrap();
         let loaded = AppSettings::load_or_default(&path);

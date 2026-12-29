@@ -86,6 +86,32 @@ impl Bridge {
             });
         }
 
+        // Hydrate cached local tracks immediately and watch for filesystem changes
+        {
+            let engine = Arc::clone(&engine);
+            let res_tx = res_tx.clone();
+            let ctx = ctx.clone();
+            rt.spawn(async move {
+                let cached = engine.load_cached_local_files();
+                if !cached.is_empty() {
+                    let _ = res_tx.send(UiResponse::LocalFilesLoaded(cached));
+                    ctx.request_repaint();
+                }
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+                loop {
+                    interval.tick().await;
+                    if engine.take_local_folders_dirty()
+                        && let Ok(tracks) = engine.scan_local_files(None).await
+                    {
+                        if res_tx.send(UiResponse::LocalFilesLoaded(tracks)).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            });
+        }
+
         // Dispatch UI requests asynchronously (with strict FIFO serialization for playlist mutations)
         {
             let engine = Arc::clone(&engine);
@@ -268,7 +294,8 @@ fn classify_request(req: &UiRequest) -> RequestDomain {
         | UiRequest::ScanLocalFiles
         | UiRequest::AddLocalMusicDir(_)
         | UiRequest::RemoveLocalMusicDir(_)
-        | UiRequest::PlayLocalTracks { .. } => RequestDomain::Playback,
+        | UiRequest::PlayLocalTracks { .. }
+        | UiRequest::SetLocalEq(_) => RequestDomain::Playback,
 
         UiRequest::RefreshHomeMix
         | UiRequest::LoadMadeForYou { .. }

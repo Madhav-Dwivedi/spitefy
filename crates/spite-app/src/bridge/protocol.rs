@@ -12,7 +12,7 @@ use spite_discovery::{
     CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, RadioSeed, ResolvedLbPlaylist,
 };
 use spite_soloist::RepeatMode;
-use spite_store::{BlocklistEntry, PlaylistFolder};
+use spite_store::{BlocklistEntry, LocalEqSettings, PlaylistFolder};
 
 #[allow(dead_code)]
 pub enum UiRequest {
@@ -194,6 +194,7 @@ pub enum UiRequest {
         tracks: Vec<TrackRef>,
         start_index: usize,
     },
+    SetLocalEq(LocalEqSettings),
     SetCloseToTray(bool),
     SetSmtcEnabled(bool),
     SetDiscordRpc {

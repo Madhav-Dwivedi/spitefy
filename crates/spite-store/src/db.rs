@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const SCHEMA_VERSION: u32 = 6;
+const SCHEMA_VERSION: u32 = 7;
 static FOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
@@ -80,6 +80,14 @@ pub struct PlaylistFolder {
     pub sort_order: i64,
     pub collapsed: bool,
     pub playlist_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalTrackRow {
+    pub path: String,
+    pub mtime_secs: i64,
+    pub size_bytes: i64,
+    pub track_json: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1023,6 +1031,49 @@ impl Store {
     }
 
     // -----------------------------------------------------------------------
+    // Local tracks index
+    // -----------------------------------------------------------------------
+
+    pub fn load_local_tracks(&self) -> Result<Vec<LocalTrackRow>, StoreError> {
+        let guard = self.conn.lock();
+        let mut stmt = guard.prepare(
+            "SELECT path, mtime_secs, size_bytes, track_json
+             FROM local_tracks
+             ORDER BY path ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(LocalTrackRow {
+                path: r.get(0)?,
+                mtime_secs: r.get(1)?,
+                size_bytes: r.get(2)?,
+                track_json: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn replace_local_tracks(&self, rows: &[LocalTrackRow]) -> Result<(), StoreError> {
+        let mut guard = self.conn.lock();
+        let tx = guard.transaction()?;
+        tx.execute("DELETE FROM local_tracks", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO local_tracks (path, mtime_secs, size_bytes, track_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for row in rows {
+                stmt.execute(params![row.path, row.mtime_secs, row.size_bytes, row.track_json])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
     // Diagnostics
     // -----------------------------------------------------------------------
 
@@ -1295,6 +1346,19 @@ fn configure_and_migrate(conn: &mut Connection) -> Result<(), StoreError> {
                  updated_at INTEGER NOT NULL
              );",
         )?;
+        tx.pragma_update(None, "user_version", 6_u32)?;
+        tx.commit()?;
+    }
+    if current_version < 7 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS local_tracks (
+                 path TEXT PRIMARY KEY,
+                 mtime_secs INTEGER NOT NULL,
+                 size_bytes INTEGER NOT NULL,
+                 track_json TEXT NOT NULL
+             );",
+        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
     }
@@ -1324,6 +1388,18 @@ mod tests {
             let cached = reopened.get_api_cache("k1").unwrap().unwrap();
             assert_eq!(cached.etag.as_deref(), Some("\"e1\""));
             assert!(cached.is_fresh);
+
+            reopened
+                .replace_local_tracks(&[LocalTrackRow {
+                    path: "D:/Music/test.flac".into(),
+                    mtime_secs: 1_700_000_000,
+                    size_bytes: 12_345_678,
+                    track_json: "{\"name\":\"Test\"}".into(),
+                }])
+                .unwrap();
+            let loaded = reopened.load_local_tracks().unwrap();
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].path, "D:/Music/test.flac");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

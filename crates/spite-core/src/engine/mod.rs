@@ -133,6 +133,7 @@ pub struct AppEngine {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     last_stats_refresh: Mutex<Instant>,
     sync_lock: Mutex<()>,
+    local_watcher: Mutex<Option<spite_audio::LocalFolderWatcher>>,
 }
 
 impl AppEngine {
@@ -171,6 +172,23 @@ impl AppEngine {
             Arc::clone(&store),
             local_backend,
         );
+        playback.set_local_eq(spite_audio::EqConfig {
+            enabled: settings.local_eq.enabled,
+            bands_db: settings.local_eq.bands_db,
+            preamp_db: settings.local_eq.preamp_db,
+            replaygain_db: if settings.local_eq.replaygain_enabled { -3.0 } else { 0.0 },
+        });
+        let initial_watch_dirs: Vec<std::path::PathBuf> = settings
+            .local_music_dirs
+            .iter()
+            .filter(|d| !d.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+        let initial_watcher = if initial_watch_dirs.is_empty() {
+            None
+        } else {
+            Some(spite_audio::LocalFolderWatcher::start(&initial_watch_dirs))
+        };
         let autoplay = Arc::new(AutoplayCoordinator::new(settings.autoplay_enabled));
         let jam = Arc::new(JamCoordinator::new());
         let scrobble = ScrobbleManager::new(
@@ -222,6 +240,7 @@ impl AppEngine {
             tasks: Mutex::new(Vec::new()),
             last_stats_refresh: Mutex::new(Instant::now()),
             sync_lock: Mutex::new(()),
+            local_watcher: Mutex::new(initial_watcher),
         });
         engine.spawn_watchers();
         Ok(engine)

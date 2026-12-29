@@ -612,6 +612,122 @@ fn draw_local_files(
         return;
     }
 
+    widgets::row_wrapped_centered(ui, 32.0, |ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        for (idx, label) in [
+            (0u8, "Tracks"),
+            (1u8, "Albums"),
+            (2u8, "Artists"),
+            (3u8, "Folders"),
+        ] {
+            if widgets::chip(ui, label, state.local_sub_tab == idx, accent).clicked() {
+                state.local_sub_tab = idx;
+                state.local_group_filter = None;
+            }
+        }
+        if let Some(ref group) = state.local_group_filter.clone() {
+            ui.add_space(6.0);
+            if widgets::secondary_btn(ui, &format!("✕ {group}")).clicked() {
+                state.local_group_filter = None;
+            }
+        }
+    });
+    ui.add_space(8.0);
+
+    if state.local_sub_tab != 0 && state.local_group_filter.is_none() {
+        let mut groups: std::collections::BTreeMap<String, Vec<spite_core::TrackRef>> =
+            std::collections::BTreeMap::new();
+        for tr in &tracks {
+            let key = match state.local_sub_tab {
+                1 => {
+                    if tr.album_name.trim().is_empty() {
+                        "Unknown Album".to_owned()
+                    } else {
+                        tr.album_name.clone()
+                    }
+                }
+                2 => tr
+                    .artists
+                    .first()
+                    .filter(|a| !a.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| "Unknown Artist".to_owned()),
+                _ => match &tr.source {
+                    spite_core::TrackSource::Local(p) => p
+                        .parent()
+                        .map(|d| d.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "Local".to_owned()),
+                    spite_core::TrackSource::Spotify => "Spotify".to_owned(),
+                },
+            };
+            groups.entry(key).or_default().push(tr.clone());
+        }
+        for (name, group_tracks) in groups {
+            egui::Frame::NONE
+                .fill(theme::glass(0.05))
+                .stroke(egui::Stroke::new(1.0, theme::glass(0.09)))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    widgets::row_centered(ui, 30.0, |ui| {
+                        ui.label(fonts::rich_semibold(&name, 13.5, theme::text()));
+                        ui.label(fonts::rich_regular(
+                            format!("· {} track(s)", group_tracks.len()),
+                            12.0,
+                            theme::text_dim(),
+                        ));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if widgets::primary_btn(ui, "Play", accent).clicked() {
+                                reqs.push(UiRequest::PlayLocalTracks {
+                                    tracks: group_tracks.clone(),
+                                    start_index: 0,
+                                });
+                            }
+                            if widgets::secondary_btn(ui, "Open").clicked() {
+                                state.local_group_filter = Some(name.clone());
+                            }
+                        });
+                    });
+                });
+            ui.add_space(6.0);
+        }
+        return;
+    }
+
+    let tracks: Vec<spite_core::TrackRef> = if let Some(ref group) = state.local_group_filter {
+        tracks
+            .into_iter()
+            .filter(|tr| match state.local_sub_tab {
+                1 => {
+                    let a = if tr.album_name.trim().is_empty() {
+                        "Unknown Album"
+                    } else {
+                        tr.album_name.as_str()
+                    };
+                    a == group.as_str()
+                }
+                2 => tr
+                    .artists
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("Unknown Artist")
+                    == group.as_str(),
+                3 => match &tr.source {
+                    spite_core::TrackSource::Local(p) => {
+                        p.parent()
+                            .map(|d| d.to_string_lossy() == group.as_str())
+                            .unwrap_or(false)
+                    }
+                    _ => false,
+                },
+                _ => true,
+            })
+            .collect()
+    } else {
+        tracks
+    };
+
     widgets::track_sort_chips(ui, &mut state.local_sort, accent);
     ui.add_space(6.0);
 

@@ -1054,6 +1054,32 @@ fn draw_right_actions(
         }
     }
 
+    // Local Audio 10-band EQ button + popover
+    let eq_enabled = state.app.settings.local_eq.enabled;
+    let eq_btn = widgets::ghost_icon_btn_colored(
+        ui,
+        icon::HEADPHONES,
+        15.5,
+        30.0,
+        if eq_enabled || state.eq_popover_open {
+            accent_fg
+        } else {
+            theme::text_dim()
+        },
+        theme::text(),
+        if eq_enabled {
+            "Local Audio EQ (Active)"
+        } else {
+            "Local Audio EQ"
+        },
+    );
+    if eq_btn.clicked() {
+        state.eq_popover_open = !state.eq_popover_open;
+    }
+    if state.eq_popover_open {
+        draw_eq_popover(ui.ctx(), eq_btn.rect, state, accent_fg, reqs);
+    }
+
     // Sleep Timer button + popover
     let now_secs = ui.input(|i| i.time);
     let sleep_active = state.sleep_timer.is_active();
@@ -1293,6 +1319,142 @@ fn paint_rotated_disc(ui: &Ui, rect: Rect, tex_id: egui::TextureId, angle: f32) 
         mesh.indices.push((i + 1) as u32);
     }
     ui.painter().add(mesh);
+}
+
+fn draw_eq_popover(
+    ctx: &egui::Context,
+    anchor: Rect,
+    state: &mut UiState,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    const BAND_LABELS: [&str; 10] = [
+        "32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+    ];
+    let screen = ctx.content_rect();
+    let pop_w = 430.0f32.min(screen.width() - 24.0);
+    let pop_h = 264.0;
+    let pop_x = (anchor.right() - pop_w).clamp(screen.left() + 12.0, screen.right() - pop_w - 12.0);
+    let pop_y = (anchor.top() - pop_h - 10.0).max(screen.top() + 48.0);
+
+    let mut close = false;
+    let mut cfg = state.app.settings.local_eq.clone();
+    let mut changed = false;
+
+    egui::Area::new(egui::Id::unique("local_eq_popover"))
+        .order(egui::Order::Foreground)
+        .movable(false)
+        .fixed_pos(pos2(pop_x, pop_y))
+        .show(ctx, |ui| {
+            widgets::popover_frame(&ctx.global_style())
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(pop_w - 28.0);
+                    widgets::row_centered(ui, 26.0, |ui| {
+                        ui.label(fonts::rich_bold("Local Audio EQ", 15.0, theme::text()));
+                        ui.add_space(6.0);
+                        if ui.checkbox(&mut cfg.enabled, "Enabled").changed() {
+                            changed = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::ghost_icon_btn(ui, icon::X, 14.0, 24.0, "Close").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                    ui.label(fonts::rich_regular(
+                        "10-band biquad EQ & ReplayGain (applies to Local Files playback)",
+                        11.5,
+                        theme::text_faint(),
+                    ));
+                    ui.add_space(8.0);
+
+                    widgets::row_wrapped_centered(ui, 26.0, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        for (id, label, bands, preamp) in [
+                            ("flat", "Flat", [0.0; 10], 0.0),
+                            (
+                                "bass_boost",
+                                "Bass Boost",
+                                [5.5, 4.5, 3.0, 1.0, 0.0, 0.0, 0.5, 1.0, 1.0, 0.5],
+                                -2.0,
+                            ),
+                            (
+                                "vocal",
+                                "Vocal",
+                                [-2.0, -1.0, 0.0, 1.5, 3.0, 3.5, 2.5, 1.0, 0.0, -1.0],
+                                -1.0,
+                            ),
+                            (
+                                "electronic",
+                                "Electronic",
+                                [4.5, 3.5, 1.0, -1.0, -1.5, 0.5, 2.0, 3.0, 3.5, 4.0],
+                                -2.0,
+                            ),
+                        ] {
+                            if widgets::chip(ui, label, cfg.preset == id, accent).clicked() {
+                                cfg.preset = id.to_owned();
+                                cfg.bands_db = bands;
+                                cfg.preamp_db = preamp;
+                                if id != "flat" {
+                                    cfg.enabled = true;
+                                }
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (idx, lbl) in BAND_LABELS.iter().enumerate() {
+                            ui.vertical(|ui| {
+                                ui.set_width(32.0);
+                                let resp = ui.add(
+                                    egui::Slider::new(&mut cfg.bands_db[idx], -12.0..=12.0)
+                                        .vertical()
+                                        .show_value(false),
+                                );
+                                if resp.changed() {
+                                    cfg.preset = "custom".to_owned();
+                                    cfg.enabled = true;
+                                    changed = true;
+                                }
+                                ui.label(fonts::rich_mono(*lbl, 9.5, theme::text_dim()));
+                            });
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    widgets::row_centered(ui, 26.0, |ui| {
+                        ui.label(fonts::rich_regular("Preamp:", 12.0, theme::text_dim()));
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut cfg.preamp_db, -12.0..=12.0)
+                                    .suffix(" dB"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.add_space(8.0);
+                        if ui
+                            .checkbox(&mut cfg.replaygain_enabled, "ReplayGain")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                });
+        });
+
+    if changed {
+        state.app.settings.local_eq = cfg.clone();
+        reqs.push(UiRequest::SetLocalEq(cfg));
+    }
+    if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.eq_popover_open = false;
+    }
 }
 
 #[cfg(test)]

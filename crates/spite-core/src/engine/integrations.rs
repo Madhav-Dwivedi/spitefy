@@ -122,6 +122,7 @@ impl AppEngine {
                 s.local_music_dirs.push(canonical.clone());
             }
         })?;
+        self.restart_local_watcher(&updated.local_music_dirs);
         Ok(updated.local_music_dirs)
     }
 
@@ -131,7 +132,48 @@ impl AppEngine {
             s.local_music_dirs
                 .retain(|d| !d.eq_ignore_ascii_case(&target));
         })?;
+        self.restart_local_watcher(&updated.local_music_dirs);
         Ok(updated.local_music_dirs)
+    }
+
+    fn restart_local_watcher(&self, dirs: &[String]) {
+        let paths: Vec<std::path::PathBuf> = dirs
+            .iter()
+            .filter(|d| !d.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+        *self.local_watcher.lock() = if paths.is_empty() {
+            None
+        } else {
+            Some(spite_audio::LocalFolderWatcher::start(&paths))
+        };
+    }
+
+    pub fn take_local_folders_dirty(&self) -> bool {
+        self.local_watcher
+            .lock()
+            .as_ref()
+            .is_some_and(|w| w.take_dirty())
+    }
+
+    pub fn set_local_eq(&self, cfg: spite_store::LocalEqSettings) -> Result<(), AppError> {
+        self.playback.set_local_eq(spite_audio::EqConfig {
+            enabled: cfg.enabled,
+            bands_db: cfg.bands_db,
+            preamp_db: cfg.preamp_db,
+            replaygain_db: if cfg.replaygain_enabled { -3.0 } else { 0.0 },
+        });
+        self.save_settings(|s| s.local_eq = cfg)?;
+        Ok(())
+    }
+
+    pub fn load_cached_local_files(&self) -> Vec<TrackRef> {
+        self.store
+            .load_local_tracks()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|row| serde_json::from_str::<TrackRef>(&row.track_json).ok())
+            .collect()
     }
 
     pub async fn scan_local_files(
@@ -146,6 +188,7 @@ impl AppEngine {
             .map(std::path::PathBuf::from)
             .collect();
         if dirs.is_empty() {
+            let _ = self.store.replace_local_tracks(&[]);
             return Ok(Vec::new());
         }
         let cover_dir = self.paths.cache_dir.join("local_covers");
@@ -155,7 +198,30 @@ impl AppEngine {
         .await
         .map_err(|e| AppError::Message(format!("local scan task failed: {e}")))?;
 
-        Ok(metas.iter().map(TrackRef::from_local_meta).collect())
+        let tracks: Vec<TrackRef> = metas.iter().map(TrackRef::from_local_meta).collect();
+        let rows: Vec<spite_store::LocalTrackRow> = metas
+            .iter()
+            .zip(tracks.iter())
+            .filter_map(|(m, tr)| {
+                let md = std::fs::metadata(&m.path).ok();
+                let mtime_secs = md
+                    .as_ref()
+                    .and_then(|x| x.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let size_bytes = md.as_ref().map(|x| x.len() as i64).unwrap_or(0);
+                let track_json = serde_json::to_string(tr).ok()?;
+                Some(spite_store::LocalTrackRow {
+                    path: m.path.to_string_lossy().to_string(),
+                    mtime_secs,
+                    size_bytes,
+                    track_json,
+                })
+            })
+            .collect();
+        let _ = self.store.replace_local_tracks(&rows);
+        Ok(tracks)
     }
 
     pub async fn play_local_tracks(

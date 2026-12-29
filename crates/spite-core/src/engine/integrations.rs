@@ -749,4 +749,15 @@ impl AppEngine {
         self.sync_state();
         Ok(())
     }
+
+    pub fn import_spotify_history(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<crate::history_import::HistoryImportSummary, AppError> {
+        let summary = crate::history_import::import_spotify_history(&self.store, path)
+            .map_err(AppError::Message)?;
+        self.refresh_stats_now();
+        self.sync_state();
+        Ok(summary)
+    }
 }

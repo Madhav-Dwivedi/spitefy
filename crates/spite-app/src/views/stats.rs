@@ -28,6 +28,18 @@ pub fn draw(
                 state.loading_stats = true;
                 reqs.push(UiRequest::LoadListeningStats(state.stats_range));
             }
+            if widgets::secondary_btn(
+                ui,
+                if state.history_import_open {
+                    "Hide Import"
+                } else {
+                    "Import Spotify History"
+                },
+            )
+            .clicked()
+            {
+                state.history_import_open = !state.history_import_open;
+            }
             if let Some(ref stats) = state.listening_stats
                 && stats.total_plays > 0
                 && widgets::primary_btn(ui, "Export PNG Card", accent).clicked()
@@ -39,6 +51,64 @@ pub fn draw(
             }
         });
     });
+
+    // Support drag-and-drop of Spotify Extended Streaming History .zip / .json onto Stats.
+    let dropped_history: Option<String> = ui.ctx().input(|i| {
+        i.raw.dropped_files.iter().find_map(|f| {
+            let p = f.path();
+            let ext = p.extension()?.to_str()?;
+            if ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("json") {
+                Some(p.display().to_string())
+            } else {
+                None
+            }
+        })
+    });
+    if let Some(dropped_path) = dropped_history {
+        state.history_import_path = dropped_path.clone();
+        state.loading_stats = true;
+        reqs.push(UiRequest::ImportSpotifyHistory(dropped_path));
+    }
+
+    if state.history_import_open {
+        ui.add_space(10.0);
+        Frame::NONE
+            .fill(theme::glass(0.05))
+            .stroke(Stroke::new(1.0, theme::glass(0.09)))
+            .corner_radius(CornerRadius::same(theme::panel_radius()))
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.label(fonts::rich_semibold(
+                    "Import Spotify Extended Streaming History",
+                    14.5,
+                    theme::text(),
+                ));
+                ui.add_space(4.0);
+                ui.label(fonts::rich_regular(
+                    "Paste a path or drag-and-drop your Spotify .zip archive, Streaming_History_Audio_*.json file, or folder. Active mixes stay recency-gated so old history enriches Stats & Repeat Rewind without polluting current mixes.",
+                    12.0,
+                    theme::text_dim(),
+                ));
+                ui.add_space(8.0);
+                widgets::row_wrapped_centered(ui, 34.0, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    widgets::text_input(
+                        ui,
+                        &mut state.history_import_path,
+                        380.0,
+                        r"C:\Users\...\my_spotify_data.zip",
+                    );
+                    if widgets::primary_btn(ui, "Import", accent).clicked()
+                        && !state.history_import_path.trim().is_empty()
+                    {
+                        state.loading_stats = true;
+                        reqs.push(UiRequest::ImportSpotifyHistory(
+                            state.history_import_path.clone(),
+                        ));
+                    }
+                });
+            });
+    }
     ui.add_space(10.0);
 
     widgets::row_wrapped_centered(ui, 34.0, |ui| {

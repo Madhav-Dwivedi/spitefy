@@ -305,6 +305,7 @@ fn classify_request(req: &UiRequest) -> RequestDomain {
         | UiRequest::SetDiscoveryPopularity(_)
         | UiRequest::SetDiscoveryRecencyWindow(_)
         | UiRequest::SetReccoBeatsEnabled(_)
+        | UiRequest::ImportSpotifyHistory(_)
         | UiRequest::SetTheme(_)
         | UiRequest::SetFloatingPlayerBar(_)
         | UiRequest::SetDynamicAccent(_)

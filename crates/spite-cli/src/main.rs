@@ -80,6 +80,7 @@ async fn run_command(engine: &Arc<AppEngine>, args: &[String]) -> Result<(), Str
         "discord" => cmd_discord(engine, &args[1..]),
         "update" => cmd_update(engine, &args[1..]).await,
         "stats" => cmd_stats(engine, &args[1..]),
+        "history" => cmd_history(engine, &args[1..]),
         other => Err(format!("unknown command '{other}'. Run 'spite-cli --help'.")),
     }
 }
@@ -1111,6 +1112,31 @@ async fn cmd_update(engine: &AppEngine, args: &[String]) -> Result<(), String> {
             }
         }
         other => Err(format!("unknown update subcommand '{other}'. Usage: spite-cli update check")),
+    }
+}
+
+fn cmd_history(engine: &AppEngine, args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    match sub {
+        "import" => {
+            let raw_path = args.get(1..).map(|s| s.join(" ")).unwrap_or_default();
+            let trimmed = raw_path.trim().trim_matches('"');
+            if trimmed.is_empty() {
+                return Err("usage: spite-cli history import <path-to-zip-or-json>".to_owned());
+            }
+            let summary = engine
+                .import_spotify_history(std::path::Path::new(trimmed))
+                .map_err(|e| e.to_string())?;
+            println!("Files processed:    {}", summary.files_processed);
+            println!("Imported plays:     {}", summary.imported_plays);
+            println!("Duplicates skipped: {}", summary.duplicates_skipped);
+            println!("Skips recorded:     {}", summary.skips_recorded);
+            println!("Non-music skipped:  {}", summary.non_music_skipped);
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown history subcommand '{other}'. Usage: spite-cli history import <path>"
+        )),
     }
 }
 

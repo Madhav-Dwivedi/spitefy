@@ -879,6 +879,12 @@ impl SpiteApp {
         }
 
         self.draw_modals(ctx, accent, reqs);
+        if let Some(ref drag) = self.state.track_drag {
+            widgets::paint_track_drag_ghost(ctx, &drag.label, drag.tracks.len(), accent);
+            if ctx.input(|i| i.pointer.any_released() || i.key_pressed(egui::Key::Escape)) {
+                self.state.track_drag = None;
+            }
+        }
         // Rich overlays & context menus
         if !self.state.now_playing_open {
             overlays::draw_page_filter_bar(ctx, &mut self.state, accent);

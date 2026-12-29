@@ -6,7 +6,7 @@ use super::{hero_header, loading_row};
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
 use crate::fonts::{self, icon};
-use crate::state::{ContextMenuTarget, PlaylistDrag, Route, TrackSort, UiState};
+use crate::state::{ContextMenuTarget, PlaylistDrag, Route, TrackDrag, TrackSort, UiState};
 use crate::theme;
 use crate::views::{home, widgets};
 
@@ -300,6 +300,56 @@ fn draw_playlist_tracks(
 
     let mut row_rects: Vec<(usize, Rect)> = Vec::with_capacity(entries.len());
     let matched_any = !entries.is_empty();
+    let entry_tracks: Vec<TrackRef> = entries.iter().map(|(_, t)| t.clone()).collect();
+
+    if !ui.ctx().egui_wants_keyboard_input() {
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
+            state.track_selection.select_all(entry_tracks.len());
+        } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
+            && !state.track_selection.is_empty()
+        {
+            state.track_selection.clear();
+        }
+    }
+
+    if state.track_selection.len() >= 2 {
+        let choice = widgets::bulk_action_bar(ui, state.track_selection.len(), accent, is_owner);
+        let selected_tracks: Vec<TrackRef> = state
+            .track_selection
+            .selected
+            .iter()
+            .filter_map(|&i| entry_tracks.get(i).cloned())
+            .collect();
+        if choice.play_next {
+            for tr in selected_tracks.iter().rev() {
+                reqs.push(UiRequest::PlayNext(tr.clone()));
+            }
+            state.set_toast(format!("Added {} track(s) to Up Next.", selected_tracks.len()));
+            state.track_selection.clear();
+        } else if choice.add_to_queue {
+            for tr in &selected_tracks {
+                reqs.push(UiRequest::AddToQueue(tr.uri.clone()));
+            }
+            state.set_toast(format!("Queued {} track(s).", selected_tracks.len()));
+            state.track_selection.clear();
+        } else if choice.remove_from_playlist && is_owner {
+            for tr in &selected_tracks {
+                if !tr.uri.is_empty() {
+                    reqs.push(UiRequest::RemoveFromPlaylist {
+                        playlist_id: pl.id.clone(),
+                        track_uri: tr.uri.clone(),
+                        snapshot_id: snap.map(str::to_owned),
+                    });
+                }
+            }
+            state.track_selection.clear();
+        } else if choice.clear {
+            state.track_selection.clear();
+        }
+        ui.add_space(6.0);
+    }
+
+    let (mod_ctrl, mod_shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
 
     for (disp_idx, (idx, tr)) in entries.into_iter().enumerate() {
         let is_cur = tr.uri == current_uri;
@@ -341,19 +391,48 @@ fn draw_playlist_tracks(
                 true,
             )
         };
+        widgets::paint_row_selection(
+            ui,
+            row.rect,
+            state.track_selection.contains(disp_idx),
+            accent,
+        );
         row_rects.push((idx, row.rect));
 
-        if can_reorder && row.drag_started {
-            state.playlist_drag = Some(PlaylistDrag {
-                playlist_id: pl.id.clone(),
-                from_idx: idx,
-                track_name: tr.name.clone(),
-                snapshot_id: snap.map(str::to_owned),
-            });
+        if row.drag_started {
+            if can_reorder && !state.track_selection.contains(disp_idx) {
+                state.playlist_drag = Some(PlaylistDrag {
+                    playlist_id: pl.id.clone(),
+                    from_idx: idx,
+                    track_name: tr.name.clone(),
+                    snapshot_id: snap.map(str::to_owned),
+                });
+            } else {
+                let dragged = if state.track_selection.contains(disp_idx)
+                    && state.track_selection.len() > 1
+                {
+                    state
+                        .track_selection
+                        .selected
+                        .iter()
+                        .filter_map(|&i| entry_tracks.get(i).cloned())
+                        .collect()
+                } else {
+                    vec![tr.clone()]
+                };
+                state.track_drag = Some(TrackDrag {
+                    label: tr.name.clone(),
+                    tracks: dragged,
+                });
+            }
         }
 
         if row.play {
-            if is_cur {
+            if mod_ctrl || mod_shift {
+                state
+                    .track_selection
+                    .handle_click(disp_idx, mod_ctrl, mod_shift);
+            } else if is_cur {
                 if is_playing {
                     reqs.push(UiRequest::Pause);
                 } else {

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use spite_api::{Artist, Track};
-use spite_store::HistoryRecord;
+use spite_store::{HistoryRecord, TrackFeedbackRow};
 
 use super::resolver::{hydrate_cached_track_json, now_epoch_secs};
 use super::{
@@ -9,6 +9,7 @@ use super::{
     MADE_FOR_YOU_CACHE_TTL_SECS, MadeForYouKind, MadeForYouMix, RadioOptions, RadioSeed,
     TasteProfile,
 };
+use crate::taste::{RecencyWindow, is_dormant_favorite, score_track_recency};
 
 impl DiscoveryEngine {
     /// Builds local personalized "Made For You" mixes (Daylist, Daily Mix 1–3,
@@ -24,7 +25,11 @@ impl DiscoveryEngine {
         force_refresh: bool,
     ) -> Result<Vec<MadeForYouMix>, DiscoveryError> {
         let bucket = time_bucket_for_hour(profile.local_hour);
-        let cache_key = format!("spite:made_for_you:v1:{}", bucket.0);
+        let cache_key = format!(
+            "spite:made_for_you:v2:{}:{}",
+            bucket.0,
+            profile.recency_window.key()
+        );
         if !force_refresh
             && let Some(cached) = self.store.get_api_cache(&cache_key)?
             && cached.is_fresh
@@ -35,6 +40,7 @@ impl DiscoveryEngine {
         }
 
         let blocklist = BlocklistFilter::load(&self.store)?;
+        let feedback = self.store.list_track_feedback().unwrap_or_default();
         let now_secs = now_epoch_secs();
         let history_rows = self.store.recent_spotify_history(400)?;
         let playlist_sample_raw = self.store.cached_playlist_tracks_sample(220)?;
@@ -48,6 +54,7 @@ impl DiscoveryEngine {
             .build_daylist_mix(
                 profile,
                 &history_rows,
+                &feedback,
                 &blocklist,
                 bucket,
                 lastfm_key,
@@ -61,6 +68,8 @@ impl DiscoveryEngine {
         mixes.extend(
             self.build_daily_mixes(
                 profile,
+                &history_rows,
+                &feedback,
                 &playlist_sample,
                 &blocklist,
                 lastfm_key,
@@ -72,7 +81,8 @@ impl DiscoveryEngine {
         if let Some(on_repeat) = build_on_repeat_mix(profile, &history_rows, &blocklist, now_secs) {
             mixes.push(on_repeat);
         }
-        if let Some(rewind) = build_repeat_rewind_mix(profile, &history_rows, &blocklist, now_secs)
+        if let Some(rewind) =
+            build_repeat_rewind_mix(profile, &history_rows, &feedback, &blocklist, now_secs)
         {
             mixes.push(rewind);
         }
@@ -106,6 +116,7 @@ impl DiscoveryEngine {
         &self,
         profile: &TasteProfile,
         history_rows: &[HistoryRecord],
+        feedback: &HashMap<String, TrackFeedbackRow>,
         blocklist: &BlocklistFilter,
         bucket: (&'static str, &'static str, &'static str, &'static str),
         lastfm_key: Option<&str>,
@@ -113,7 +124,7 @@ impl DiscoveryEngine {
         now_secs: i64,
     ) -> Option<MadeForYouMix> {
         let (bucket_key, bucket_label, bucket_desc, accent) = bucket;
-        let mut bucket_scores: HashMap<String, (u32, i64, Track)> = HashMap::new();
+        let mut bucket_plays: HashMap<String, (Vec<i64>, Track)> = HashMap::new();
         for row in history_rows {
             let row_hour =
                 ((row.played_at + profile.utc_offset_secs).rem_euclid(86_400) / 3600) as u8;
@@ -127,18 +138,37 @@ impl DiscoveryEngine {
             if !track.uri.starts_with("spotify:track:") || blocklist.blocks_track(&track) {
                 continue;
             }
-            bucket_scores
+            bucket_plays
                 .entry(track.uri.clone())
-                .and_modify(|(cnt, latest, _)| {
-                    *cnt = cnt.saturating_add(1);
-                    *latest = (*latest).max(row.played_at);
-                })
-                .or_insert((1, row.played_at, track));
+                .and_modify(|(ts, _)| ts.push(row.played_at))
+                .or_insert_with(|| (vec![row.played_at], track));
         }
-        let mut ranked_bucket: Vec<(u32, i64, Track)> = bucket_scores.into_values().collect();
-        ranked_bucket.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let mut ranked_bucket: Vec<(f64, Track)> = bucket_plays
+            .into_iter()
+            .filter_map(|(uri, (timestamps, track))| {
+                let fb = feedback.get(&uri);
+                let completed = fb.map_or(timestamps.len() as u32, |f| f.completed_plays);
+                let skips = fb.map_or(0, |f| f.skip_count);
+                let last_played = fb.map(|f| f.last_played_at);
+                let score = score_track_recency(
+                    &timestamps,
+                    last_played,
+                    completed,
+                    skips,
+                    profile.recency_window,
+                    now_secs,
+                );
+                // Keep dormant multi-year tracks out of active Daylist under Current/Balanced.
+                if profile.recency_window != RecencyWindow::AllTime && score < 0.05 {
+                    None
+                } else {
+                    Some((score, track))
+                }
+            })
+            .collect();
+        ranked_bucket.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let mut daylist_pool: Vec<Track> = ranked_bucket.into_iter().map(|(_, _, t)| t).collect();
+        let mut daylist_pool: Vec<Track> = ranked_bucket.into_iter().map(|(_, t)| t).collect();
         daylist_pool.extend(profile.recently_played.iter().cloned());
         daylist_pool.extend(profile.short_term_tracks.iter().cloned());
 
@@ -199,9 +229,12 @@ impl DiscoveryEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn build_daily_mixes(
         &self,
         profile: &TasteProfile,
+        history_rows: &[HistoryRecord],
+        feedback: &HashMap<String, TrackFeedbackRow>,
         playlist_sample: &[Track],
         blocklist: &BlocklistFilter,
         lastfm_key: Option<&str>,
@@ -211,27 +244,68 @@ impl DiscoveryEngine {
         let mut out = Vec::new();
         let clusters = cluster_top_artists(&profile.top_artists, 3);
         let accents = ["#38BDF8", "#F97316", "#A855F7"];
+
+        let mut history_timestamps: HashMap<&str, Vec<i64>> = HashMap::new();
+        for row in history_rows {
+            history_timestamps
+                .entry(row.uri.as_str())
+                .or_default()
+                .push(row.played_at);
+        }
+
         let mut combined_user_pool: Vec<Track> = Vec::new();
         combined_user_pool.extend(profile.short_term_tracks.iter().cloned());
-        combined_user_pool.extend(profile.long_term_tracks.iter().cloned());
-        combined_user_pool.extend(profile.saved_tracks.iter().cloned());
         combined_user_pool.extend(profile.recently_played.iter().cloned());
+        // Only mix long-term tracks into active Daily Mixes when All-Time window is selected.
+        if profile.recency_window == RecencyWindow::AllTime {
+            combined_user_pool.extend(profile.long_term_tracks.iter().cloned());
+        }
+        combined_user_pool.extend(profile.saved_tracks.iter().cloned());
         combined_user_pool.extend(playlist_sample.iter().cloned());
+
+        let score_active = |track: &Track| -> f64 {
+            let ts = history_timestamps
+                .get(track.uri.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let fb = feedback.get(&track.uri);
+            let completed = fb.map_or(ts.len() as u32, |f| f.completed_plays);
+            let skips = fb.map_or(0, |f| f.skip_count);
+            let last_played = fb.map(|f| f.last_played_at);
+            let base = score_track_recency(
+                ts,
+                last_played,
+                completed,
+                skips,
+                profile.recency_window,
+                now_secs,
+            );
+            let short_boost = if profile.short_term_tracks.iter().any(|t| t.uri == track.uri)
+                || profile.recently_played.iter().any(|t| t.uri == track.uri)
+            {
+                2.0
+            } else {
+                0.0
+            };
+            base + short_boost
+        };
 
         for (idx, (genre_label, cluster_artists)) in clusters.into_iter().enumerate() {
             let cluster_lower: HashSet<String> = cluster_artists
                 .iter()
                 .map(|a| a.to_lowercase())
                 .collect();
-            let mut pool: Vec<Track> = combined_user_pool
+            let mut scored_pool: Vec<(f64, Track)> = combined_user_pool
                 .iter()
                 .filter(|t| {
                     t.artists
                         .iter()
                         .any(|a| cluster_lower.contains(&a.name.trim().to_lowercase()))
                 })
-                .cloned()
+                .map(|t| (score_active(t), t.clone()))
                 .collect();
+            scored_pool.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut pool: Vec<Track> = scored_pool.into_iter().map(|(_, t)| t).collect();
 
             if let Some(anchor) = cluster_artists.first() {
                 let net_budget = if allow_network && pool.len() < 10 {
@@ -443,6 +517,7 @@ fn build_on_repeat_mix(
 fn build_repeat_rewind_mix(
     profile: &TasteProfile,
     history_rows: &[HistoryRecord],
+    feedback: &HashMap<String, TrackFeedbackRow>,
     blocklist: &BlocklistFilter,
     now_secs: i64,
 ) -> Option<MadeForYouMix> {
@@ -452,12 +527,41 @@ fn build_repeat_rewind_mix(
         .iter()
         .map(|t| t.uri.clone())
         .collect();
+    let mut history_tracks: HashMap<String, (u32, i64, Track)> = HashMap::new();
     for row in history_rows {
         if row.played_at >= cutoff_14d {
             recent_uris.insert(row.uri.clone());
         }
+        if let Some(track) = hydrate_cached_track_json(&row.track_json)
+            && track.uri.starts_with("spotify:track:")
+        {
+            history_tracks
+                .entry(track.uri.clone())
+                .and_modify(|(cnt, latest, _)| {
+                    *cnt = cnt.saturating_add(1);
+                    *latest = (*latest).max(row.played_at);
+                })
+                .or_insert((1, row.played_at, track));
+        }
     }
-    let mut rewind_pool: Vec<Track> = Vec::new();
+
+    // 1. Prioritize dormant favorites (90+ days since last play, >= 3 plays).
+    let mut dormant: Vec<(u32, Track)> = history_tracks
+        .into_iter()
+        .filter_map(|(uri, (hist_plays, latest_ts, track))| {
+            let fb = feedback.get(&uri);
+            let plays = fb.map_or(hist_plays, |f| f.completed_plays.max(hist_plays));
+            let last_ts = fb.map_or(latest_ts, |f| f.last_played_at.max(latest_ts));
+            if !recent_uris.contains(&uri) && is_dormant_favorite(plays, last_ts, now_secs) {
+                Some((plays, track))
+            } else {
+                None
+            }
+        })
+        .collect();
+    dormant.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut rewind_pool: Vec<Track> = dormant.into_iter().map(|(_, t)| t).collect();
     for t in profile
         .long_term_tracks
         .iter()

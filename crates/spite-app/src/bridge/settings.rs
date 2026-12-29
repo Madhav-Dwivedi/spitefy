@@ -157,6 +157,18 @@ pub(super) async fn handle(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
+        UiRequest::SetDiscoveryRecencyWindow(window) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_discovery_recency_window(window).await {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::SetReccoBeatsEnabled(enabled) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_reccobeats_enabled(enabled).await {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
         UiRequest::SetTheme(theme_id) => {
             save_setting(engine, mutation_lock, tx, |s| s.theme_id = theme_id).await;
         }

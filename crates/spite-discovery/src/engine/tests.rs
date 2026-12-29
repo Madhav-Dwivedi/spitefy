@@ -554,6 +554,7 @@ async fn made_for_you_generates_daylist_daily_mixes_on_repeat_and_repeat_rewind_
         saved_tracks: vec![t3.clone(), t4.clone()],
         local_hour: 19,
         utc_offset_secs: 0,
+        recency_window: crate::taste::RecencyWindow::Current,
     };
 
     let auth = SpotifyAuth::new("0123456789abcdef0123456789abcdef");

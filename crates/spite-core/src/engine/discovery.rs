@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use spite_api::{Artist, TimeRange, Track as ApiTrack};
 use spite_discovery::{
-    DiscoveryEngine, DiscoveryPopularity, RadioMixResult, RadioOptions, RadioSeed,
+    DiscoveryEngine, DiscoveryPopularity, RadioMixResult, RadioOptions, RadioSeed, RecencyWindow,
     ResolvedLbPlaylist, TasteProfile,
 };
 use spite_store::BlocklistEntry;
@@ -170,6 +170,18 @@ impl AppEngine {
                 None => Vec::new(),
             };
 
+        let (lb_user, lastfm_key, recency_window) = {
+            let s = self.settings.lock();
+            let lb = s.listenbrainz_username.trim().to_owned();
+            let lfm = s.lastfm_api_key.trim().to_owned();
+            let rw = RecencyWindow::from_key(&s.discovery_recency_window);
+            (
+                (!lb.is_empty()).then_some(lb),
+                (!lfm.is_empty()).then_some(lfm),
+                rw,
+            )
+        };
+
         let profile = TasteProfile {
             short_term_tracks,
             long_term_tracks,
@@ -178,16 +190,7 @@ impl AppEngine {
             saved_tracks,
             local_hour,
             utc_offset_secs,
-        };
-
-        let (lb_user, lastfm_key) = {
-            let s = self.settings.lock();
-            let lb = s.listenbrainz_username.trim().to_owned();
-            let lfm = s.lastfm_api_key.trim().to_owned();
-            (
-                (!lb.is_empty()).then_some(lb),
-                (!lfm.is_empty()).then_some(lfm),
-            )
+            recency_window,
         };
 
         let raw = self
@@ -229,6 +232,19 @@ impl AppEngine {
         popularity: DiscoveryPopularity,
     ) -> Result<(), AppError> {
         self.save_settings(|s| s.discovery_popularity = popularity.key().to_owned())?;
+        Ok(())
+    }
+
+    pub async fn set_discovery_recency_window(
+        &self,
+        window: RecencyWindow,
+    ) -> Result<(), AppError> {
+        self.save_settings(|s| s.discovery_recency_window = window.key().to_owned())?;
+        Ok(())
+    }
+
+    pub async fn set_reccobeats_enabled(&self, enabled: bool) -> Result<(), AppError> {
+        self.save_settings(|s| s.reccobeats_enabled = enabled)?;
         Ok(())
     }
 
@@ -451,7 +467,9 @@ impl AppEngine {
     }
 
     pub(super) fn reconcile_autoplay_queue(&self, upcoming_authoritative: bool) {
-        let cur_uri = self.playback.snapshot().current_track.map(|t| t.uri);
+        let snap = self.playback.snapshot();
+        self.autoplay.observe_playback_feedback(&snap, &self.store);
+        let cur_uri = snap.current_track.map(|t| t.uri);
         let q = self.playback.queue();
         let active = self.autoplay.prune_with_upcoming(
             cur_uri.as_deref(),
@@ -478,22 +496,24 @@ impl AppEngine {
         let snapshot = self.playback.snapshot();
         let queue = self.playback.queue();
         let connected = self.auth.status().connected;
-        let (popularity, lastfm_key) = {
+        let (popularity, lastfm_key, reccobeats_enabled) = {
             let s = self.settings.lock();
             let pop = DiscoveryPopularity::from_key(&s.discovery_popularity);
             let k = s.lastfm_api_key.trim();
-            (pop, (!k.is_empty()).then(|| k.to_owned()))
+            (pop, (!k.is_empty()).then(|| k.to_owned()), s.reccobeats_enabled)
         };
         let added = self
             .autoplay
             .maybe_refill(
                 &self.discovery,
                 &self.playback,
+                &self.store,
                 &snapshot,
                 &queue.upcoming,
                 connected,
                 popularity,
                 lastfm_key,
+                reccobeats_enabled,
                 || self.sync_state(),
             )
             .await;

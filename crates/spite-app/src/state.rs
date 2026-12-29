@@ -218,6 +218,7 @@ pub enum SettingsCategory {
     Appearance,
     Playback,
     Window,
+    Shortcuts,
     Spotify,
     Discovery,
     Integrations,
@@ -225,10 +226,11 @@ pub enum SettingsCategory {
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Playback,
         Self::Window,
+        Self::Shortcuts,
         Self::Spotify,
         Self::Discovery,
         Self::Integrations,
@@ -240,6 +242,7 @@ impl SettingsCategory {
             Self::Appearance => "Appearance",
             Self::Playback => "Playback & Audio",
             Self::Window => "Window & Chrome",
+            Self::Shortcuts => "Shortcuts & Hotkeys",
             Self::Spotify => "Spotify & Soloist",
             Self::Discovery => "Discovery & Autoplay",
             Self::Integrations => "Integrations & Scrobbling",
@@ -297,6 +300,10 @@ pub struct UiState {
     pub local_sub_tab: u8,
     pub local_group_filter: Option<String>,
     pub eq_popover_open: bool,
+    pub shortcut_capture_target: Option<(bool, String)>,
+    pub local_audio_devices: Vec<String>,
+    pub local_audio_devices_loaded: bool,
+    pub release_radar_notified: bool,
 
     pub playlist_detail: Option<Playlist>,
     pub playlist_following: Option<bool>,
@@ -500,6 +507,10 @@ impl UiState {
             local_sub_tab: 0,
             local_group_filter: None,
             eq_popover_open: false,
+            shortcut_capture_target: None,
+            local_audio_devices: Vec::new(),
+            local_audio_devices_loaded: false,
+            release_radar_notified: false,
             playlist_detail: None,
             playlist_following: None,
             playlist_sort: TrackSort::Default,

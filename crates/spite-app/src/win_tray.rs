@@ -21,8 +21,8 @@ mod imp {
     use parking_lot::Mutex;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_SELECT,
-        NOTIFYICONDATAW, Shell_NotifyIconW,
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NIN_SELECT, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIcon, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, HICON,
@@ -345,6 +345,33 @@ mod imp {
         }
     }
 
+    pub fn show_balloon(title: &str, body: &str) {
+        if is_qa_env() || !TRAY_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        let raw = TRAY_HWND.load(Ordering::Relaxed);
+        if raw == 0 {
+            return;
+        }
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(raw as *mut _),
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        for (dst, ch) in nid.szInfoTitle.iter_mut().take(63).zip(title.encode_utf16()) {
+            *dst = ch;
+        }
+        for (dst, ch) in nid.szInfo.iter_mut().take(255).zip(body.encode_utf16()) {
+            *dst = ch;
+        }
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
     pub fn is_window_hidden() -> bool {
         let raw = TRAY_HWND.load(Ordering::Relaxed);
         if raw == 0 {
@@ -396,10 +423,38 @@ mod imp {
     pub fn is_active() -> bool {
         false
     }
+    pub fn show_balloon(title: &str, body: &str) {
+        if is_qa_env() || !TRAY_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        let raw = TRAY_HWND.load(Ordering::Relaxed);
+        if raw == 0 {
+            return;
+        }
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(raw as *mut _),
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        for (dst, ch) in nid.szInfoTitle.iter_mut().take(63).zip(title.encode_utf16()) {
+            *dst = ch;
+        }
+        for (dst, ch) in nid.szInfo.iter_mut().take(255).zip(body.encode_utf16()) {
+            *dst = ch;
+        }
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
     pub fn is_window_hidden() -> bool {
         false
     }
     pub fn update_tooltip(_tip: &str) {}
+    pub fn show_balloon(_title: &str, _body: &str) {}
     pub fn show_window() {}
     pub fn hide_window() {}
     pub fn toggle_window_visibility() {}
@@ -411,7 +466,7 @@ mod imp {
 
 pub use imp::{
     drain_actions, hide_window, init, is_active, is_window_hidden, remove, set_egui_ctx,
-    show_window, toggle_window_visibility, update_tooltip,
+    show_balloon, show_window, toggle_window_visibility, update_tooltip,
 };
 
 #[cfg(windows)]

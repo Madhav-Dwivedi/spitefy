@@ -167,6 +167,19 @@ impl AppEngine {
         Ok(())
     }
 
+    pub fn list_local_output_devices(&self) -> Vec<String> {
+        spite_audio::list_output_devices()
+    }
+
+    pub fn set_audio_output_device(&self, device_id: Option<String>) -> Result<(), AppError> {
+        let cleaned = device_id.and_then(|s| {
+            let t = s.trim().to_owned();
+            (!t.is_empty()).then_some(t)
+        });
+        self.save_settings(|s| s.audio_output_device_id = cleaned)?;
+        Ok(())
+    }
+
     pub fn load_cached_local_files(&self) -> Vec<TrackRef> {
         self.store
             .load_local_tracks()

@@ -10,6 +10,8 @@ pub use dsp::{EQ_BAND_FREQS_HZ, EqConfig, SharedDspParams};
 pub use metadata::{
     LocalTrackMeta, SUPPORTED_EXTENSIONS, local_uri_from_path, path_from_local_uri, read_metadata,
 };
-pub use player::{LocalAudioEngine, LocalAudioError, LocalAudioState, LocalPlaybackStatus};
+pub use player::{
+    LocalAudioEngine, LocalAudioError, LocalAudioState, LocalPlaybackStatus, list_output_devices,
+};
 pub use scanner::scan_directories;
 pub use watcher::LocalFolderWatcher;

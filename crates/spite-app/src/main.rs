@@ -14,7 +14,9 @@ mod state;
 mod theme;
 mod views;
 mod win_backdrop;
+mod win_hotkeys;
 mod win_smtc;
+mod win_taskbar;
 mod win_tray;
 
 use std::cell::Cell;

@@ -3,8 +3,9 @@ use std::collections::{HashMap, HashSet};
 use egui::{Color32, Pos2, Vec2};
 use spite_api::{Album, ConnectQueue, Playlist, TimeRange};
 use spite_core::{
-    AlbumSummary, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HistoryEntry, HomeDashboard,
-    LibraryOverview, Lyrics, PersonalMix, PlaylistSummary, SearchBundle, TrackRef,
+    AlbumSummary, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, DuplicateHit, HistoryEntry,
+    HomeDashboard, LibraryOverview, ListeningStats, Lyrics, PersonalMix, PlaylistSummary,
+    SearchBundle, SmartPlaylistSpec, StatsRange, TrackRef,
 };
 use spite_discovery::{
     CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, ResolvedLbPlaylist,
@@ -104,6 +105,7 @@ pub enum Route {
     Discover,
     Search,
     Library,
+    Stats,
     Playlist(String),
     Album(String),
     Artist(String),
@@ -400,6 +402,25 @@ pub struct UiState {
     pub loading_detail: bool,
     pub loading_queue: bool,
 
+    // Listening stats & Smart playlists / Duplicate cleaner
+    pub stats_range: StatsRange,
+    pub listening_stats: Option<ListeningStats>,
+    pub loading_stats: bool,
+    pub smart_playlists: Vec<SmartPlaylistSpec>,
+    pub smart_playlists_loaded: bool,
+    pub active_smart_playlist_id: Option<String>,
+    pub active_smart_tracks: Vec<TrackRef>,
+    pub smart_playlist_modal_open: bool,
+    pub smart_playlist_draft: SmartPlaylistSpec,
+    pub smart_playlist_limit_input: String,
+    pub duplicate_modal_open: bool,
+    pub duplicate_playlist_id: String,
+    pub duplicate_playlist_snapshot: Option<String>,
+    pub duplicate_playlist_owned: bool,
+    pub duplicate_tracks_ref: Vec<TrackRef>,
+    pub duplicate_hits: Vec<DuplicateHit>,
+    pub duplicate_selected: std::collections::BTreeSet<usize>,
+
     pub toast: Option<(bool, String, f64)>,
 }
 
@@ -563,6 +584,23 @@ impl UiState {
             loading_library: false,
             loading_detail: false,
             loading_queue: false,
+            stats_range: StatsRange::Days30,
+            listening_stats: None,
+            loading_stats: false,
+            smart_playlists: Vec::new(),
+            smart_playlists_loaded: false,
+            active_smart_playlist_id: None,
+            active_smart_tracks: Vec::new(),
+            smart_playlist_modal_open: false,
+            smart_playlist_draft: SmartPlaylistSpec::default(),
+            smart_playlist_limit_input: String::new(),
+            duplicate_modal_open: false,
+            duplicate_playlist_id: String::new(),
+            duplicate_playlist_snapshot: None,
+            duplicate_playlist_owned: false,
+            duplicate_tracks_ref: Vec::new(),
+            duplicate_hits: Vec::new(),
+            duplicate_selected: std::collections::BTreeSet::new(),
             toast: None,
         }
     }

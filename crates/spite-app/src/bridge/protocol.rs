@@ -4,8 +4,9 @@ use spite_api::{
 };
 use spite_core::{
     AlbumSummary, AppEvent, AppState, ArtistDetail, ArtistSummary, DiscoverFeed, HistoryEntry,
-    HomeDashboard, HomeDiscoveryMix, LibraryOverview, Lyrics, PagedList, PersonalMix,
-    PlaylistSummary, ReleaseInfo, SearchBundle, TrackQuery, TrackRef, UpdateState,
+    HomeDashboard, HomeDiscoveryMix, LibraryOverview, ListeningStats, Lyrics, PagedList,
+    PersonalMix, PlaylistSummary, ReleaseInfo, SearchBundle, SmartPlaylistSpec, StatsRange,
+    TrackQuery, TrackRef, UpdateState,
 };
 use spite_discovery::{
     CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, RadioSeed, ResolvedLbPlaylist,
@@ -215,6 +216,20 @@ pub enum UiRequest {
     DownloadAndApplyUpdate(ReleaseInfo),
     DismissUpdateTag(String),
     SetAutoCheckUpdates(bool),
+
+    LoadListeningStats(StatsRange),
+    LoadSmartPlaylists,
+    SaveSmartPlaylist(SmartPlaylistSpec),
+    DeleteSmartPlaylist(String),
+    EvaluateSmartPlaylist {
+        spec: SmartPlaylistSpec,
+        extra_candidates: Vec<TrackRef>,
+    },
+    ExportPlaylistFile {
+        name: String,
+        format: String,
+        tracks: Vec<TrackRef>,
+    },
 }
 
 pub enum UiResponse {
@@ -286,6 +301,15 @@ pub enum UiResponse {
     LastFmAuthCancelled,
     LastFmAuthCompleted,
     UpdateStateChanged(UpdateState),
+    ListeningStatsLoaded {
+        range: StatsRange,
+        stats: Box<ListeningStats>,
+    },
+    SmartPlaylistsLoaded(Vec<SmartPlaylistSpec>),
+    SmartPlaylistEvaluated {
+        id: String,
+        tracks: Vec<TrackRef>,
+    },
     Toast(String),
     Error(String),
 }

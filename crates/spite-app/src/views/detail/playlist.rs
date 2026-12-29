@@ -118,6 +118,37 @@ fn draw_playlist_header(
                 state.loading_detail = true;
                 reqs.push(UiRequest::LoadPlaylist(pl.id.clone()));
             }
+            if widgets::secondary_btn(ui, "Duplicates").clicked() {
+                let tracks: Vec<TrackRef> = pl
+                    .item_list()
+                    .iter()
+                    .filter_map(|i| i.track())
+                    .map(TrackRef::from_api_track)
+                    .collect();
+                let hits = spite_core::find_playlist_duplicates(&tracks);
+                state.duplicate_selected = hits.iter().map(|h| h.index).collect();
+                state.duplicate_hits = hits;
+                state.duplicate_tracks_ref = tracks;
+                state.duplicate_playlist_id = pl.id.clone();
+                state.duplicate_playlist_snapshot = Some(pl.snapshot_id.clone());
+                state.duplicate_playlist_owned = is_owner;
+                state.duplicate_modal_open = true;
+            }
+            for (fmt, label) in [("csv", "CSV"), ("m3u8", "M3U8"), ("xspf", "XSPF")] {
+                if widgets::secondary_btn(ui, &format!("Export {label}")).clicked() {
+                    let tracks: Vec<TrackRef> = pl
+                        .item_list()
+                        .iter()
+                        .filter_map(|i| i.track())
+                        .map(TrackRef::from_api_track)
+                        .collect();
+                    reqs.push(UiRequest::ExportPlaylistFile {
+                        name: pl.name.clone(),
+                        format: fmt.to_owned(),
+                        tracks,
+                    });
+                }
+            }
         });
     });
 }

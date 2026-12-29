@@ -22,6 +22,17 @@ pub fn draw(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.spacing_mut().interact_size.y = 34.0;
+            if widgets::secondary_btn(ui, "+ Smart Playlist").clicked() {
+                state.smart_playlist_draft = spite_core::SmartPlaylistSpec {
+                    id: String::new(),
+                    name: String::new(),
+                    match_mode: spite_core::MatchMode::All,
+                    rules: vec![spite_core::SmartRule::MinPlayCount { count: 2 }],
+                    limit: Some(50),
+                };
+                state.smart_playlist_limit_input = "50".to_owned();
+                state.smart_playlist_modal_open = true;
+            }
             if state.app.auth.connected {
                 if widgets::secondary_btn(ui, "Refresh").clicked() {
                     state.loading_library = true;
@@ -97,6 +108,21 @@ pub fn draw(
 
     match state.library_tab {
         LibraryTab::Playlists => {
+            if !state.smart_playlists_loaded {
+                reqs.push(UiRequest::LoadSmartPlaylists);
+            }
+            if !state.smart_playlists.is_empty() {
+                draw_smart_playlists_section(
+                    ui,
+                    state,
+                    covers,
+                    accent,
+                    &current_uri,
+                    is_playing,
+                    reqs,
+                );
+                ui.add_space(16.0);
+            }
             if state.library.playlists.is_empty() {
                 home::empty_panel(ui, "No playlists found in your library.");
                 return;
@@ -636,5 +662,129 @@ fn draw_local_files(
                 },
             );
         }
+    }
+}
+
+fn draw_smart_playlists_section(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    accent: Color32,
+    current_uri: &str,
+    is_playing: bool,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let specs = state.smart_playlists.clone();
+    ui.label(fonts::rich_semibold("Smart Playlists", 15.0, theme::text()));
+    ui.add_space(8.0);
+    widgets::row_wrapped_centered(ui, 34.0, |ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        for spec in &specs {
+            let active = state.active_smart_playlist_id.as_deref() == Some(spec.id.as_str());
+            if widgets::chip(
+                ui,
+                &format!("{} ({} rules)", spec.name, spec.rules.len()),
+                active,
+                accent,
+            )
+            .clicked()
+            {
+                if active {
+                    state.active_smart_playlist_id = None;
+                    state.active_smart_tracks.clear();
+                } else {
+                    state.active_smart_playlist_id = Some(spec.id.clone());
+                    state.active_smart_tracks.clear();
+                    let mut extra = state.library.saved_tracks.clone();
+                    extra.extend(state.local_tracks.iter().cloned());
+                    reqs.push(UiRequest::EvaluateSmartPlaylist {
+                        spec: spec.clone(),
+                        extra_candidates: extra,
+                    });
+                }
+            }
+        }
+    });
+
+    if let Some(active_id) = state.active_smart_playlist_id.clone()
+        && let Some(spec) = specs.into_iter().find(|s| s.id == active_id)
+    {
+        ui.add_space(10.0);
+        egui::Frame::NONE
+            .fill(theme::glass(0.05))
+            .stroke(egui::Stroke::new(1.0, theme::glass(0.09)))
+            .corner_radius(egui::CornerRadius::same(theme::panel_radius()))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                widgets::row_centered(ui, 32.0, |ui| {
+                    ui.label(fonts::rich_bold(&spec.name, 16.0, theme::text()));
+                    ui.label(fonts::rich_regular(
+                        format!("· {} matching track(s)", state.active_smart_tracks.len()),
+                        12.5,
+                        theme::text_dim(),
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if widgets::secondary_btn(ui, "Delete").clicked() {
+                            state.active_smart_playlist_id = None;
+                            state.active_smart_tracks.clear();
+                            reqs.push(UiRequest::DeleteSmartPlaylist(spec.id.clone()));
+                        }
+                        if widgets::secondary_btn(ui, "Edit").clicked() {
+                            state.smart_playlist_draft = spec.clone();
+                            state.smart_playlist_limit_input =
+                                spec.limit.map(|v| v.to_string()).unwrap_or_default();
+                            state.smart_playlist_modal_open = true;
+                        }
+                        if !state.active_smart_tracks.is_empty()
+                            && widgets::primary_btn(ui, "Play All", accent).clicked()
+                        {
+                            let uris: Vec<String> = state
+                                .active_smart_tracks
+                                .iter()
+                                .map(|t| t.uri.clone())
+                                .collect();
+                            reqs.push(UiRequest::PlayTrackList {
+                                uris,
+                                start_index: 0,
+                            });
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                let tracks = state.active_smart_tracks.clone();
+                if tracks.is_empty() {
+                    ui.label(fonts::rich_regular(
+                        "No tracks from your history, liked songs, or local files match these rules yet.",
+                        12.5,
+                        theme::text_dim(),
+                    ));
+                } else {
+                    let width = ui.available_width();
+                    for (idx, tr) in tracks.iter().take(50).enumerate() {
+                        let is_cur = tr.uri == current_uri;
+                        let row = widgets::track_row(
+                            ui,
+                            covers,
+                            ("smart_pl", idx, &tr.uri),
+                            width,
+                            Some(idx),
+                            &tr.cover_url,
+                            &tr.name,
+                            &tr.artist_line(),
+                            (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
+                            tr.duration_ms,
+                            is_cur,
+                            is_playing,
+                            false,
+                            accent,
+                            false,
+                        );
+                        if row.play {
+                            reqs.push(UiRequest::PlaySearchTrack(tr.clone()));
+                        }
+                    }
+                }
+            });
     }
 }

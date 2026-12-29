@@ -317,7 +317,13 @@ fn classify_request(req: &UiRequest) -> RequestDomain {
         | UiRequest::ToggleSaveTrack(_)
         | UiRequest::ToggleSaveAlbum(_)
         | UiRequest::ToggleFollowArtist(_)
-        | UiRequest::ToggleFollowPlaylist(_) => RequestDomain::Library,
+        | UiRequest::ToggleFollowPlaylist(_)
+        | UiRequest::LoadListeningStats(_)
+        | UiRequest::LoadSmartPlaylists
+        | UiRequest::SaveSmartPlaylist(_)
+        | UiRequest::DeleteSmartPlaylist(_)
+        | UiRequest::EvaluateSmartPlaylist { .. }
+        | UiRequest::ExportPlaylistFile { .. } => RequestDomain::Library,
     }
 }
 

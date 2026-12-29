@@ -299,6 +299,75 @@ impl AppEngine {
         Ok(crate::stats::compute_listening_stats(&rows, 15))
     }
 
+    pub fn list_smart_playlists(&self) -> Result<Vec<crate::smart_playlist::SmartPlaylistSpec>, AppError> {
+        let rows = self.store.list_smart_playlists()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Ok(mut spec) =
+                serde_json::from_str::<crate::smart_playlist::SmartPlaylistSpec>(&row.rules_json)
+            {
+                spec.id = row.id;
+                spec.name = row.name;
+                spec.limit = row.limit_count.map(|v| v.max(0) as usize);
+                out.push(spec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_smart_playlist(
+        &self,
+        mut spec: crate::smart_playlist::SmartPlaylistSpec,
+    ) -> Result<crate::smart_playlist::SmartPlaylistSpec, AppError> {
+        let name = spec.name.trim().to_owned();
+        if name.is_empty() {
+            return Err(AppError::Message("Smart playlist name cannot be empty.".to_owned()));
+        }
+        spec.name = name;
+        if spec.id.trim().is_empty() {
+            spec.id = format!("sp_{}", crate::updater::now_epoch_secs());
+        }
+        let json = serde_json::to_string(&spec)
+            .map_err(|e| AppError::Message(format!("failed to serialize smart playlist: {e}")))?;
+        self.store.upsert_smart_playlist(
+            &spec.id,
+            &spec.name,
+            &json,
+            "default",
+            spec.limit.map(|v| v as i64),
+        )?;
+        Ok(spec)
+    }
+
+    pub fn delete_smart_playlist(&self, id: &str) -> Result<(), AppError> {
+        self.store.delete_smart_playlist(id)?;
+        Ok(())
+    }
+
+    pub fn evaluate_smart_playlist_with_candidates(
+        &self,
+        spec: &crate::smart_playlist::SmartPlaylistSpec,
+        extra_candidates: &[TrackRef],
+    ) -> Result<Vec<TrackRef>, AppError> {
+        let history = self.store.list_history_since(0, 50_000)?;
+        let mut play_counts: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
+        let mut candidates: Vec<TrackRef> = extra_candidates.to_vec();
+        for rec in &history {
+            if let Ok(tr) = serde_json::from_str::<TrackRef>(&rec.track_json) {
+                if !tr.uri.is_empty() {
+                    *play_counts.entry(tr.uri.clone()).or_insert(0) += 1;
+                }
+                candidates.push(tr);
+            }
+        }
+        Ok(crate::smart_playlist::evaluate_smart_playlist(
+            spec,
+            &candidates,
+            &play_counts,
+        ))
+    }
+
     pub fn set_auto_check_updates(&self, enabled: bool) -> Result<(), AppError> {
         self.save_settings(|s| s.auto_check_updates = enabled)?;
         Ok(())

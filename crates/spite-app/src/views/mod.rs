@@ -19,6 +19,7 @@ pub mod search;
 pub mod settings;
 pub mod setup;
 pub mod sidebar;
+pub mod stats;
 pub mod titlebar;
 pub mod widgets;
 
@@ -251,6 +252,15 @@ impl SpiteApp {
                 if !self.state.library_loaded && !self.state.loading_library {
                     self.state.loading_library = true;
                     reqs.push(UiRequest::LoadLibrary);
+                }
+                if !self.state.smart_playlists_loaded {
+                    reqs.push(UiRequest::LoadSmartPlaylists);
+                }
+            }
+            Route::Stats => {
+                if !self.state.loading_stats {
+                    self.state.loading_stats = true;
+                    reqs.push(UiRequest::LoadListeningStats(self.state.stats_range));
                 }
             }
             Route::Mix(id) => {
@@ -803,6 +813,9 @@ impl SpiteApp {
                             }
                             Route::Library => {
                                 library::draw(ui, &mut self.state, &mut self.covers, accent, reqs)
+                            }
+                            Route::Stats => {
+                                stats::draw(ui, &mut self.state, &mut self.covers, accent, reqs)
                             }
                             Route::Playlist(id) => detail::draw_playlist(
                                 ui,

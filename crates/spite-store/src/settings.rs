@@ -62,6 +62,10 @@ pub struct AppSettings {
     pub autoplay_enabled: bool,
     #[serde(default)]
     pub discovery_popularity: String,
+    #[serde(default = "default_recency_window")]
+    pub discovery_recency_window: String,
+    #[serde(default = "default_true")]
+    pub reccobeats_enabled: bool,
     #[serde(default)]
     pub lastfm_api_key: String,
     #[serde(default)]
@@ -98,6 +102,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_recency_window() -> String {
+    "current".to_owned()
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -126,6 +134,8 @@ impl Default for AppSettings {
             bg_brightness: 1.0,
             autoplay_enabled: default_true(),
             discovery_popularity: "balanced".to_owned(),
+            discovery_recency_window: default_recency_window(),
+            reccobeats_enabled: default_true(),
             lastfm_api_key: String::new(),
             close_to_tray: false,
             discord_rpc_enabled: false,
@@ -237,6 +247,8 @@ mod tests {
             bg_brightness: 0.9,
             autoplay_enabled: false,
             discovery_popularity: "deep".into(),
+            discovery_recency_window: "balanced".into(),
+            reccobeats_enabled: false,
             lastfm_api_key: "abc".into(),
             close_to_tray: true,
             discord_rpc_enabled: true,

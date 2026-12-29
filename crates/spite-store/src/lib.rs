@@ -7,8 +7,9 @@ pub mod paths;
 pub mod settings;
 
 pub use db::{
-    ArtistReleaseRow, BlocklistEntry, CachedEntry, DiscoveryMapping, HistoryRecord, LocalTrackRow,
-    PlaylistFolder, PlaylistSnapshotRow, SmartPlaylistRow, Store, StoreError, StoreStats,
+    ArtistReleaseRow, AudioFeaturesRow, BlocklistEntry, CachedEntry, DiscoveryMapping,
+    HistoryRecord, LocalTrackRow, PlaylistFolder, PlaylistSnapshotRow, SmartPlaylistRow, Store,
+    StoreError, StoreStats, TrackFeedbackRow,
 };
 pub use paths::AppPaths;
 pub use settings::{AppSettings, LocalEqSettings};

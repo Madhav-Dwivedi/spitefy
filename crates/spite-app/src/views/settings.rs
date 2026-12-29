@@ -7,7 +7,7 @@ use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Image, Layout, Margin, Rect, Sense, Slider,
     Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use spite_discovery::DiscoveryPopularity;
+use spite_discovery::{DiscoveryPopularity, RecencyWindow};
 use spite_soloist::SoloistState;
 
 use crate::bridge::UiRequest;
@@ -1083,6 +1083,45 @@ fn draw_discovery(
                     reqs.push(UiRequest::SetDiscoveryPopularity(pop));
                 }
             }
+        });
+        ui.add_space(12.0);
+
+        widgets::row_wrapped_centered(ui, 34.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            ui.label(fonts::rich_regular(
+                "Taste Recency Window:",
+                13.0,
+                theme::text_dim(),
+            ));
+            let cur_win = RecencyWindow::from_key(&state.app.settings.discovery_recency_window);
+            for win in RecencyWindow::ALL {
+                if widgets::chip(ui, win.label(), cur_win == win, accent).clicked() {
+                    state.app.settings.discovery_recency_window = win.key().to_owned();
+                    reqs.push(UiRequest::SetDiscoveryRecencyWindow(win));
+                }
+            }
+        });
+        ui.add_space(12.0);
+
+        widgets::row_centered(ui, 36.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let mut rb = state.app.settings.reccobeats_enabled;
+            if widgets::toggle_switch(ui, &mut rb, accent).changed() {
+                state.app.settings.reccobeats_enabled = rb;
+                reqs.push(UiRequest::SetReccoBeatsEnabled(rb));
+            }
+            ui.vertical(|ui| {
+                ui.label(fonts::rich_semibold(
+                    "Enable ReccoBeats discovery & audio features",
+                    14.0,
+                    theme::text(),
+                ));
+                ui.label(fonts::rich_regular(
+                    "Uses ReccoBeats public API for multi-seed Autoplay recommendations and BPM/key/energy telemetry (falls back to ListenBrainz + Last.fm).",
+                    12.0,
+                    theme::text_faint(),
+                ));
+            });
         });
     });
 

@@ -9,7 +9,8 @@ use spite_core::{
     TrackQuery, TrackRef, UpdateState,
 };
 use spite_discovery::{
-    CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, RadioSeed, ResolvedLbPlaylist,
+    CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, RadioSeed, RecencyWindow,
+    ResolvedLbPlaylist,
 };
 use spite_soloist::RepeatMode;
 use spite_store::{BlocklistEntry, LocalEqSettings, PlaylistFolder};
@@ -34,6 +35,8 @@ pub enum UiRequest {
     SetAutoplayEnabled(bool),
     SetAutoplaySuppressed(bool),
     SetDiscoveryPopularity(DiscoveryPopularity),
+    SetDiscoveryRecencyWindow(RecencyWindow),
+    SetReccoBeatsEnabled(bool),
     SetTheme(String),
     SetFloatingPlayerBar(bool),
     SetDynamicAccent(bool),

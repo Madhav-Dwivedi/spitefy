@@ -17,6 +17,10 @@ use crate::lastfm::LastFmClient;
 use crate::listenbrainz::{
     CreatedForTrack, FreshRelease, ListenBrainzClient, ListenBrainzError, SimilarArtist,
 };
+use crate::reccobeats::{
+    ReccoBeatsClient, ReccoBeatsRecParams, extract_spotify_id_from_uri,
+};
+use crate::taste::RecencyWindow;
 
 pub use releases::merge_and_sort_releases;
 
@@ -188,6 +192,7 @@ impl Default for RadioOptions {
 #[serde(rename_all = "snake_case")]
 pub enum RadioSource {
     Hybrid,
+    ReccoBeats,
     #[default]
     ListenBrainz,
     LastFm,
@@ -198,7 +203,8 @@ pub enum RadioSource {
 impl RadioSource {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Hybrid => "ListenBrainz + Last.fm",
+            Self::Hybrid => "Hybrid",
+            Self::ReccoBeats => "ReccoBeats",
             Self::ListenBrainz => "ListenBrainz",
             Self::LastFm => "Last.fm",
             Self::LocalFallback => "Local History",
@@ -271,6 +277,8 @@ pub struct TasteProfile {
     pub saved_tracks: Vec<Track>,
     pub local_hour: u8,
     pub utc_offset_secs: i64,
+    #[serde(default)]
+    pub recency_window: RecencyWindow,
 }
 
 #[derive(Default)]
@@ -333,6 +341,7 @@ pub struct DiscoveryEngine {
     pub(super) store: Arc<Store>,
     pub(super) lb: ListenBrainzClient,
     pub(super) lastfm: LastFmClient,
+    pub(super) reccobeats: ReccoBeatsClient,
 }
 
 impl DiscoveryEngine {
@@ -342,7 +351,96 @@ impl DiscoveryEngine {
             store,
             lb: ListenBrainzClient::new(),
             lastfm: LastFmClient::new(),
+            reccobeats: ReccoBeatsClient::new(),
         })
+    }
+
+    pub fn reccobeats(&self) -> &ReccoBeatsClient {
+        &self.reccobeats
+    }
+
+    /// Multi-seed Spotify-ID recommendations via ReccoBeats, hydrated via a single
+    /// batch `GET /tracks` call (zero Spotify Search quota burn).
+    pub async fn recommend_from_seeds(
+        &self,
+        seed_uris_or_ids: &[String],
+        negative_uris_or_ids: &[String],
+        popularity: DiscoveryPopularity,
+        limit: usize,
+        exclude_uris: &[String],
+    ) -> Result<Vec<Track>, DiscoveryError> {
+        if limit == 0 || !self.api.auth().status().connected {
+            return Ok(Vec::new());
+        }
+        let seeds: Vec<String> = seed_uris_or_ids
+            .iter()
+            .filter_map(|s| extract_spotify_id_from_uri(s))
+            .take(5)
+            .collect();
+        if seeds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let neg_seeds: Vec<String> = negative_uris_or_ids
+            .iter()
+            .filter_map(|s| extract_spotify_id_from_uri(s))
+            .filter(|id| !seeds.contains(id))
+            .take(5)
+            .collect();
+
+        let pop_target = match popularity {
+            DiscoveryPopularity::Mainstream => Some(75),
+            DiscoveryPopularity::Balanced => None,
+            DiscoveryPopularity::DeepCuts => Some(35),
+        };
+        let recs = match self
+            .reccobeats
+            .recommend(&ReccoBeatsRecParams {
+                seeds,
+                negative_seeds: neg_seeds,
+                size: (limit * 3).clamp(12, 40),
+                popularity: pop_target,
+                ..ReccoBeatsRecParams::default()
+            })
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                log::debug!("ReccoBeats recommend_from_seeds failed: {err}");
+                return Ok(Vec::new());
+            }
+        };
+
+        let blocklist = BlocklistFilter::load(&self.store)?;
+        let excluded: HashSet<&str> = exclude_uris.iter().map(String::as_str).collect();
+        let ids_to_hydrate: Vec<String> = recs
+            .into_iter()
+            .filter(|r| !excluded.contains(r.uri.as_str()) && !excluded.contains(r.spotify_id.as_str()))
+            .filter(|r| !r.artists.iter().any(|a| blocklist.blocks_candidate(a)))
+            .map(|r| r.spotify_id)
+            .take((limit * 2).min(50))
+            .collect();
+
+        if ids_to_hydrate.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let id_refs: Vec<&str> = ids_to_hydrate.iter().map(String::as_str).collect();
+        let hydrated = self.api.tracks(&id_refs).await?;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for track in hydrated.into_iter().flatten() {
+            if out.len() >= limit {
+                break;
+            }
+            if track.uri.starts_with("spotify:track:")
+                && !excluded.contains(track.uri.as_str())
+                && !blocklist.blocks_track(&track)
+                && seen.insert(track.uri.clone())
+            {
+                out.push(track);
+            }
+        }
+        Ok(out)
     }
 
     pub fn curated_genres() -> Vec<GenreShelf> {

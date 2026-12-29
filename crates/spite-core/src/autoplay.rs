@@ -4,8 +4,12 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use spite_api::ApiError;
-use spite_discovery::{DiscoveryEngine, DiscoveryError, DiscoveryPopularity, RadioOptions, RadioSeed};
+use spite_discovery::{
+    DiscoveryEngine, DiscoveryError, DiscoveryPopularity, RadioOptions, RadioSeed,
+    extract_spotify_id_from_uri,
+};
 use spite_soloist::RepeatMode;
+use spite_store::Store;
 
 use crate::model::{
     AutoplayState, AutoplayStatus, PlaybackSnapshot, PlaybackStatus, PlaybackTarget, TrackRef,
@@ -17,6 +21,7 @@ pub(crate) const MANUAL_PLAY_DEBOUNCE: Duration = Duration::from_millis(2500);
 const BURST_COOLDOWN: Duration = Duration::from_secs(12);
 const QUOTA_COOLDOWN: Duration = Duration::from_secs(300);
 const RECENT_URI_CAP: usize = 60;
+const RECENT_SEED_CAP: usize = 5;
 const TARGET_AUTOPLAY_BUFFER: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,8 +110,18 @@ struct AutoplayInner {
     quota_limited_until: Option<Instant>,
     queued_uris: Vec<(String, Instant)>,
     recent_uris: VecDeque<String>,
+    recent_seed_ids: VecDeque<String>,
+    last_observed: Option<ObservedTrack>,
     last_seed: Option<String>,
     last_error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ObservedTrack {
+    uri: String,
+    max_pos_ms: u32,
+    duration_ms: u32,
+    completed_recorded: bool,
 }
 
 impl AutoplayInner {
@@ -128,6 +143,8 @@ impl AutoplayInner {
             quota_limited_until: None,
             queued_uris: Vec::new(),
             recent_uris: VecDeque::with_capacity(RECENT_URI_CAP),
+            recent_seed_ids: VecDeque::with_capacity(RECENT_SEED_CAP),
+            last_observed: None,
             last_seed: None,
             last_error: None,
         }
@@ -175,6 +192,19 @@ impl AutoplayInner {
             self.recent_uris.pop_front();
         }
         self.recent_uris.push_back(uri.to_owned());
+    }
+
+    fn push_session_seed(&mut self, uri: &str) {
+        let Some(id) = extract_spotify_id_from_uri(uri) else {
+            return;
+        };
+        if let Some(pos) = self.recent_seed_ids.iter().position(|s| s == &id) {
+            self.recent_seed_ids.remove(pos);
+        }
+        if self.recent_seed_ids.len() >= RECENT_SEED_CAP {
+            self.recent_seed_ids.pop_back();
+        }
+        self.recent_seed_ids.push_front(id);
     }
 }
 
@@ -285,16 +315,97 @@ impl AutoplayCoordinator {
             .collect()
     }
 
+    /// Observes playback state transitions to record implicit completion (`>= 50%`)
+    /// vs. early skip (`< 30s` on tracks `>= 60s`) feedback in SQLite and maintain
+    /// a rolling window of up to 5 recent session seed track IDs.
+    pub fn observe_playback_feedback(&self, snapshot: &PlaybackSnapshot, store: &Store) {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let cur = snapshot
+            .current_track
+            .as_ref()
+            .filter(|t| matches!(t.source, TrackSource::Spotify) && t.uri.starts_with("spotify:track:"));
+        let pos_ms = snapshot
+            .position
+            .projected_now(snapshot.status == PlaybackStatus::Playing);
+
+        let mut skipped_uri: Option<String> = None;
+        let mut completed_uri: Option<String> = None;
+
+        {
+            let mut inner = self.inner.lock();
+            match cur {
+                Some(track) => {
+                    let same_track = inner
+                        .last_observed
+                        .as_ref()
+                        .is_some_and(|obs| obs.uri == track.uri);
+                    if !same_track {
+                        if let Some(prev) = inner.last_observed.take()
+                            && !prev.completed_recorded
+                            && prev.duration_ms >= 60_000
+                            && prev.max_pos_ms > 2_000
+                            && prev.max_pos_ms < 30_000
+                        {
+                            skipped_uri = Some(prev.uri);
+                        }
+                        inner.last_observed = Some(ObservedTrack {
+                            uri: track.uri.clone(),
+                            max_pos_ms: pos_ms,
+                            duration_ms: track.duration_ms,
+                            completed_recorded: false,
+                        });
+                    } else if let Some(obs) = inner.last_observed.as_mut() {
+                        obs.max_pos_ms = obs.max_pos_ms.max(pos_ms);
+                        if obs.duration_ms == 0 {
+                            obs.duration_ms = track.duration_ms;
+                        }
+                        if !obs.completed_recorded
+                            && obs.duration_ms >= 30_000
+                            && u64::from(obs.max_pos_ms) * 2 >= u64::from(obs.duration_ms)
+                        {
+                            obs.completed_recorded = true;
+                            let uri = obs.uri.clone();
+                            inner.push_session_seed(&uri);
+                            completed_uri = Some(uri);
+                        }
+                    }
+                }
+                None => {
+                    if let Some(prev) = inner.last_observed.take()
+                        && !prev.completed_recorded
+                        && prev.duration_ms >= 60_000
+                        && prev.max_pos_ms > 2_000
+                        && prev.max_pos_ms < 30_000
+                    {
+                        skipped_uri = Some(prev.uri);
+                    }
+                }
+            }
+        }
+
+        if let Some(uri) = skipped_uri {
+            let _ = store.record_track_skip(&uri, now_secs);
+        }
+        if let Some(uri) = completed_uri {
+            let _ = store.record_track_completion(&uri, now_secs);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn maybe_refill(
         &self,
         discovery: &Arc<DiscoveryEngine>,
         playback: &Arc<PlaybackController>,
+        store: &Arc<Store>,
         snapshot: &PlaybackSnapshot,
         upcoming: &[TrackRef],
         connected: bool,
         popularity: DiscoveryPopularity,
         lastfm_api_key: Option<String>,
+        reccobeats_enabled: bool,
         on_state_change: impl Fn(),
     ) -> bool {
         let seed_track = match snapshot.current_track.as_ref() {
@@ -311,7 +422,7 @@ impl AutoplayCoordinator {
             }
         };
 
-        let (exclude_uris, needed) = {
+        let (exclude_uris, session_seeds, needed) = {
             let mut inner = self.inner.lock();
             let now = Instant::now();
             let quota_paused = inner
@@ -370,8 +481,21 @@ impl AutoplayCoordinator {
                 push_ex(u);
             }
 
+            let mut seeds = Vec::with_capacity(RECENT_SEED_CAP);
+            if let Some(cur_id) = extract_spotify_id_from_uri(&seed_track.uri) {
+                seeds.push(cur_id);
+            }
+            for sid in &inner.recent_seed_ids {
+                if seeds.len() >= RECENT_SEED_CAP {
+                    break;
+                }
+                if !seeds.contains(sid) {
+                    seeds.push(sid.clone());
+                }
+            }
+
             let target_count = TARGET_AUTOPLAY_BUFFER.saturating_sub(upcoming.len()).max(1);
-            (excludes, target_count)
+            (excludes, seeds, target_count)
         };
 
         let _guard = InFlightGuard { inner: &self.inner };
@@ -389,40 +513,91 @@ impl AutoplayCoordinator {
         };
         let seed_label = seed.label();
 
-        let mix = match discovery
-            .build_radio(RadioOptions {
-                seed,
-                popularity,
-                limit: needed.max(TARGET_AUTOPLAY_BUFFER),
-                exclude_uris,
-                lastfm_api_key,
-                max_spotify_searches: 8,
-                allow_network_resolve: true,
-                include_seed_track: false,
-            })
-            .await
-        {
-            Ok(m) => m,
-            Err(DiscoveryError::Spotify(
-                ApiError::QuotaExceeded { .. } | ApiError::RateLimited { .. },
-            )) => {
-                let mut inner = self.inner.lock();
-                inner.quota_limited_until = Some(Instant::now() + QUOTA_COOLDOWN);
-                inner.status = AutoplayStatus::QuotaLimited;
-                inner.last_error = Some("Spotify quota exceeded — Autoplay paused.".to_owned());
-                return false;
+        let mut candidate_tracks = Vec::new();
+        let mut hit_quota = false;
+
+        if reccobeats_enabled && !session_seeds.is_empty() {
+            let mut negative_seeds = store.recent_skipped_uris(5).unwrap_or_default();
+            if let Ok(bl) = store.list_blocklist() {
+                for entry in bl {
+                    if entry.kind == "track" && negative_seeds.len() < 5 {
+                        negative_seeds.push(entry.target_key);
+                    }
+                }
             }
-            Err(err) => {
-                let mut inner = self.inner.lock();
-                inner.last_error = Some(err.to_string());
-                return false;
+            match discovery
+                .recommend_from_seeds(
+                    &session_seeds,
+                    &negative_seeds,
+                    popularity,
+                    needed.max(TARGET_AUTOPLAY_BUFFER),
+                    &exclude_uris,
+                )
+                .await
+            {
+                Ok(tracks) => candidate_tracks = tracks,
+                Err(DiscoveryError::Spotify(
+                    ApiError::QuotaExceeded { .. } | ApiError::RateLimited { .. },
+                )) => {
+                    let mut inner = self.inner.lock();
+                    inner.quota_limited_until = Some(Instant::now() + QUOTA_COOLDOWN);
+                    inner.status = AutoplayStatus::QuotaLimited;
+                    inner.last_error = Some("Spotify quota exceeded — Autoplay paused.".to_owned());
+                    return false;
+                }
+                Err(err) => {
+                    log::debug!("ReccoBeats autoplay fallback to radio: {err}");
+                }
             }
-        };
+        }
+
+        if candidate_tracks.len() < needed {
+            let mut fallback_excludes = exclude_uris;
+            for t in &candidate_tracks {
+                fallback_excludes.push(t.uri.clone());
+            }
+            match discovery
+                .build_radio(RadioOptions {
+                    seed,
+                    popularity,
+                    limit: needed.max(TARGET_AUTOPLAY_BUFFER),
+                    exclude_uris: fallback_excludes,
+                    lastfm_api_key,
+                    max_spotify_searches: 8,
+                    allow_network_resolve: true,
+                    include_seed_track: false,
+                })
+                .await
+            {
+                Ok(m) => {
+                    hit_quota |= m.quota_limited;
+                    for t in m.tracks {
+                        if !candidate_tracks.iter().any(|existing| existing.uri == t.uri) {
+                            candidate_tracks.push(t);
+                        }
+                    }
+                }
+                Err(DiscoveryError::Spotify(
+                    ApiError::QuotaExceeded { .. } | ApiError::RateLimited { .. },
+                )) if candidate_tracks.is_empty() => {
+                    let mut inner = self.inner.lock();
+                    inner.quota_limited_until = Some(Instant::now() + QUOTA_COOLDOWN);
+                    inner.status = AutoplayStatus::QuotaLimited;
+                    inner.last_error = Some("Spotify quota exceeded — Autoplay paused.".to_owned());
+                    return false;
+                }
+                Err(err) if candidate_tracks.is_empty() => {
+                    let mut inner = self.inner.lock();
+                    inner.last_error = Some(err.to_string());
+                    return false;
+                }
+                Err(_) => {}
+            }
+        }
 
         let mut added_count = 0_usize;
-        let mut hit_quota = mix.quota_limited;
 
-        for track in mix.tracks.into_iter().take(needed) {
+        for track in candidate_tracks.into_iter().take(needed) {
             {
                 let inner = self.inner.lock();
                 if !inner.enabled || inner.sleep_suppressed || inner.jam_suppressed {
@@ -655,5 +830,53 @@ mod tests {
 
         let s = coord.set_suppressed(false);
         assert_eq!(s.status, AutoplayStatus::Idle);
+    }
+
+    #[test]
+    fn observe_playback_feedback_records_skips_completions_and_session_seeds() {
+        let store = Store::open_in_memory().unwrap();
+        let coord = AutoplayCoordinator::new(true);
+
+        let track_a = TrackRef {
+            uri: "spotify:track:4uLU6hMCjMI75M1A2tKUQC".to_owned(),
+            name: "Track A".to_owned(),
+            duration_ms: 200_000,
+            source: TrackSource::Spotify,
+            ..TrackRef::default()
+        };
+        let track_b = TrackRef {
+            uri: "spotify:track:0VjIjW4GlUZAMYd2vXMi3b".to_owned(),
+            name: "Track B".to_owned(),
+            duration_ms: 200_000,
+            source: TrackSource::Spotify,
+            ..TrackRef::default()
+        };
+
+        let mut snap = PlaybackSnapshot {
+            status: PlaybackStatus::Playing,
+            current_track: Some(track_a.clone()),
+            ..PlaybackSnapshot::default()
+        };
+        snap.position.position_ms = 10_000;
+        coord.observe_playback_feedback(&snap, &store);
+
+        // Switch away after 10s -> counts as an early skip for Track A.
+        snap.current_track = Some(track_b.clone());
+        snap.position.position_ms = 5_000;
+        coord.observe_playback_feedback(&snap, &store);
+
+        // Advance Track B past 50% -> counts as a completed play & session seed.
+        snap.position.position_ms = 120_000;
+        coord.observe_playback_feedback(&snap, &store);
+
+        let fb = store.list_track_feedback().unwrap();
+        assert_eq!(fb[&track_a.uri].skip_count, 1);
+        assert_eq!(fb[&track_a.uri].completed_plays, 0);
+        assert_eq!(fb[&track_b.uri].completed_plays, 1);
+        assert_eq!(fb[&track_b.uri].skip_count, 0);
+        assert_eq!(
+            coord.inner.lock().recent_seed_ids.front().map(String::as_str),
+            Some("0VjIjW4GlUZAMYd2vXMi3b")
+        );
     }
 }

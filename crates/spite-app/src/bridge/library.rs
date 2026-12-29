@@ -457,6 +457,99 @@ pub(super) async fn handle(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
+        UiRequest::LoadListeningStats(range) => match engine.listening_stats(range) {
+            Ok(stats) => {
+                let _ = tx.send(UiResponse::ListeningStatsLoaded {
+                    range,
+                    stats: Box::new(stats),
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::LoadSmartPlaylists => match engine.list_smart_playlists() {
+            Ok(list) => {
+                let _ = tx.send(UiResponse::SmartPlaylistsLoaded(list));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::SaveSmartPlaylist(spec) => match engine.save_smart_playlist(spec) {
+            Ok(saved) => {
+                if let Ok(all) = engine.list_smart_playlists() {
+                    let _ = tx.send(UiResponse::SmartPlaylistsLoaded(all));
+                }
+                let _ = tx.send(UiResponse::Toast(format!(
+                    "Saved smart playlist \"{}\".",
+                    saved.name
+                )));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::DeleteSmartPlaylist(id) => match engine.delete_smart_playlist(&id) {
+            Ok(()) => {
+                if let Ok(all) = engine.list_smart_playlists() {
+                    let _ = tx.send(UiResponse::SmartPlaylistsLoaded(all));
+                }
+                let _ = tx.send(UiResponse::Toast("Deleted smart playlist.".to_owned()));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::EvaluateSmartPlaylist {
+            spec,
+            extra_candidates,
+        } => match engine.evaluate_smart_playlist_with_candidates(&spec, &extra_candidates) {
+            Ok(tracks) => {
+                let _ = tx.send(UiResponse::SmartPlaylistEvaluated {
+                    id: spec.id,
+                    tracks,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::ExportPlaylistFile {
+            name,
+            format,
+            tracks,
+        } => {
+            let (ext, content) = match format.to_ascii_lowercase().as_str() {
+                "m3u8" | "m3u" => ("m3u8", spite_core::export_playlist_m3u8(&name, &tracks)),
+                "xspf" => ("xspf", spite_core::export_playlist_xspf(&name, &tracks)),
+                _ => ("csv", spite_core::export_playlist_csv(&tracks)),
+            };
+            let slug: String = name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                .collect::<String>()
+                .trim_matches('-')
+                .to_owned();
+            let slug = if slug.is_empty() { "playlist".to_owned() } else { slug };
+            let dir = std::env::var_os("USERPROFILE")
+                .map(|p| std::path::PathBuf::from(p).join("Downloads"))
+                .unwrap_or_else(std::env::temp_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let out_path = dir.join(format!("spitefy-{slug}.{ext}"));
+            match std::fs::write(&out_path, content) {
+                Ok(()) => {
+                    let _ = tx.send(UiResponse::Toast(format!(
+                        "Exported {} tracks to {}",
+                        tracks.len(),
+                        out_path.display()
+                    )));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Export failed: {err}")));
+                }
+            }
+        }
         other => return Some(other),
     }
     None

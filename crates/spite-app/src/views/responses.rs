@@ -425,6 +425,21 @@ impl SpiteApp {
                 }
                 self.state.update_state = st;
             }
+            UiResponse::ListeningStatsLoaded { range, stats } => {
+                if range == self.state.stats_range {
+                    self.state.listening_stats = Some(*stats);
+                    self.state.loading_stats = false;
+                }
+            }
+            UiResponse::SmartPlaylistsLoaded(list) => {
+                self.state.smart_playlists = list;
+                self.state.smart_playlists_loaded = true;
+            }
+            UiResponse::SmartPlaylistEvaluated { id, tracks } => {
+                if self.state.active_smart_playlist_id.as_deref() == Some(id.as_str()) {
+                    self.state.active_smart_tracks = tracks;
+                }
+            }
             UiResponse::Toast(msg) => self.state.set_toast(msg),
             UiResponse::Error(err) => {
                 self.state.loading_home = false;
@@ -440,6 +455,7 @@ impl SpiteApp {
                 self.state.loading_queue = false;
                 self.state.loading_history = false;
                 self.state.loading_more = false;
+                self.state.loading_stats = false;
                 self.state.set_error(err);
             }
             _ => {}

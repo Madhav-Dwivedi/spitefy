@@ -82,6 +82,16 @@ pub struct PlaylistFolder {
     pub playlist_ids: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartPlaylistRow {
+    pub id: String,
+    pub name: String,
+    pub rules_json: String,
+    pub sort_by: String,
+    pub limit_count: Option<i64>,
+    pub updated_at: i64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreStats {
     pub api_cache_rows: u64,
@@ -953,6 +963,63 @@ impl Store {
         }
         tx.commit()?;
         Ok(count)
+    }
+
+    // -----------------------------------------------------------------------
+    // Smart playlists
+    // -----------------------------------------------------------------------
+
+    pub fn list_smart_playlists(&self) -> Result<Vec<SmartPlaylistRow>, StoreError> {
+        let guard = self.conn.lock();
+        let mut stmt = guard.prepare(
+            "SELECT id, name, rules_json, sort_by, limit_count, updated_at
+             FROM smart_playlists
+             ORDER BY updated_at DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SmartPlaylistRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                rules_json: r.get(2)?,
+                sort_by: r.get(3)?,
+                limit_count: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_smart_playlist(
+        &self,
+        id: &str,
+        name: &str,
+        rules_json: &str,
+        sort_by: &str,
+        limit_count: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let guard = self.conn.lock();
+        guard.execute(
+            "INSERT INTO smart_playlists (id, name, rules_json, sort_by, limit_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 rules_json = excluded.rules_json,
+                 sort_by = excluded.sort_by,
+                 limit_count = excluded.limit_count,
+                 updated_at = excluded.updated_at",
+            params![id, name, rules_json, sort_by, limit_count, now_epoch_secs()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_smart_playlist(&self, id: &str) -> Result<(), StoreError> {
+        let guard = self.conn.lock();
+        guard.execute("DELETE FROM smart_playlists WHERE id = ?1", params![id])?;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------

@@ -159,6 +159,7 @@ fn draw_primary_nav(
         (Route::Home, icon::HOUSE, "Home"),
         (Route::Discover, icon::COMPASS, "Discover"),
         (Route::Library, icon::LIBRARY, "Library"),
+        (Route::Stats, icon::SPARKLES, "Stats"),
         (Route::Search, icon::SEARCH, "Search"),
     ];
     for (route, glyph, label) in navs {
@@ -167,6 +168,7 @@ fn draw_primary_nav(
             (Route::Home, Route::Home)
                 | (Route::Discover, Route::Discover)
                 | (Route::Library, Route::Library)
+                | (Route::Stats, Route::Stats)
                 | (Route::Search, Route::Search)
         );
         if nav_item(ui, &route, glyph, label, selected, collapsed, accent).clicked() {
@@ -183,9 +185,18 @@ fn draw_primary_nav(
                         fresh_days: state.fresh_days,
                     });
                 }
-                Route::Library if !state.library_loaded => {
-                    state.loading_library = true;
-                    reqs.push(UiRequest::LoadLibrary);
+                Route::Library => {
+                    if !state.library_loaded {
+                        state.loading_library = true;
+                        reqs.push(UiRequest::LoadLibrary);
+                    }
+                    if !state.smart_playlists_loaded {
+                        reqs.push(UiRequest::LoadSmartPlaylists);
+                    }
+                }
+                Route::Stats => {
+                    state.loading_stats = true;
+                    reqs.push(UiRequest::LoadListeningStats(state.stats_range));
                 }
                 Route::Search => {
                     state.focus_search_box = true;

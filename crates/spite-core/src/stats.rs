@@ -63,6 +63,9 @@ pub struct ListeningStats {
     pub top_artists: Vec<(String, u64)>,
     pub top_albums: Vec<(String, u64)>,
     pub hourly_counts: [u32; 24],
+    /// Mon=0..Sun=6 by UTC hour 0..23.
+    #[serde(default)]
+    pub weekday_hour_counts: [[u32; 24]; 7],
 }
 
 pub fn compute_listening_stats(records: &[HistoryRecord], top_limit: usize) -> ListeningStats {
@@ -83,8 +86,14 @@ pub fn compute_listening_stats(records: &[HistoryRecord], top_limit: usize) -> L
             TrackSource::Spotify => stats.spotify_plays += 1,
         }
         let hour = ((rec.played_at.rem_euclid(86_400)) / 3600) as usize;
+        // 1970-01-01 was Thursday (index 3 in Mon=0..Sun=6).
+        let weekday = ((rec.played_at.div_euclid(86_400) + 3).rem_euclid(7)) as usize;
         if hour < 24 {
             stats.hourly_counts[hour] = stats.hourly_counts[hour].saturating_add(1);
+            if weekday < 7 {
+                stats.weekday_hour_counts[weekday][hour] =
+                    stats.weekday_hour_counts[weekday][hour].saturating_add(1);
+            }
         }
 
         if !track.uri.is_empty() {
@@ -187,5 +196,8 @@ mod tests {
         assert_eq!(stats.top_tracks[0].1, 2);
         assert_eq!(stats.hourly_counts[14], 2);
         assert_eq!(stats.hourly_counts[22], 1);
+        // Day 0 (1970-01-01) is Thursday = index 3.
+        assert_eq!(stats.weekday_hour_counts[3][14], 2);
+        assert_eq!(stats.weekday_hour_counts[3][22], 1);
     }
 }

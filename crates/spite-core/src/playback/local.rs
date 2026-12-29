@@ -17,6 +17,7 @@ impl PlaybackController {
         *self.local_queue.lock() = (Vec::new(), 0);
         *self.resume_soloist_after_local.lock() = false;
         *self.local_list_bridge.lock() = None;
+        *self.gapless_queued.lock() = None;
         if was_local {
             let _ = self.local_backend.stop().await;
             // Release the target, otherwise Spotify updates would still be ignored.
@@ -81,6 +82,7 @@ impl PlaybackController {
     ) -> Result<(), PlaybackError> {
         // Keep the volume the user already hears; a remote speaker's level must not carry over.
         let volume = self.own_volume();
+        *self.gapless_queued.lock() = None;
         let _ = self.local_backend.set_volume(volume).await;
         self.local_backend
             .play_local(&track.uri)
@@ -333,6 +335,46 @@ impl PlaybackController {
             return;
         }
 
+        // 1. Detect seamless gapless promotion: `rodio::Player` switched to the pre-queued track.
+        if let Some(ref active_path) = st.path {
+            let promoted = {
+                let mut gq = self.gapless_queued.lock();
+                if let Some((ref tr, _, _)) = *gq
+                    && path_from_local_uri(&tr.uri).as_deref() == Some(active_path.as_path())
+                {
+                    gq.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((next_track, from_vq, next_idx)) = promoted {
+                if from_vq {
+                    let _ = self.virtual_queue.lock().pop_next();
+                } else if let Some(idx) = next_idx {
+                    let mut lq = self.local_queue.lock();
+                    if idx < lq.0.len() {
+                        lq.1 = idx;
+                    }
+                }
+                self.record_local_play(&next_track);
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                self.snapshot_tx.send_modify(|cur| {
+                    cur.current_track = Some(next_track);
+                    cur.status = PlaybackStatus::Playing;
+                    cur.position = SoloistPosition {
+                        position_ms: st.position_ms,
+                        timestamp_ms: now_ms,
+                        speed: 1.0,
+                    };
+                });
+                self.rebuild_local_queue_snapshot();
+                return;
+            }
+        }
+
         if st.finished_generation > 0
             && st.finished_generation == st.generation
             && st.status == LocalPlaybackStatus::Idle
@@ -391,6 +433,78 @@ impl PlaybackController {
                 false
             }
         });
+
+        // 2. When playing a local track near its end, pre-queue the next local track for
+        //    true gapless transition (or trigger early overlap when crossfade > 0).
+        if st.status == LocalPlaybackStatus::Playing {
+            let duration_ms = self
+                .snapshot_tx
+                .borrow()
+                .current_track
+                .as_ref()
+                .map_or(0, |t| t.duration_ms);
+            if duration_ms > 5_000 {
+                let remaining_ms = duration_ms.saturating_sub(st.position_ms);
+                let xfade_secs = self.local_crossfade_secs.load(std::sync::atomic::Ordering::Relaxed);
+                let gapless_on = self.local_gapless_enabled.load(std::sync::atomic::Ordering::Relaxed);
+                let repeat = *self.local_repeat.lock();
+                if xfade_secs > 0 && repeat != RepeatMode::Track {
+                    let lead_ms = u32::from(xfade_secs).saturating_mul(1_000);
+                    if remaining_ms <= lead_ms && remaining_ms > 200 {
+                        let should_xfade = {
+                            let mut handled = self.local_generation_handled.lock();
+                            if *handled < st.generation {
+                                *handled = st.generation;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_xfade {
+                            let _cmd = self.cmd_lock.lock().await;
+                            if matches!(self.snapshot_tx.borrow().target, PlaybackTarget::Local) {
+                                self.advance_after_finish().await;
+                            }
+                        }
+                    }
+                } else if gapless_on
+                    && remaining_ms <= 5_000
+                    && remaining_ms > 100
+                    && self.gapless_queued.lock().is_none()
+                    && repeat != RepeatMode::Track
+                {
+                    let candidate = self.peek_next_local_for_gapless();
+                    if let Some((next_track, from_vq, next_idx)) = candidate
+                        && self.local_backend.queue_next_gapless(&next_track.uri).await.is_ok()
+                    {
+                        *self.gapless_queued.lock() = Some((next_track, from_vq, next_idx));
+                    }
+                }
+            }
+        }
+    }
+
+    fn peek_next_local_for_gapless(&self) -> Option<(TrackRef, bool, Option<usize>)> {
+        if let Some(head) = self.virtual_queue.lock().items().into_iter().next() {
+            return is_local_uri(&head.uri).then_some((head, true, None));
+        }
+        if *self.local_shuffle.lock() {
+            return None;
+        }
+        let (tracks, idx) = self.local_queue.lock().clone();
+        if tracks.is_empty() {
+            return None;
+        }
+        let repeat = *self.local_repeat.lock();
+        let next_idx = if idx + 1 < tracks.len() {
+            idx + 1
+        } else if repeat == RepeatMode::Context {
+            0
+        } else {
+            return None;
+        };
+        let next = tracks[next_idx].clone();
+        is_local_uri(&next.uri).then_some((next, false, Some(next_idx)))
     }
 }
 

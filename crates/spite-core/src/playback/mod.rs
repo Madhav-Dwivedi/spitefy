@@ -10,7 +10,7 @@ mod tests;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -54,6 +54,11 @@ pub trait LocalPlaybackBackend: Send + Sync {
     fn stop(&self) -> BoxFuture<'_, Result<(), String>>;
     fn set_eq_config(&self, _cfg: spite_audio::EqConfig) {}
     fn set_output_device(&self, _name: Option<String>) {}
+    fn queue_next_gapless(&self, _uri_or_path: &str) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Err("gapless queue not supported by backend".to_owned()) })
+    }
+    fn clear_queued_next(&self) {}
+    fn set_crossfade_secs(&self, _secs: u8) {}
     fn subscribe_state(&self) -> Option<watch::Receiver<LocalAudioState>> {
         None
     }
@@ -124,6 +129,20 @@ impl LocalPlaybackBackend for CoreLocalAudioBackend {
         }
     }
 
+    fn queue_next_gapless(&self, uri_or_path: &str) -> BoxFuture<'_, Result<(), String>> {
+        let engine = Arc::clone(&self.engine);
+        let uri = uri_or_path.to_owned();
+        Box::pin(async move { engine.queue_next_gapless(&uri).await })
+    }
+
+    fn clear_queued_next(&self) {
+        self.engine.clear_queued_next();
+    }
+
+    fn set_crossfade_secs(&self, secs: u8) {
+        self.engine.set_crossfade_secs(secs);
+    }
+
     fn subscribe_state(&self) -> Option<watch::Receiver<LocalAudioState>> {
         Some(self.engine.subscribe())
     }
@@ -190,6 +209,10 @@ pub struct PlaybackController {
     local_started_at: Mutex<Option<Instant>>,
     /// Volume of spitefy's own output (Soloist and local files, not remote speakers).
     own_volume: AtomicU8,
+    local_gapless_enabled: AtomicBool,
+    local_crossfade_secs: AtomicU8,
+    /// Pre-queued next local track for sample-accurate gapless promotion: `(track, from_virtual_queue, next_list_idx)`.
+    gapless_queued: Mutex<Option<(TrackRef, bool, Option<usize>)>>,
     cmd_lock: AsyncMutex<()>,
 }
 
@@ -228,8 +251,29 @@ impl PlaybackController {
             local_list_bridge: Mutex::new(None),
             local_started_at: Mutex::new(None),
             own_volume: AtomicU8::new(85),
+            local_gapless_enabled: AtomicBool::new(true),
+            local_crossfade_secs: AtomicU8::new(0),
+            gapless_queued: Mutex::new(None),
             cmd_lock: AsyncMutex::new(()),
         })
+    }
+
+    pub fn set_local_gapless(&self, enabled: bool) {
+        self.local_gapless_enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            *self.gapless_queued.lock() = None;
+            self.local_backend.clear_queued_next();
+        }
+    }
+
+    pub fn set_local_crossfade_secs(&self, secs: u8) {
+        let clamped = secs.min(12);
+        self.local_crossfade_secs.store(clamped, Ordering::Relaxed);
+        self.local_backend.set_crossfade_secs(clamped);
+        if clamped > 0 {
+            *self.gapless_queued.lock() = None;
+            self.local_backend.clear_queued_next();
+        }
     }
 
     pub fn local_audio_subscribe(&self) -> Option<watch::Receiver<LocalAudioState>> {

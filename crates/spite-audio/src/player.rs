@@ -66,6 +66,8 @@ enum AudioCmd {
         uri_or_path: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    ClearQueuedNext,
+    SetCrossfadeSecs(u8),
     Pause(oneshot::Sender<Result<(), String>>),
     Resume(oneshot::Sender<Result<(), String>>),
     Seek {
@@ -128,6 +130,14 @@ impl LocalAudioEngine {
             .map_err(|_| "local audio worker stopped".to_owned())?;
         rx.await
             .map_err(|_| "local audio reply dropped".to_owned())?
+    }
+
+    pub fn clear_queued_next(&self) {
+        let _ = self.cmd_tx.send(AudioCmd::ClearQueuedNext);
+    }
+
+    pub fn set_crossfade_secs(&self, secs: u8) {
+        let _ = self.cmd_tx.send(AudioCmd::SetCrossfadeSecs(secs.min(12)));
     }
 
     pub fn subscribe(&self) -> watch::Receiver<LocalAudioState> {
@@ -287,14 +297,21 @@ fn audio_thread(
 ) {
     let mut sink: Option<MixerDeviceSink> = None;
     let mut player: Option<Player> = None;
+    let mut fading_out: Option<(Player, std::time::Instant, Duration, f32)> = None;
+    let mut fading_in: Option<(std::time::Instant, Duration)> = None;
+    let mut queued_next: Option<PathBuf> = None;
+    let mut gapless_offset_ms: u32 = 0;
+    let mut crossfade_secs: u8 = 0;
     let mut state = LocalAudioState::default();
     let mut volume: u8 = 85;
     let mut device: Option<String> = None;
     let device_lost = Arc::new(AtomicBool::new(false));
 
     loop {
-        let timeout = if player.is_some() && state.status == LocalPlaybackStatus::Playing {
-            Duration::from_millis(200)
+        let timeout = if fading_out.is_some() || fading_in.is_some() {
+            Duration::from_millis(40)
+        } else if player.is_some() && state.status == LocalPlaybackStatus::Playing {
+            Duration::from_millis(120)
         } else {
             Duration::from_secs(2)
         };
@@ -321,10 +338,22 @@ fn audio_thread(
                         reopen = sink.is_some();
                     }
                 }
+                AudioCmd::SetCrossfadeSecs(secs) => {
+                    crossfade_secs = secs.min(12);
+                }
+                AudioCmd::ClearQueuedNext => {
+                    queued_next = None;
+                }
                 AudioCmd::Stop => {
                     if let Some(p) = player.take() {
                         p.stop();
                     }
+                    if let Some((old, _, _, _)) = fading_out.take() {
+                        old.stop();
+                    }
+                    fading_in = None;
+                    queued_next = None;
+                    gapless_offset_ms = 0;
                     state.status = LocalPlaybackStatus::Idle;
                     state.position_ms = 0;
                     state.path = None;
@@ -368,10 +397,17 @@ fn audio_thread(
                         let Some(ref active_player) = player else {
                             return Err("no active local player for gapless queue".to_owned());
                         };
+                        if queued_next.is_some() {
+                            return Ok(());
+                        }
                         let path = path_from_local_uri(&uri_or_path)
                             .ok_or_else(|| format!("invalid local audio URI: {uri_or_path}"))?;
+                        if !path.is_file() {
+                            return Err(format!("local file not found: {}", path.display()));
+                        }
                         let source = open_source(&path, &dsp)?;
                         active_player.append(source);
+                        queued_next = Some(path);
                         Ok(())
                     })();
                     let _ = reply.send(res);
@@ -382,13 +418,34 @@ fn audio_thread(
                     reply,
                 } => {
                     volume = play_vol.min(100);
-                    if let Some(old) = player.take() {
-                        old.stop();
+                    if let Some((old_fade, _, _, _)) = fading_out.take() {
+                        old_fade.stop();
                     }
+                    fading_in = None;
+                    queued_next = None;
+                    gapless_offset_ms = 0;
+
+                    let prev_playing = state.status == LocalPlaybackStatus::Playing;
+                    let prev_player = player.take();
                     if reopen {
+                        if let Some(old) = prev_player {
+                            old.stop();
+                        }
                         sink = None;
                         reopen = false;
+                    } else if crossfade_secs > 0 && prev_playing {
+                        if let Some(old) = prev_player {
+                            fading_out = Some((
+                                old,
+                                std::time::Instant::now(),
+                                Duration::from_secs(u64::from(crossfade_secs)),
+                                f32::from(volume) / 100.0,
+                            ));
+                        }
+                    } else if let Some(old) = prev_player {
+                        old.stop();
                     }
+
                     let res = (|| -> Result<(), String> {
                         let path = path_from_local_uri(&uri_or_path)
                             .ok_or_else(|| format!("invalid local audio URI: {uri_or_path}"))?;
@@ -404,7 +461,15 @@ fn audio_thread(
                                 .expect("sink initialized above")
                                 .mixer(),
                         );
-                        new_player.set_volume(f32::from(volume) / 100.0);
+                        if fading_out.is_some() && crossfade_secs > 0 {
+                            new_player.set_volume(0.0);
+                            fading_in = Some((
+                                std::time::Instant::now(),
+                                Duration::from_secs(u64::from(crossfade_secs)),
+                            ));
+                        } else {
+                            new_player.set_volume(f32::from(volume) / 100.0);
+                        }
                         new_player.append(source);
                         new_player.play();
 
@@ -417,6 +482,10 @@ fn audio_thread(
                         Ok(())
                     })();
                     if res.is_err() {
+                        if let Some((old_fade, _, _, _)) = fading_out.take() {
+                            old_fade.stop();
+                        }
+                        fading_in = None;
                         // The previous track is already stopped, so do not keep reporting it.
                         state.status = LocalPlaybackStatus::Idle;
                         state.path = None;
@@ -457,20 +526,55 @@ fn audio_thread(
             }
         }
 
-        // Poll progress & completion while a local track is loaded.
+        // Step crossfade ramps if active.
+        if let Some((ref old_p, started, dur, start_vol)) = fading_out {
+            let frac = (started.elapsed().as_secs_f32() / dur.as_secs_f32().max(0.05)).clamp(0.0, 1.0);
+            if frac >= 1.0 || old_p.empty() {
+                if let Some((done_p, _, _, _)) = fading_out.take() {
+                    done_p.stop();
+                }
+            } else {
+                old_p.set_volume(start_vol * (1.0 - frac));
+            }
+        }
+        if let Some((started, dur)) = fading_in {
+            let frac = (started.elapsed().as_secs_f32() / dur.as_secs_f32().max(0.05)).clamp(0.0, 1.0);
+            let target_vol = f32::from(volume) / 100.0;
+            if let Some(ref p) = player {
+                p.set_volume(target_vol * frac);
+            }
+            if frac >= 1.0 {
+                fading_in = None;
+            }
+        }
+
+        // Poll progress, gapless promotion & completion while a local track is loaded.
         if let Some(ref p) = player {
-            let pos_ms = p.get_pos().as_millis().min(u128::from(u32::MAX)) as u32;
-            if p.empty() && state.status == LocalPlaybackStatus::Playing {
-                state.status = LocalPlaybackStatus::Idle;
-                state.position_ms = pos_ms;
-                state.finished_generation = state.generation;
-                player = None;
-                let _ = state_tx.send(state.clone());
-            } else if state.status == LocalPlaybackStatus::Playing
-                && pos_ms.abs_diff(state.position_ms) >= 150
-            {
-                state.position_ms = pos_ms;
-                let _ = state_tx.send(state.clone());
+            let raw_pos_ms = p.get_pos().as_millis().min(u128::from(u32::MAX)) as u32;
+            if queued_next.is_some() && p.len() <= 1 && state.status == LocalPlaybackStatus::Playing {
+                if let Some(next_path) = queued_next.take() {
+                    gapless_offset_ms = raw_pos_ms;
+                    state.generation = state.generation.saturating_add(1);
+                    state.path = Some(next_path);
+                    state.position_ms = 0;
+                    let _ = state_tx.send(state.clone());
+                }
+            } else {
+                let pos_ms = raw_pos_ms.saturating_sub(gapless_offset_ms);
+                if p.empty() && state.status == LocalPlaybackStatus::Playing {
+                    state.status = LocalPlaybackStatus::Idle;
+                    state.position_ms = pos_ms;
+                    state.finished_generation = state.generation;
+                    player = None;
+                    queued_next = None;
+                    gapless_offset_ms = 0;
+                    let _ = state_tx.send(state.clone());
+                } else if state.status == LocalPlaybackStatus::Playing
+                    && pos_ms.abs_diff(state.position_ms) >= 150
+                {
+                    state.position_ms = pos_ms;
+                    let _ = state_tx.send(state.clone());
+                }
             }
         }
     }

@@ -168,6 +168,7 @@ impl AppEngine {
             bands_db: cfg.bands_db,
             preamp_db: cfg.preamp_db,
             replaygain_enabled: cfg.replaygain_enabled,
+            ..spite_audio::EqConfig::default()
         });
         self.save_settings(|s| s.local_eq = cfg)?;
         Ok(())

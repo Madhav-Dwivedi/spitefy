@@ -15,6 +15,52 @@ pub const EQ_BAND_FREQS_HZ: [f32; 10] = [
     32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
 ];
 
+/// Target loudness level when ReplayGain normalization is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NormalizationLevel {
+    Quiet,
+    #[default]
+    Normal,
+    Loud,
+}
+
+impl NormalizationLevel {
+    pub const ALL: [Self; 3] = [Self::Quiet, Self::Normal, Self::Loud];
+
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "quiet" | "low" => Self::Quiet,
+            "loud" | "high" => Self::Loud,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Quiet => "quiet",
+            Self::Normal => "normal",
+            Self::Loud => "loud",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quiet => "Quiet (-19 LUFS)",
+            Self::Normal => "Normal (-14 LUFS)",
+            Self::Loud => "Loud (-11 LUFS)",
+        }
+    }
+
+    pub fn offset_db(self) -> f32 {
+        match self {
+            Self::Quiet => -5.0,
+            Self::Normal => 0.0,
+            Self::Loud => 3.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EqConfig {
@@ -23,6 +69,10 @@ pub struct EqConfig {
     pub preamp_db: f32,
     /// Applies the per-track gain read from the file's ReplayGain tags.
     pub replaygain_enabled: bool,
+    /// Target loudness offset applied when `replaygain_enabled` is true.
+    pub normalization_level: NormalizationLevel,
+    /// Downmixes multi-channel audio to mono.
+    pub mono_downmix: bool,
 }
 
 impl Default for EqConfig {
@@ -38,6 +88,8 @@ impl EqConfig {
             bands_db: [0.0; 10],
             preamp_db: 0.0,
             replaygain_enabled: false,
+            normalization_level: NormalizationLevel::Normal,
+            mono_downmix: false,
         }
     }
 
@@ -47,6 +99,8 @@ impl EqConfig {
             bands_db: [5.5, 4.5, 3.0, 1.0, 0.0, 0.0, 0.5, 1.0, 1.0, 0.5],
             preamp_db: -2.0,
             replaygain_enabled: false,
+            normalization_level: NormalizationLevel::Normal,
+            mono_downmix: false,
         }
     }
 
@@ -56,6 +110,8 @@ impl EqConfig {
             bands_db: [-2.0, -1.0, 0.0, 1.5, 3.0, 3.5, 2.5, 1.0, 0.0, -1.0],
             preamp_db: -1.0,
             replaygain_enabled: false,
+            normalization_level: NormalizationLevel::Normal,
+            mono_downmix: false,
         }
     }
 
@@ -65,6 +121,8 @@ impl EqConfig {
             bands_db: [4.5, 3.5, 1.0, -1.0, -1.5, 0.5, 2.0, 3.0, 3.5, 4.0],
             preamp_db: -2.0,
             replaygain_enabled: false,
+            normalization_level: NormalizationLevel::Normal,
+            mono_downmix: false,
         }
     }
 
@@ -207,6 +265,9 @@ pub struct DspSource<S> {
     channels: usize,
     channel_idx: usize,
     sample_rate: f32,
+    mono_frame_sample: f32,
+    mono_frame_valid: bool,
+    pending_frame: Vec<f32>,
 }
 
 impl<S: Source<Item = f32>> DspSource<S> {
@@ -230,6 +291,9 @@ impl<S: Source<Item = f32>> DspSource<S> {
             channels,
             channel_idx: 0,
             sample_rate,
+            mono_frame_sample: 0.0,
+            mono_frame_valid: false,
+            pending_frame: Vec::with_capacity(channels),
         }
     }
 
@@ -244,11 +308,11 @@ impl<S: Source<Item = f32>> DspSource<S> {
     }
 }
 
-/// Linear gain from ReplayGain plus EQ preamp, or exactly 1.0 when neither applies.
+/// Linear gain from ReplayGain plus normalization level & EQ preamp, or 1.0 when unity.
 fn compute_gain(track_gain_db: f32, cfg: &EqConfig) -> f32 {
     let mut db = 0.0;
     if cfg.replaygain_enabled {
-        db += track_gain_db;
+        db += track_gain_db + cfg.normalization_level.offset_db();
     }
     if cfg.enabled {
         db += cfg.preamp_db;
@@ -271,12 +335,35 @@ impl<S: Source<Item = f32>> Iterator for DspSource<S> {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut sample = self.inner.next()?;
         let ch = self.channel_idx;
-        self.channel_idx = (self.channel_idx + 1) % self.channels;
         if ch == 0 {
             self.refresh_if_needed();
+            self.mono_frame_valid = false;
         }
+
+        let mut sample = if self.config.mono_downmix && self.channels >= 2 {
+            if ch == 0 {
+                let first = self.inner.next()?;
+                self.pending_frame.clear();
+                self.pending_frame.push(first);
+                for _ in 1..self.channels {
+                    if let Some(s) = self.inner.next() {
+                        self.pending_frame.push(s);
+                    }
+                }
+                let sum: f32 = self.pending_frame.iter().copied().sum();
+                self.mono_frame_sample = sum / (self.pending_frame.len().max(1) as f32);
+                self.mono_frame_valid = true;
+            }
+            if !self.mono_frame_valid {
+                return None;
+            }
+            self.mono_frame_sample
+        } else {
+            self.inner.next()?
+        };
+
+        self.channel_idx = (self.channel_idx + 1) % self.channels;
 
         if !self.config.enabled && self.gain == 1.0 {
             return Some(sample);
@@ -377,5 +464,39 @@ mod tests {
         assert_eq!(render(false, -6.0), 0.5);
         assert_eq!(render(true, 0.0), 0.5);
         assert!((render(true, -6.0206) - 0.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn mono_downmix_and_normalization_levels_work() {
+        let stereo = vec![0.8_f32, 0.2, -0.4, 0.4];
+        let buf = SamplesBuffer::new(
+            NonZero::new(2).unwrap(),
+            NonZero::new(44_100).unwrap(),
+            stereo,
+        );
+        let mut cfg = EqConfig::flat();
+        cfg.mono_downmix = true;
+        let out: Vec<f32> = DspSource::new(buf, Arc::new(SharedDspParams::new(cfg)), 0.0).collect();
+        assert_eq!(out.len(), 4);
+        assert!((out[0] - 0.5).abs() < 1e-5);
+        assert!((out[1] - 0.5).abs() < 1e-5);
+        assert!((out[2] - 0.0).abs() < 1e-5);
+        assert!((out[3] - 0.0).abs() < 1e-5);
+
+        let level_sample = |level: NormalizationLevel| -> f32 {
+            let b = SamplesBuffer::new(
+                NonZero::new(1).unwrap(),
+                NonZero::new(44_100).unwrap(),
+                vec![0.4_f32; 4],
+            );
+            let mut c = EqConfig::flat();
+            c.replaygain_enabled = true;
+            c.normalization_level = level;
+            DspSource::new(b, Arc::new(SharedDspParams::new(c)), 0.0)
+                .next()
+                .unwrap()
+        };
+        assert!(level_sample(NormalizationLevel::Quiet) < level_sample(NormalizationLevel::Normal));
+        assert!(level_sample(NormalizationLevel::Normal) < level_sample(NormalizationLevel::Loud));
     }
 }

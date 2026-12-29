@@ -179,6 +179,7 @@ impl AppEngine {
             bands_db: settings.local_eq.bands_db,
             preamp_db: settings.local_eq.preamp_db,
             replaygain_enabled: settings.local_eq.replaygain_enabled,
+            ..spite_audio::EqConfig::default()
         });
         playback.set_local_output_device(settings.audio_output_device_id.clone());
         playback.restore_volume(settings.volume);

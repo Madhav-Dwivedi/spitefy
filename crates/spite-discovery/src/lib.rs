@@ -7,8 +7,15 @@ pub mod engine;
 pub mod genres;
 pub mod lastfm;
 pub mod listenbrainz;
+pub mod reccobeats;
+pub mod taste;
 
 pub use genres::{GENRE_BROWSE_CARDS, GenreCardDef, find_genre_card};
+pub use reccobeats::{
+    ReccoBeatsClient, ReccoBeatsError, ReccoBeatsRecParams, ReccoBeatsTrack,
+    extract_spotify_id_from_uri, extract_spotify_track_id_from_href, is_valid_spotify_id,
+};
+pub use taste::{RecencyWindow, is_dormant_favorite, score_track_recency, skip_penalty};
 
 pub use engine::{
     ArtistRadioResult, DiscoveryEngine, DiscoveryError, DiscoveryPopularity, GenreShelf,

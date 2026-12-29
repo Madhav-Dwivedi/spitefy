@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const SCHEMA_VERSION: u32 = 7;
+const SCHEMA_VERSION: u32 = 8;
 static FOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
@@ -98,6 +98,47 @@ pub struct SmartPlaylistRow {
     pub sort_by: String,
     pub limit_count: Option<i64>,
     pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioFeaturesRow {
+    pub track_id: String,
+    pub bpm: Option<f32>,
+    pub energy: Option<f32>,
+    pub danceability: Option<f32>,
+    pub valence: Option<f32>,
+    pub acousticness: Option<f32>,
+    pub instrumentalness: Option<f32>,
+    pub speechiness: Option<f32>,
+    pub liveness: Option<f32>,
+    pub loudness: Option<f32>,
+    pub key_pc: Option<i32>,
+    pub mode: Option<i32>,
+    pub source: String,
+    pub fetched_at: i64,
+}
+
+impl AudioFeaturesRow {
+    pub fn is_not_found(&self) -> bool {
+        self.source == "not_found"
+    }
+
+    pub fn has_real_features(&self) -> bool {
+        !self.is_not_found()
+            && (self.bpm.is_some()
+                || self.energy.is_some()
+                || self.valence.is_some()
+                || self.danceability.is_some())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackFeedbackRow {
+    pub track_uri: String,
+    pub completed_plays: u32,
+    pub skip_count: u32,
+    pub last_played_at: i64,
+    pub last_skipped_at: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1124,6 +1165,217 @@ impl Store {
     }
 
     // -----------------------------------------------------------------------
+    // Audio features cache & track feedback (Discovery v2)
+    // -----------------------------------------------------------------------
+
+    pub fn get_audio_features_batch(
+        &self,
+        track_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, AudioFeaturesRow>, StoreError> {
+        let mut out = std::collections::HashMap::new();
+        if track_ids.is_empty() {
+            return Ok(out);
+        }
+        let guard = self.conn.lock();
+        let mut stmt = guard.prepare(
+            "SELECT track_id, bpm, energy, danceability, valence, acousticness,
+                    instrumentalness, speechiness, liveness, loudness, key_pc, mode,
+                    source, fetched_at
+             FROM audio_features_cache
+             WHERE track_id = ?1",
+        )?;
+        for id in track_ids {
+            if let Some(row) = stmt
+                .query_row(params![id], |r| {
+                    Ok(AudioFeaturesRow {
+                        track_id: r.get(0)?,
+                        bpm: r.get::<_, Option<f64>>(1)?.map(|v| v as f32),
+                        energy: r.get::<_, Option<f64>>(2)?.map(|v| v as f32),
+                        danceability: r.get::<_, Option<f64>>(3)?.map(|v| v as f32),
+                        valence: r.get::<_, Option<f64>>(4)?.map(|v| v as f32),
+                        acousticness: r.get::<_, Option<f64>>(5)?.map(|v| v as f32),
+                        instrumentalness: r.get::<_, Option<f64>>(6)?.map(|v| v as f32),
+                        speechiness: r.get::<_, Option<f64>>(7)?.map(|v| v as f32),
+                        liveness: r.get::<_, Option<f64>>(8)?.map(|v| v as f32),
+                        loudness: r.get::<_, Option<f64>>(9)?.map(|v| v as f32),
+                        key_pc: r.get(10)?,
+                        mode: r.get(11)?,
+                        source: r.get(12)?,
+                        fetched_at: r.get(13)?,
+                    })
+                })
+                .optional()?
+            {
+                out.insert(row.track_id.clone(), row);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_audio_features_batch(&self, rows: &[AudioFeaturesRow]) -> Result<(), StoreError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.conn.lock();
+        let tx = guard.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO audio_features_cache (
+                    track_id, bpm, energy, danceability, valence, acousticness,
+                    instrumentalness, speechiness, liveness, loudness, key_pc, mode,
+                    source, fetched_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(track_id) DO UPDATE SET
+                    bpm = excluded.bpm,
+                    energy = excluded.energy,
+                    danceability = excluded.danceability,
+                    valence = excluded.valence,
+                    acousticness = excluded.acousticness,
+                    instrumentalness = excluded.instrumentalness,
+                    speechiness = excluded.speechiness,
+                    liveness = excluded.liveness,
+                    loudness = excluded.loudness,
+                    key_pc = excluded.key_pc,
+                    mode = excluded.mode,
+                    source = excluded.source,
+                    fetched_at = excluded.fetched_at",
+            )?;
+            for row in rows {
+                stmt.execute(params![
+                    row.track_id,
+                    row.bpm.map(f64::from),
+                    row.energy.map(f64::from),
+                    row.danceability.map(f64::from),
+                    row.valence.map(f64::from),
+                    row.acousticness.map(f64::from),
+                    row.instrumentalness.map(f64::from),
+                    row.speechiness.map(f64::from),
+                    row.liveness.map(f64::from),
+                    row.loudness.map(f64::from),
+                    row.key_pc,
+                    row.mode,
+                    row.source,
+                    row.fetched_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_track_completion(&self, track_uri: &str, played_at: i64) -> Result<(), StoreError> {
+        self.upsert_track_feedback_counts(track_uri, 1, 0, played_at, 0)
+    }
+
+    pub fn record_track_skip(&self, track_uri: &str, skipped_at: i64) -> Result<(), StoreError> {
+        self.upsert_track_feedback_counts(track_uri, 0, 1, 0, skipped_at)
+    }
+
+    pub fn upsert_track_feedback_counts(
+        &self,
+        track_uri: &str,
+        add_completed: u32,
+        add_skips: u32,
+        last_played_at: i64,
+        last_skipped_at: i64,
+    ) -> Result<(), StoreError> {
+        let uri = track_uri.trim();
+        if uri.is_empty() {
+            return Ok(());
+        }
+        let guard = self.conn.lock();
+        guard.execute(
+            "INSERT INTO track_feedback (track_uri, completed_plays, skip_count, last_played_at, last_skipped_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(track_uri) DO UPDATE SET
+                 completed_plays = track_feedback.completed_plays + excluded.completed_plays,
+                 skip_count = track_feedback.skip_count + excluded.skip_count,
+                 last_played_at = MAX(track_feedback.last_played_at, excluded.last_played_at),
+                 last_skipped_at = MAX(track_feedback.last_skipped_at, excluded.last_skipped_at)",
+            params![uri, i64::from(add_completed), i64::from(add_skips), last_played_at, last_skipped_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_track_feedback(
+        &self,
+    ) -> Result<std::collections::HashMap<String, TrackFeedbackRow>, StoreError> {
+        let guard = self.conn.lock();
+        let mut stmt = guard.prepare(
+            "SELECT track_uri, completed_plays, skip_count, last_played_at, last_skipped_at
+             FROM track_feedback",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(TrackFeedbackRow {
+                    track_uri: r.get(0)?,
+                    completed_plays: r.get::<_, i64>(1)?.max(0) as u32,
+                    skip_count: r.get::<_, i64>(2)?.max(0) as u32,
+                    last_played_at: r.get(3)?,
+                    last_skipped_at: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.track_uri.clone(), row))
+            .collect())
+    }
+
+    pub fn recent_skipped_uris(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+        let guard = self.conn.lock();
+        let mut stmt = guard.prepare(
+            "SELECT track_uri
+             FROM track_feedback
+             WHERE skip_count > 0 AND last_skipped_at > 0
+             ORDER BY last_skipped_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Bulk-inserts history rows, skipping any `(uri, played_at)` already present.
+    /// Returns `(inserted_count, duplicate_count)`.
+    pub fn insert_history_batch_dedup(
+        &self,
+        rows: &[(String, String, Option<String>, i64)],
+    ) -> Result<(usize, usize), StoreError> {
+        if rows.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut guard = self.conn.lock();
+        let tx = guard.transaction()?;
+        let mut inserted = 0_usize;
+        let mut duplicates = 0_usize;
+        {
+            let mut exists_stmt = tx.prepare(
+                "SELECT 1 FROM play_history WHERE uri = ?1 AND played_at = ?2 LIMIT 1",
+            )?;
+            let mut insert_stmt = tx.prepare(
+                "INSERT INTO play_history (uri, track_json, context_uri, played_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (uri, track_json, context_uri, played_at) in rows {
+                let exists = exists_stmt
+                    .query_row(params![uri, played_at], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if exists {
+                    duplicates += 1;
+                } else {
+                    insert_stmt.execute(params![uri, track_json, context_uri, played_at])?;
+                    inserted += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((inserted, duplicates))
+    }
+
+    // -----------------------------------------------------------------------
     // Diagnostics
     // -----------------------------------------------------------------------
 
@@ -1408,6 +1660,40 @@ fn configure_and_migrate(conn: &mut Connection) -> Result<(), StoreError> {
                  size_bytes INTEGER NOT NULL,
                  track_json TEXT NOT NULL
              );",
+        )?;
+        tx.pragma_update(None, "user_version", 7_u32)?;
+        tx.commit()?;
+    }
+    if current_version < 8 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS audio_features_cache (
+                 track_id TEXT PRIMARY KEY,
+                 bpm REAL,
+                 energy REAL,
+                 danceability REAL,
+                 valence REAL,
+                 acousticness REAL,
+                 instrumentalness REAL,
+                 speechiness REAL,
+                 liveness REAL,
+                 loudness REAL,
+                 key_pc INTEGER,
+                 mode INTEGER,
+                 source TEXT NOT NULL,
+                 fetched_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS track_feedback (
+                 track_uri TEXT PRIMARY KEY,
+                 completed_plays INTEGER NOT NULL DEFAULT 0,
+                 skip_count INTEGER NOT NULL DEFAULT 0,
+                 last_played_at INTEGER NOT NULL DEFAULT 0,
+                 last_skipped_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_track_feedback_skipped
+                 ON track_feedback (last_skipped_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_play_history_uri_played
+                 ON play_history (uri, played_at);",
         )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -1699,5 +1985,60 @@ mod tests {
         assert!(store.get_api_cache("spotify:top_tracks:short_term").unwrap().is_none());
         assert!(store.get_api_cache("spite:made_for_you:v1:1").unwrap().is_none());
         assert!(store.get_api_cache("lb:fresh_releases:7").unwrap().is_some());
+    }
+
+    #[test]
+    fn audio_features_feedback_and_dedup_history_roundtrip() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+
+        let af = AudioFeaturesRow {
+            track_id: "4uLU6hMCjMI75M1A2tKUQC".to_owned(),
+            bpm: Some(113.4),
+            energy: Some(0.91),
+            danceability: Some(0.72),
+            valence: Some(0.96),
+            acousticness: Some(0.02),
+            instrumentalness: Some(0.0),
+            speechiness: Some(0.04),
+            liveness: Some(0.15),
+            loudness: Some(-6.2),
+            key_pc: Some(8),
+            mode: Some(1),
+            source: "reccobeats".to_owned(),
+            fetched_at: 1_700_000_000,
+        };
+        store
+            .upsert_audio_features_batch(std::slice::from_ref(&af))
+            .unwrap();
+        let fetched = store
+            .get_audio_features_batch(&[af.track_id.clone(), "missing".to_owned()])
+            .unwrap();
+        assert_eq!(fetched.len(), 1);
+        let got = &fetched[&af.track_id];
+        assert!(got.has_real_features());
+        assert_eq!(got.key_pc, Some(8));
+        assert!((got.bpm.unwrap() - 113.4).abs() < 0.01);
+
+        store.record_track_completion("spotify:track:a", 1000).unwrap();
+        store.record_track_completion("spotify:track:a", 2000).unwrap();
+        store.record_track_skip("spotify:track:a", 2500).unwrap();
+        store.record_track_skip("spotify:track:b", 3000).unwrap();
+
+        let fb = store.list_track_feedback().unwrap();
+        assert_eq!(fb["spotify:track:a"].completed_plays, 2);
+        assert_eq!(fb["spotify:track:a"].skip_count, 1);
+        assert_eq!(fb["spotify:track:a"].last_played_at, 2000);
+        assert_eq!(
+            store.recent_skipped_uris(5).unwrap(),
+            vec!["spotify:track:b".to_owned(), "spotify:track:a".to_owned()]
+        );
+
+        let batch = vec![
+            ("spotify:track:a".to_owned(), "{}".to_owned(), None, 500),
+            ("spotify:track:b".to_owned(), "{}".to_owned(), None, 600),
+        ];
+        assert_eq!(store.insert_history_batch_dedup(&batch).unwrap(), (2, 0));
+        assert_eq!(store.insert_history_batch_dedup(&batch).unwrap(), (0, 2));
     }
 }

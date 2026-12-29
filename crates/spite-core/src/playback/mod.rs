@@ -1,3 +1,4 @@
+mod advance;
 mod commands;
 mod local;
 pub mod queue;
@@ -6,7 +7,6 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use crate::jam::ConnectSessionMeta;
-use crate::model::{PlaybackSnapshot, PlaybackTarget, QueueSnapshot, TrackRef};
+use crate::model::{PlaybackSnapshot, PlaybackStatus, PlaybackTarget, QueueSnapshot, TrackRef};
 
 pub use queue::VirtualQueue;
 pub use routing::{RouteTarget, choose_route};
@@ -37,6 +37,11 @@ pub enum PlaybackError {
     SpotifyApi(#[from] ApiError),
 }
 
+/// True for URIs played by the local audio backend instead of Spotify.
+pub fn is_local_uri(uri: &str) -> bool {
+    uri.starts_with("local:") || (uri.contains("://") && !uri.starts_with("spotify:"))
+}
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Extension seam for Local Files audio engine (`spite-audio`).
@@ -48,6 +53,7 @@ pub trait LocalPlaybackBackend: Send + Sync {
     fn set_volume(&self, volume: u8) -> BoxFuture<'_, Result<(), String>>;
     fn stop(&self) -> BoxFuture<'_, Result<(), String>>;
     fn set_eq_config(&self, _cfg: spite_audio::EqConfig) {}
+    fn set_output_device(&self, _name: Option<String>) {}
     fn subscribe_state(&self) -> Option<watch::Receiver<LocalAudioState>> {
         None
     }
@@ -112,6 +118,12 @@ impl LocalPlaybackBackend for CoreLocalAudioBackend {
         self.engine.set_eq_config(cfg);
     }
 
+    fn set_output_device(&self, name: Option<String>) {
+        if let Err(err) = self.engine.set_output_device(name) {
+            log::warn!("could not switch local audio device: {err}");
+        }
+    }
+
     fn subscribe_state(&self) -> Option<watch::Receiver<LocalAudioState>> {
         Some(self.engine.subscribe())
     }
@@ -165,11 +177,19 @@ pub struct PlaybackController {
     context_lookahead: Mutex<(Option<String>, Vec<TrackRef>)>,
     last_local_play_at: Mutex<Option<Instant>>,
     local_queue: Mutex<(Vec<TrackRef>, usize)>,
-    local_user_queue: Mutex<VecDeque<TrackRef>>,
     local_shuffle: Mutex<bool>,
     local_repeat: Mutex<RepeatMode>,
     local_generation_handled: Mutex<u64>,
     virtual_queue: Mutex<VirtualQueue>,
+    /// The head of `virtual_queue` was already given to Soloist for this track.
+    handed_to_soloist: Mutex<bool>,
+    /// Soloist was paused so queued local files could play; continue it afterwards.
+    resume_soloist_after_local: Mutex<bool>,
+    /// Spotify track that interrupts the local list in `local_queue`; the list goes on after it.
+    local_list_bridge: Mutex<Option<String>>,
+    local_started_at: Mutex<Option<Instant>>,
+    /// Volume of spitefy's own output (Soloist and local files, not remote speakers).
+    own_volume: AtomicU8,
     cmd_lock: AsyncMutex<()>,
 }
 
@@ -199,11 +219,15 @@ impl PlaybackController {
             context_lookahead: Mutex::new((None, Vec::new())),
             last_local_play_at: Mutex::new(None),
             local_queue: Mutex::new((Vec::new(), 0)),
-            local_user_queue: Mutex::new(VecDeque::new()),
             local_shuffle: Mutex::new(false),
             local_repeat: Mutex::new(RepeatMode::Off),
             local_generation_handled: Mutex::new(0),
             virtual_queue: Mutex::new(VirtualQueue::default()),
+            handed_to_soloist: Mutex::new(false),
+            resume_soloist_after_local: Mutex::new(false),
+            local_list_bridge: Mutex::new(None),
+            local_started_at: Mutex::new(None),
+            own_volume: AtomicU8::new(85),
             cmd_lock: AsyncMutex::new(()),
         })
     }
@@ -249,6 +273,33 @@ impl PlaybackController {
 
     pub fn set_local_eq(&self, cfg: spite_audio::EqConfig) {
         self.local_backend.set_eq_config(cfg);
+    }
+
+    pub fn set_local_output_device(&self, name: Option<String>) {
+        self.local_backend.set_output_device(name);
+    }
+
+    /// Restores the saved volume before anything has played.
+    pub fn restore_volume(&self, volume: u8) {
+        self.set_own_volume(volume);
+        self.snapshot_tx.send_modify(|cur| cur.volume = volume.min(100));
+    }
+
+    pub fn own_volume(&self) -> u8 {
+        self.own_volume.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_own_volume(&self, volume: u8) {
+        let volume = volume.min(100);
+        self.own_volume.store(volume, Ordering::Relaxed);
+        self.soloist.set_initial_volume(volume);
+    }
+
+    /// True while a local file is loaded, whether playing or paused. Spotify state
+    /// must not overwrite the snapshot during that time.
+    pub fn is_local_session(&self) -> bool {
+        let snap = self.snapshot_tx.borrow();
+        matches!(snap.target, PlaybackTarget::Local) && snap.status != PlaybackStatus::Idle
     }
 
     pub fn subscribe_queue(&self) -> watch::Receiver<QueueSnapshot> {
@@ -300,6 +351,20 @@ impl PlaybackController {
             self.refresh_virtual_queue_view();
         }
         changed
+    }
+
+    /// Drops the Up Next items before `index`, so that `next()` plays that one. Returns false
+    /// when `index` is not the Up Next item with this URI.
+    pub fn queue_skip_to(&self, index: usize, uri: &str) -> bool {
+        let mut queue = self.virtual_queue.lock();
+        if queue.items().get(index).is_none_or(|t| t.uri != uri) {
+            return false;
+        }
+        for _ in 0..index {
+            queue.remove(0);
+        }
+        *self.handed_to_soloist.lock() = false;
+        true
     }
 
     pub fn queue_remove(&self, index: usize) -> bool {

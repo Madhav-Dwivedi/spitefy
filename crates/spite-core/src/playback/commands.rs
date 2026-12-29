@@ -4,7 +4,7 @@ use spite_api::PlayOffset;
 use spite_soloist::{RepeatMode, SoloistCommand};
 
 use super::local::local_track_from_uri;
-use super::{PlaybackController, PlaybackError, RouteTarget};
+use super::{PlaybackController, PlaybackError, RouteTarget, is_local_uri};
 use crate::model::{PlaybackStatus, PlaybackTarget, TrackRef};
 
 impl PlaybackController {
@@ -14,7 +14,6 @@ impl PlaybackController {
         let takeover = !matches!(self.snapshot().target, PlaybackTarget::RemoteConnect { .. });
         match self.resolve_route(None, takeover) {
             RouteTarget::Soloist { needs_activate } => {
-                self.stop_local_if_active().await;
                 if needs_activate {
                     self.ensure_soloist_active().await?;
                 }
@@ -23,7 +22,6 @@ impl PlaybackController {
                 Ok(())
             }
             RouteTarget::RemoteConnect { device_id } => {
-                self.stop_local_if_active().await;
                 self.api
                     .remote_play(device_id.as_deref(), None, None, None)
                     .await?;
@@ -83,7 +81,7 @@ impl PlaybackController {
                 }
                 let track = local_track_from_uri(uri);
                 *self.local_queue.lock() = (vec![track.clone()], 0);
-                self.local_user_queue.lock().clear();
+                *self.resume_soloist_after_local.lock() = false;
                 self.start_local_track_unlocked(track).await
             }
             RouteTarget::Unavailable(msg) => Err(PlaybackError::Unavailable(msg.to_owned())),
@@ -188,7 +186,7 @@ impl PlaybackController {
                     let idx = start_index.min(tracks.len().saturating_sub(1));
                     let chosen = tracks[idx].clone();
                     *self.local_queue.lock() = (tracks, idx);
-                    self.local_user_queue.lock().clear();
+                    *self.resume_soloist_after_local.lock() = false;
                     self.start_local_track_unlocked(chosen).await
                 } else {
                     Err(PlaybackError::Unavailable(
@@ -209,6 +207,12 @@ impl PlaybackController {
             return Ok(());
         }
         let idx = start_index.min(uris.len().saturating_sub(1));
+        let local_count = uris.iter().filter(|u| is_local_uri(u)).count();
+        if local_count > 0 && local_count < uris.len() {
+            // Spotify rejects a list that contains local files, so step through it here.
+            let tracks = uris.iter().map(|u| self.known_track(u)).collect();
+            return self.play_local_track_list(tracks, idx).await;
+        }
         let (window_start, rel_pos) = if uris.len() <= 50 {
             (0_usize, PlayOffset::Position(idx as u32))
         } else {
@@ -280,7 +284,7 @@ impl PlaybackController {
                 let tracks: Vec<TrackRef> = uris.iter().map(|u| local_track_from_uri(u)).collect();
                 let chosen = tracks[idx].clone();
                 *self.local_queue.lock() = (tracks, idx);
-                self.local_user_queue.lock().clear();
+                *self.resume_soloist_after_local.lock() = false;
                 self.start_local_track_unlocked(chosen).await
             }
             RouteTarget::Unavailable(msg) => Err(PlaybackError::Unavailable(msg.to_owned())),
@@ -326,14 +330,21 @@ impl PlaybackController {
         self.wait_if_soloist_starting().await;
         match self.resolve_route(None, false) {
             RouteTarget::Soloist { needs_activate } => {
-                let vnext_opt = self.virtual_queue.lock().pop_next();
+                // Soloist already holds the next Up Next item once it was handed over.
+                let handed_over = std::mem::take(&mut *self.handed_to_soloist.lock());
+                let vnext_opt = if handed_over {
+                    None
+                } else {
+                    self.virtual_queue.lock().pop_next()
+                };
+                if vnext_opt.is_none() && !handed_over && self.is_inside_local_list() {
+                    return self.continue_local_list().await;
+                }
                 if let Some(vnext) = vnext_opt {
-                    if vnext.uri.starts_with("spite:local:") {
-                        if self.soloist.status().is_active {
-                            let _ = self.soloist.send_command(SoloistCommand::Pause).await;
-                        }
-                        return self.start_local_track_unlocked(vnext).await;
+                    if is_local_uri(&vnext.uri) {
+                        return self.switch_soloist_to_local(vnext).await;
                     }
+                    self.extend_local_list_bridge(&vnext.uri);
                     if needs_activate {
                         self.ensure_soloist_active().await?;
                     }
@@ -425,7 +436,11 @@ impl PlaybackController {
         let _cmd = self.cmd_lock.lock().await;
         self.wait_if_soloist_starting().await;
         let vol = volume.min(100);
-        match self.resolve_route(None, false) {
+        let route = self.resolve_route(None, false);
+        if matches!(route, RouteTarget::Soloist { .. } | RouteTarget::Local) {
+            self.set_own_volume(vol);
+        }
+        match route {
             RouteTarget::Soloist { needs_activate } => {
                 if needs_activate {
                     self.ensure_soloist_active().await?;
@@ -545,6 +560,18 @@ impl PlaybackController {
     }
 
     async fn add_to_queue_inner(&self, uri: &str, is_autoplay: bool) -> Result<(), PlaybackError> {
+        if is_local_uri(uri) {
+            if matches!(
+                self.snapshot_tx.borrow().target,
+                PlaybackTarget::RemoteConnect { .. }
+            ) {
+                return Err(PlaybackError::Unavailable(
+                    "Local files cannot be queued on another Spotify device.".to_owned(),
+                ));
+            }
+            self.queue_virtual_append(self.known_track(uri));
+            return Ok(());
+        }
         let _cmd = self.cmd_lock.lock().await;
         self.wait_if_soloist_starting().await;
         let res = match self.resolve_route(Some(uri), false) {
@@ -563,27 +590,12 @@ impl PlaybackController {
                     .await?;
                 Ok(())
             }
-            RouteTarget::Local => {
-                if !uri.starts_with("local:") && uri.starts_with("spotify:") {
-                    return Err(PlaybackError::Unavailable(
-                        "Cannot insert a Spotify URI into the Local Files queue.".to_owned(),
-                    ));
-                }
-                let matched = self
-                    .local_queue
-                    .lock()
-                    .0
-                    .iter()
-                    .find(|t| t.uri == uri)
-                    .cloned()
-                    .unwrap_or_else(|| local_track_from_uri(uri));
-                self.local_user_queue.lock().push_back(matched);
-                self.rebuild_local_queue_snapshot();
-                Ok(())
-            }
+            RouteTarget::Local => Err(PlaybackError::Unavailable(
+                "Cannot add this item to the Local Files queue.".to_owned(),
+            )),
             RouteTarget::Unavailable(msg) => Err(PlaybackError::Unavailable(msg.to_owned())),
         };
-        if res.is_ok() && !is_autoplay && !uri.starts_with("local:") {
+        if res.is_ok() && !is_autoplay {
             self.record_local_queued_uri(uri);
         }
         res

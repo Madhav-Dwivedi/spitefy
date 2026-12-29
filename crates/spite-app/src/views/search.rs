@@ -1,5 +1,7 @@
 //! Search results view with borderless Songs list and Artists/Albums/Playlists shelves.
 
+use std::sync::Arc;
+
 use egui::{Color32, Ui, vec2};
 use spite_api::SearchType;
 use spite_core::PlaybackStatus;
@@ -7,8 +9,9 @@ use spite_core::PlaybackStatus;
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
 use crate::fonts;
-use crate::state::{ContextMenuTarget, Route, UiState};
+use crate::state::{ContextMenuTarget, Route, TrackSort, UiState};
 use crate::theme;
+use crate::views::track_table::{TableQuery, TrackList, TrackTable};
 use crate::views::{home, widgets};
 
 pub fn draw(
@@ -121,14 +124,20 @@ pub fn draw(
 
     // Instant local files search (works online & offline)
     if state.search_scope == 0 || state.search_scope == 1 {
-        let local_hits: Vec<_> = state
-            .local_tracks
+        let matches = TrackTable::cached(
+            &mut state.local_search,
+            TableQuery {
+                list: TrackList::Tracks(Arc::clone(&state.local_tracks)),
+                filter: typed_q.clone(),
+                sort: TrackSort::Default,
+                group: None,
+            },
+        );
+        let local_hits: Vec<_> = matches
+            .rows
             .iter()
-            .filter(|t| {
-                widgets::matches_filter(&typed_q, &[&t.name, &t.artist_line(), &t.album_name])
-            })
             .take(12)
-            .cloned()
+            .map(|row| row.track.clone())
             .collect();
         if !local_hits.is_empty() {
             widgets::section_heading(ui, "Local Files", None);
@@ -300,7 +309,7 @@ pub fn draw(
         .filter(|a| widgets::matches_filter(&filter, &[&a.name]))
         .cloned()
         .collect();
-    if !artists.is_empty() {
+    if matches!(state.search_scope, 0 | 3) && !artists.is_empty() {
         widgets::horizontal_shelf(ui, "search_artists", "Artists", None, 180.0, |ui| {
             for artist in &artists {
                 let card = widgets::media_card(
@@ -355,7 +364,7 @@ pub fn draw(
         .filter(|a| widgets::matches_filter(&filter, &[&a.name, &a.artists.join(" ")]))
         .cloned()
         .collect();
-    if !albums.is_empty() {
+    if matches!(state.search_scope, 0 | 4) && !albums.is_empty() {
         widgets::horizontal_shelf(ui, "search_albums", "Albums", None, 192.0, |ui| {
             for alb in &albums {
                 let card = widgets::media_card(
@@ -410,7 +419,7 @@ pub fn draw(
         .filter(|p| widgets::matches_filter(&filter, &[&p.name, &p.owner_name]))
         .cloned()
         .collect();
-    if !pls.is_empty() {
+    if matches!(state.search_scope, 0 | 5) && !pls.is_empty() {
         widgets::horizontal_shelf(ui, "search_playlists", "Playlists", None, 192.0, |ui| {
             for pl in &pls {
                 let card = widgets::media_card(

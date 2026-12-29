@@ -143,11 +143,13 @@ fn draw_track_menu(
     row_w: f32,
     state: &mut UiState,
     track: &TrackRef,
-    playlist_ctx: Option<&(String, Option<String>)>,
+    playlist_ctx: Option<&(String, usize)>,
     accent: Color32,
     reqs: &mut Vec<UiRequest>,
 ) -> bool {
     let mut close = false;
+    // Files on this computer have no Spotify page, playlists, likes or recommendations.
+    let on_spotify = !spite_core::is_local_uri(&track.uri);
     if state.is_jam_safe_queue() {
         if menu_item(ui, row_w, icon::LIST_PLUS, "Add to Jam Queue", false, accent).clicked() {
             reqs.push(UiRequest::AddToQueue(track.uri.clone()));
@@ -183,7 +185,7 @@ fn draw_track_menu(
         reqs.push(UiRequest::PlayNext(track.clone()));
         close = true;
     }
-    if !track.id.is_empty() {
+    if on_spotify && !track.id.is_empty() {
         let saved = state.saved_track_ids.contains(&track.id);
         let lbl = if saved {
             "Remove from Liked Songs"
@@ -195,7 +197,7 @@ fn draw_track_menu(
             close = true;
         }
     }
-    if menu_item(ui, row_w, icon::PLUS, "Add to Playlist…", false, accent).clicked() {
+    if on_spotify && menu_item(ui, row_w, icon::PLUS, "Add to Playlist…", false, accent).clicked() {
         state.add_to_playlist_uri = Some(track.uri.clone());
         close = true;
     }
@@ -225,7 +227,8 @@ fn draw_track_menu(
         );
         close = true;
     }
-    if menu_item(
+    if on_spotify
+        && menu_item(
         ui,
         row_w,
         icon::THUMBS_DOWN,
@@ -261,7 +264,7 @@ fn draw_track_menu(
         close = true;
     }
 
-    if let Some((pl_id, snap)) = playlist_ctx {
+    if let Some((pl_id, position)) = playlist_ctx {
         menu_divider(ui, row_w);
         if menu_item(
             ui,
@@ -273,11 +276,18 @@ fn draw_track_menu(
         )
         .clicked()
         {
-            reqs.push(UiRequest::RemoveFromPlaylist {
-                playlist_id: pl_id.clone(),
-                track_uri: track.uri.clone(),
-                snapshot_id: snap.clone(),
+            // The playlist may have been reloaded while the menu was open.
+            let unchanged = state.playlist_detail.as_ref().is_some_and(|p| {
+                p.item_list()
+                    .get(*position)
+                    .and_then(|item| item.track())
+                    .is_some_and(|t| t.uri == track.uri)
             });
+            if unchanged {
+                state.remove_playlist_entries(pl_id, &[*position], reqs);
+            } else {
+                state.set_error("The playlist changed. Try again.");
+            }
             close = true;
         }
     }
@@ -301,7 +311,8 @@ fn draw_track_menu(
         reqs.push(UiRequest::LoadAlbum(track.album_id.clone()));
         close = true;
     }
-    if !track.id.is_empty()
+    if on_spotify
+        && !track.id.is_empty()
         && menu_item(ui, row_w, icon::EXPAND, "Open in Spotify", false, accent).clicked()
     {
         reqs.push(UiRequest::OpenExternalUrl(format!(
@@ -310,7 +321,7 @@ fn draw_track_menu(
         )));
         close = true;
     }
-    if menu_item(ui, row_w, icon::LINK, "Copy Spotify Link", false, accent).clicked() {
+    if on_spotify && menu_item(ui, row_w, icon::LINK, "Copy Spotify Link", false, accent).clicked() {
         let link = if !track.id.is_empty() {
             format!("https://open.spotify.com/track/{}", track.id)
         } else {

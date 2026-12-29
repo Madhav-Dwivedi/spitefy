@@ -510,16 +510,56 @@ impl Store {
         Ok(removed)
     }
 
+    /// Removes cached data that belongs to the signed-in Spotify account.
+    pub fn clear_account_cache(&self) -> Result<(), StoreError> {
+        let guard = self.conn.lock();
+        guard.execute(
+            "DELETE FROM api_cache
+             WHERE cache_key LIKE 'spotify:%' OR cache_key LIKE 'spite:made_for_you:%'",
+            [],
+        )?;
+        guard.execute("DELETE FROM artist_releases", [])?;
+        Ok(())
+    }
+
+    /// Latest metadata recorded in play history for one track.
+    pub fn cached_track_json(&self, uri: &str) -> Result<Option<String>, StoreError> {
+        let guard = self.conn.lock();
+        let found = guard
+            .query_row(
+                "SELECT track_json FROM play_history
+                 WHERE uri = ?1 ORDER BY played_at DESC, id DESC LIMIT 1",
+                params![uri],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    /// Like `recent_history`, without local files. Discovery and mixes need Spotify tracks.
+    pub fn recent_spotify_history(&self, limit: usize) -> Result<Vec<HistoryRecord>, StoreError> {
+        self.recent_history_matching("spotify:%", limit)
+    }
+
     pub fn recent_history(&self, limit: usize) -> Result<Vec<HistoryRecord>, StoreError> {
+        self.recent_history_matching("%", limit)
+    }
+
+    fn recent_history_matching(
+        &self,
+        uri_pattern: &str,
+        limit: usize,
+    ) -> Result<Vec<HistoryRecord>, StoreError> {
         let guard = self.conn.lock();
         let mut stmt = guard.prepare(
             "SELECT id, uri, track_json, context_uri, played_at
              FROM play_history
+             WHERE uri LIKE ?1
              ORDER BY played_at DESC, id DESC
-             LIMIT ?1",
+             LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![limit as i64], |r| {
+            .query_map(params![uri_pattern, limit as i64], |r| {
                 Ok(HistoryRecord {
                     id: r.get(0)?,
                     uri: r.get(1)?,
@@ -916,10 +956,20 @@ impl Store {
                 id
             } else {
                 let seq = FOLDER_SEQ.fetch_add(1, Ordering::Relaxed);
-                let id = if !spec.id.is_empty() {
-                    spec.id.clone()
-                } else {
+                // A folder with this ID may exist under a new name. Replacing it would cascade
+                // and delete its playlists, so import under a fresh ID instead.
+                let id_taken = tx
+                    .query_row(
+                        "SELECT 1 FROM playlist_folders WHERE id = ?1",
+                        params![spec.id],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                let id = if spec.id.is_empty() || id_taken {
                     format!("folder_{now}_{seq}")
+                } else {
+                    spec.id.clone()
                 };
                 let next_order: i64 = tx
                     .query_row(
@@ -929,7 +979,7 @@ impl Store {
                     )
                     .unwrap_or(0);
                 tx.execute(
-                    "INSERT OR REPLACE INTO playlist_folders (id, name, sort_order, collapsed, created_at)
+                    "INSERT INTO playlist_folders (id, name, sort_order, collapsed, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![
                         id,
@@ -1596,5 +1646,58 @@ mod tests {
         store.move_playlist_to_folder("w1", None).unwrap();
         let after_unassign = store.list_playlist_folders().unwrap();
         assert_eq!(after_unassign[1].playlist_ids, vec!["w2"]);
+    }
+
+    #[test]
+    fn importing_a_renamed_folder_keeps_the_existing_one() {
+        let store = Store::open_in_memory().unwrap();
+        let folder = store.create_playlist_folder("Rock").unwrap();
+        store.move_playlist_to_folder("pl1", Some(&folder.id)).unwrap();
+        let exported = store.export_playlist_folders_json().unwrap();
+        store.rename_playlist_folder(&folder.id, "Alt Rock").unwrap();
+        store.move_playlist_to_folder("pl2", Some(&folder.id)).unwrap();
+
+        store.import_playlist_folders_json(&exported).unwrap();
+
+        let folders = store.list_playlist_folders().unwrap();
+        let find = |name: &str| folders.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(folders.len(), 2);
+        assert!(find("Alt Rock").playlist_ids.contains(&"pl2".to_owned()));
+        assert_ne!(find("Alt Rock").id, find("Rock").id);
+    }
+
+    #[test]
+    fn spotify_history_skips_local_files() {
+        let store = Store::open_in_memory().unwrap();
+        store.record_play_at("spotify:track:a", r#"{"name":"A"}"#, None, 100).unwrap();
+        store.record_play_at("local:file:C:/b.mp3", r#"{"name":"B"}"#, None, 200).unwrap();
+
+        assert_eq!(store.recent_history(10).unwrap().len(), 2);
+        let spotify = store.recent_spotify_history(1).unwrap();
+        assert_eq!(spotify.len(), 1);
+        assert_eq!(spotify[0].uri, "spotify:track:a");
+        assert_eq!(
+            store.cached_track_json("local:file:C:/b.mp3").unwrap().as_deref(),
+            Some(r#"{"name":"B"}"#)
+        );
+        assert!(store.cached_track_json("spotify:track:z").unwrap().is_none());
+    }
+
+    #[test]
+    fn signing_out_clears_only_account_data() {
+        let store = Store::open_in_memory().unwrap();
+        for key in [
+            "spotify:top_tracks:short_term",
+            "spite:made_for_you:v1:1",
+            "lb:fresh_releases:7",
+        ] {
+            store.set_api_cache(key, None, "[]", 3600).unwrap();
+        }
+
+        store.clear_account_cache().unwrap();
+
+        assert!(store.get_api_cache("spotify:top_tracks:short_term").unwrap().is_none());
+        assert!(store.get_api_cache("spite:made_for_you:v1:1").unwrap().is_none());
+        assert!(store.get_api_cache("lb:fresh_releases:7").unwrap().is_some());
     }
 }

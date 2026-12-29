@@ -24,14 +24,14 @@ mod imp {
         *EGUI_CTX.lock() = Some(ctx.clone());
     }
 
-    pub fn init(raw_hwnd: *mut std::ffi::c_void, bindings: &BTreeMap<String, String>) {
+    pub fn init(raw_hwnd: *mut std::ffi::c_void) {
         if is_qa_env() || raw_hwnd.is_null() {
             return;
         }
         HOTKEY_HWND.store(raw_hwnd as usize, Ordering::Relaxed);
-        sync_hotkeys(bindings);
     }
 
+    /// Must run on the thread that created the window; Windows rejects it from any other.
     pub fn sync_hotkeys(bindings: &BTreeMap<String, String>) {
         if is_qa_env() {
             return;
@@ -63,7 +63,7 @@ mod imp {
                     reg.push((next_id, action.clone()));
                     next_id += 1;
                 } else {
-                    log::debug!("RegisterHotKey failed for {action} ({trimmed})");
+                    log::warn!("global hotkey {trimmed} for {action} is already taken by another app");
                 }
             }
         }
@@ -116,7 +116,7 @@ mod imp {
 mod imp {
     use std::collections::BTreeMap;
     pub fn set_egui_ctx(_ctx: &egui::Context) {}
-    pub fn init(_raw_hwnd: *mut std::ffi::c_void, _bindings: &BTreeMap<String, String>) {}
+    pub fn init(_raw_hwnd: *mut std::ffi::c_void) {}
     pub fn sync_hotkeys(_bindings: &BTreeMap<String, String>) {}
     pub fn drain_actions() -> Vec<String> {
         Vec::new()

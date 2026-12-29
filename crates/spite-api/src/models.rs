@@ -229,6 +229,7 @@ pub struct PlaylistItemsRef {
 pub type PlaylistTracksRef = PlaylistItemsRef;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SimplePlaylistWire")]
 pub struct SimplePlaylist {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
@@ -248,11 +249,56 @@ pub struct SimplePlaylist {
     pub images: Option<Vec<Image>>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub owner: PlaylistOwner,
-    #[serde(default, alias = "tracks", deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub items: PlaylistItemsRef,
 }
 
+/// Spotify documents `items` and the deprecated `tracks`; a response may contain both.
+#[derive(Deserialize)]
+struct SimplePlaylistWire {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    uri: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    public: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    collaborative: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    snapshot_id: String,
+    #[serde(default)]
+    images: Option<Vec<Image>>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    owner: PlaylistOwner,
+    #[serde(default)]
+    items: Option<PlaylistItemsRef>,
+    #[serde(default)]
+    tracks: Option<PlaylistItemsRef>,
+}
+
+impl From<SimplePlaylistWire> for SimplePlaylist {
+    fn from(wire: SimplePlaylistWire) -> Self {
+        Self {
+            id: wire.id,
+            uri: wire.uri,
+            name: wire.name,
+            description: wire.description,
+            public: wire.public,
+            collaborative: wire.collaborative,
+            snapshot_id: wire.snapshot_id,
+            images: wire.images,
+            owner: wire.owner,
+            items: wire.items.or(wire.tracks).unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "PlaylistWire")]
 pub struct Playlist {
     pub id: String,
     pub uri: String,
@@ -269,8 +315,49 @@ pub struct Playlist {
     pub images: Option<Vec<Image>>,
     #[serde(default)]
     pub owner: PlaylistOwner,
-    #[serde(default, alias = "tracks")]
+    #[serde(default)]
     pub items: Option<Paging<PlaylistTrackItem>>,
+}
+
+/// Spotify documents `items` and the deprecated `tracks`; a response may contain both.
+#[derive(Deserialize)]
+struct PlaylistWire {
+    id: String,
+    uri: String,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    public: Option<bool>,
+    #[serde(default)]
+    collaborative: bool,
+    #[serde(default)]
+    snapshot_id: String,
+    #[serde(default)]
+    images: Option<Vec<Image>>,
+    #[serde(default)]
+    owner: PlaylistOwner,
+    #[serde(default)]
+    items: Option<Paging<PlaylistTrackItem>>,
+    #[serde(default)]
+    tracks: Option<Paging<PlaylistTrackItem>>,
+}
+
+impl From<PlaylistWire> for Playlist {
+    fn from(wire: PlaylistWire) -> Self {
+        Self {
+            id: wire.id,
+            uri: wire.uri,
+            name: wire.name,
+            description: wire.description,
+            public: wire.public,
+            collaborative: wire.collaborative,
+            snapshot_id: wire.snapshot_id,
+            images: wire.images,
+            owner: wire.owner,
+            items: wire.items.or(wire.tracks),
+        }
+    }
 }
 
 impl Playlist {
@@ -287,13 +374,37 @@ impl Playlist {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "PlaylistTrackItemWire")]
 pub struct PlaylistTrackItem {
     #[serde(default)]
     pub added_at: Option<String>,
     #[serde(default)]
     pub is_local: bool,
-    #[serde(default, alias = "track")]
+    #[serde(default)]
     pub item: Option<Track>,
+}
+
+/// Spotify documents `item` and the deprecated `track`; a response may contain both.
+#[derive(Deserialize)]
+struct PlaylistTrackItemWire {
+    #[serde(default)]
+    added_at: Option<String>,
+    #[serde(default)]
+    is_local: bool,
+    #[serde(default)]
+    item: Option<Track>,
+    #[serde(default)]
+    track: Option<Track>,
+}
+
+impl From<PlaylistTrackItemWire> for PlaylistTrackItem {
+    fn from(wire: PlaylistTrackItemWire) -> Self {
+        Self {
+            added_at: wire.added_at,
+            is_local: wire.is_local,
+            item: wire.item.or(wire.track),
+        }
+    }
 }
 
 impl PlaylistTrackItem {
@@ -583,5 +694,34 @@ mod tests {
         assert!(parsed_null.context.is_none());
         assert!(!parsed_null.actions.disallows.any_disallowed());
         assert!(!parsed_null.actions.disallows.is_restricted_participant());
+    }
+    #[test]
+    fn playlists_decode_with_current_deprecated_and_both_field_names() {
+        let entry = |keys: &[&str]| {
+            let mut obj = serde_json::json!({ "is_local": false });
+            for key in keys {
+                obj[*key] = serde_json::json!({
+                    "id": "t1", "uri": "spotify:track:t1", "name": "Song", "type": "track"
+                });
+            }
+            obj
+        };
+        for (list_keys, item_keys) in [
+            (vec!["items"], vec!["item"]),
+            (vec!["tracks"], vec!["track"]),
+            (vec!["items", "tracks"], vec!["item", "track"]),
+        ] {
+            let mut raw = serde_json::json!({ "id": "p", "uri": "spotify:playlist:p", "name": "P" });
+            for key in &list_keys {
+                raw[*key] = serde_json::json!({
+                    "href": "", "limit": 50, "offset": 0, "total": 1, "items": [entry(&item_keys)]
+                });
+            }
+            let full: Playlist = serde_json::from_str(&raw.to_string()).expect("full playlist");
+            assert_eq!(full.total_items(), 1);
+            assert_eq!(full.item_list()[0].track().unwrap().name, "Song");
+            let simple: SimplePlaylist = serde_json::from_str(&raw.to_string()).expect("summary");
+            assert_eq!(simple.items.total, 1);
+        }
     }
 }

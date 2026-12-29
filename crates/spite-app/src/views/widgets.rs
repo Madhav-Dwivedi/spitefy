@@ -62,6 +62,14 @@ pub fn matches_filter(query: &str, fields: &[&str]) -> bool {
     fields.iter().any(|f| f.to_lowercase().contains(&q))
 }
 
+/// Where shuffled playback starts. Without it, "Shuffle" would always begin with track 1.
+pub fn random_index(len: usize) -> usize {
+    let nanos = std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |d| d.subsec_nanos() / 100);
+    nanos as usize % len.max(1)
+}
+
 pub fn named(resp: Response, name: &str) -> Response {
     let text = name.to_owned();
     resp.on_hover_text(text)
@@ -831,6 +839,10 @@ pub fn paint_track_drag_ghost(ctx: &egui::Context, label: &str, count: usize, ac
         });
 }
 
+pub fn track_row_height() -> f32 {
+    preset::active().app.row_look.height.max(42.0)
+}
+
 /// Borderless track row styled from `preset::active().app.row_look`.
 #[allow(clippy::too_many_arguments)]
 pub fn track_row(
@@ -866,7 +878,6 @@ pub fn track_row(
         is_saved,
         accent,
         show_like,
-        false,
         true,
     )
 }
@@ -905,47 +916,6 @@ pub fn album_track_row(
         accent,
         show_like,
         false,
-        false,
-    )
-}
-
-/// Borderless track row supporting vertical drag-and-drop reordering.
-#[allow(clippy::too_many_arguments)]
-pub fn track_row_reorderable(
-    ui: &mut Ui,
-    covers: &mut CoverCache,
-    id_salt: impl std::hash::Hash + std::fmt::Debug,
-    width: f32,
-    index: Option<usize>,
-    thumb_url: &str,
-    title: &str,
-    artist: &str,
-    album: Option<&str>,
-    duration_ms: u32,
-    is_current: bool,
-    is_playing: bool,
-    is_saved: bool,
-    accent: Color32,
-    show_like: bool,
-) -> RowResponse {
-    track_row_inner(
-        ui,
-        covers,
-        id_salt,
-        width,
-        index,
-        thumb_url,
-        title,
-        artist,
-        album,
-        duration_ms,
-        is_current,
-        is_playing,
-        is_saved,
-        accent,
-        show_like,
-        true,
-        true,
     )
 }
 
@@ -966,12 +936,11 @@ fn track_row_inner(
     is_saved: bool,
     accent: Color32,
     show_like: bool,
-    _reorderable: bool,
     show_thumb: bool,
 ) -> RowResponse {
     let app = &preset::active().app;
     let look = &app.row_look;
-    let h_px = look.height.max(42.0);
+    let h_px = track_row_height();
     let thumb_px = look.thumb_px.clamp(32.0, h_px - 8.0);
     let id = ui.make_persistent_id(&id_salt);
     let sense = Sense::click_and_drag();

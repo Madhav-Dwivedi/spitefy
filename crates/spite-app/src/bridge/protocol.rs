@@ -78,6 +78,8 @@ pub enum UiRequest {
     SetRepeat(RepeatMode),
     AddToQueue(String),
     PlayNext(TrackRef),
+    /// Jump to an entry of the shown queue; `uris` starts with it.
+    PlayQueueItem { index: usize, uris: Vec<String> },
     PlaySearchTrack(TrackRef),
     QueueReorder { from: usize, to: usize },
     QueueRemove(usize),
@@ -127,6 +129,7 @@ pub enum UiRequest {
         offset: u32,
     },
     LoadLibrary,
+    RefreshPlaylists,
     LoadPlaylist(String),
     LoadPlaylistMore { id: String, offset: u32 },
     LoadSavedTracksMore { offset: u32 },
@@ -160,11 +163,14 @@ pub enum UiRequest {
     },
     AddToPlaylist {
         playlist_id: String,
-        track_uri: String,
+        track_uris: Vec<String>,
     },
     RemoveFromPlaylist {
         playlist_id: String,
-        track_uri: String,
+        /// URI and which occurrence of it (0 = first).
+        entries: Vec<(String, usize)>,
+        /// Put back copies that were not picked, see `AppEngine::remove_playlist_entries`.
+        keep_other_copies: bool,
         snapshot_id: Option<String>,
     },
     ReorderPlaylistItems {
@@ -232,6 +238,8 @@ pub enum UiRequest {
         extra_candidates: Vec<TrackRef>,
     },
     ExportPlaylistFile {
+        /// Playlist to load completely first; `tracks` is only what is on screen.
+        load_from: Option<String>,
         name: String,
         format: String,
         tracks: Vec<TrackRef>,
@@ -293,7 +301,13 @@ pub enum UiResponse {
     HistoryLoaded(Vec<HistoryEntry>),
     DevicesLoaded(Vec<ConnectDevice>),
     SavedTrackIdsChecked { ids: Vec<String>, saved: Vec<bool> },
-    PlaylistMutated { playlist_id: String, msg: String },
+    PlaylistMutated {
+        playlist_id: String,
+        msg: String,
+        /// Set when the open page already shows the change, so it needs no reload.
+        snapshot_id: Option<String>,
+    },
+    PlaylistsRefreshed(Vec<PlaylistSummary>),
     PlaylistFollowToggled { id: String, following: bool },
     TrackSaveToggled { id: String, saved: bool },
     AlbumSaveToggled { id: String, saved: bool },

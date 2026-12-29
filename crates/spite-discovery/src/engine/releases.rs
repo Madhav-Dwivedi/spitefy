@@ -169,7 +169,7 @@ impl DiscoveryEngine {
         for art in taste_artists {
             push_taste(art);
         }
-        if let Ok(history) = self.store.recent_history(80) {
+        if let Ok(history) = self.store.recent_spotify_history(80) {
             for row in history {
                 if let Some(tr) = hydrate_cached_track_json(&row.track_json) {
                     for art in tr.artists {

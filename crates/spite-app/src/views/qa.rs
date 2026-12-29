@@ -791,7 +791,7 @@ impl SpiteApp {
                 make_st(9, 1, "qa-t9", "Nico and the Niners", 227_000),
                 make_st(10, 1, "qa-t10", "Bandito", 330_000),
             ];
-            self.state.album_detail = Some(spite_api::Album {
+            self.state.album_detail = Some(std::sync::Arc::new(spite_api::Album {
                 id: "qa-alb-1".into(),
                 uri: "spotify:album:qa-alb-1".into(),
                 name: "Trench".into(),
@@ -813,7 +813,7 @@ impl SpiteApp {
                     previous: None,
                 }),
                 label: Some("Fueled By Ramen".into()),
-            });
+            }));
             self.state.album_saved = true;
         }
         if self.state.home.recently_played.is_empty() {
@@ -1048,7 +1048,7 @@ impl SpiteApp {
                 r"D:\Music\Lossless FLAC".to_owned(),
                 r"C:\Users\maddy\Music\Live Sets".to_owned(),
             ];
-            self.state.local_tracks = vec![
+            self.state.local_tracks = std::sync::Arc::new(vec![
                 make_local(
                     r"D:\Music\Lossless FLAC\Bandito (24-bit).flac",
                     "Bandito (24-bit Master)",
@@ -1077,7 +1077,7 @@ impl SpiteApp {
                     "Discovery",
                     345_000,
                 ),
-            ];
+            ]);
             self.state.local_loaded = true;
             self.state.local_scan_loading = false;
             self.state.app.settings.close_to_tray = true;

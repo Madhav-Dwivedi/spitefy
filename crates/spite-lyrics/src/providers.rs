@@ -113,25 +113,32 @@ async fn fetch_unison(http: &Client, query: &TrackQuery) -> Option<Lyrics> {
         return ttml::parse_ttml(trimmed, LyricsProvider::Unison);
     }
 
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        for key in ["ttml", "richSync", "lyrics", "syncedLyrics"] {
-            if let Some(text) = json.get(key).and_then(|v| v.as_str()) {
-                let s = text.trim();
-                if s.starts_with('<') {
-                    if let Some(parsed) = ttml::parse_ttml(s, LyricsProvider::Unison) {
-                        return Some(parsed);
-                    }
-                } else if let Some(parsed) = lrc::parse_lrc(s, LyricsProvider::Unison) {
-                    return Some(parsed);
-                }
-            }
-        }
-        if let Some(plain) = json.get("plainLyrics").and_then(|v| v.as_str()) {
-            return lrc::parse_plain(plain, LyricsProvider::Unison);
-        }
+    if let Ok(root) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return parse_unison_json(&root);
     }
 
     lrc::parse_lrc(trimmed, LyricsProvider::Unison)
+}
+
+/// Unison wraps its result as `{"success": true, "data": {"lyrics": "...", ...}}`.
+fn parse_unison_json(root: &serde_json::Value) -> Option<Lyrics> {
+    let json = root.get("data").filter(|d| d.is_object()).unwrap_or(root);
+    for key in ["ttml", "richSync", "lyrics", "syncedLyrics"] {
+        if let Some(text) = json.get(key).and_then(|v| v.as_str()) {
+            let s = text.trim();
+            if s.starts_with('<') {
+                if let Some(parsed) = ttml::parse_ttml(s, LyricsProvider::Unison) {
+                    return Some(parsed);
+                }
+            } else if let Some(parsed) = lrc::parse_lrc(s, LyricsProvider::Unison) {
+                return Some(parsed);
+            }
+        }
+    }
+    if let Some(plain) = json.get("plainLyrics").and_then(|v| v.as_str()) {
+        return lrc::parse_plain(plain, LyricsProvider::Unison);
+    }
+    None
 }
 
 async fn fetch_lrclib(http: &Client, query: &TrackQuery) -> Option<Lyrics> {
@@ -268,7 +275,7 @@ fn parse_lrclib_item(item: &LrclibTrack) -> Option<Lyrics> {
 
 fn try_load_sidecar_lrc(track_key: &str) -> Option<Lyrics> {
     let raw_path = track_key
-        .strip_prefix("spite:local:")
+        .strip_prefix("local:file:")
         .or_else(|| track_key.strip_prefix("file:///"))
         .unwrap_or(track_key);
     let audio_path = Path::new(raw_path);
@@ -287,6 +294,27 @@ fn try_load_sidecar_lrc(track_key: &str) -> Option<Lyrics> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unison_reads_lyrics_from_the_data_envelope() {
+        let root = serde_json::json!({
+            "success": true,
+            "data": { "lyrics": "[00:01.00] First\n[00:03.00] Second", "format": "lrc" }
+        });
+        let parsed = parse_unison_json(&root).expect("lyrics inside `data`");
+        assert_eq!(parsed.lines.len(), 2);
+        assert!(parse_unison_json(&serde_json::json!({ "success": false })).is_none());
+    }
+
+    #[test]
+    fn sidecar_lrc_is_found_for_scanned_local_uris() {
+        let dir = std::env::temp_dir().join(format!("spite_sidecar_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Song.lrc"), "[00:01.00] Hello").unwrap();
+        let uri = format!("local:file:{}", dir.join("Song.flac").display());
+        assert_eq!(try_load_sidecar_lrc(&uri).unwrap().lines.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn lrclib_search_matcher_rejects_duration_or_title_artist_mismatch() {

@@ -31,6 +31,9 @@ pub enum ScrobbleAction {
     },
 }
 
+/// A finished track this close to its start is being played again.
+const REPLAY_WINDOW_MS: u32 = 10_000;
+
 /// Pure, clock-injected session tracker for ListenBrainz & Last.fm scrobbling.
 #[derive(Debug, Default)]
 pub struct ScrobbleTracker {
@@ -69,11 +72,17 @@ impl ScrobbleTracker {
         if self.track_key != key {
             self.track_key = key;
             self.track = Some(track.clone());
-            self.started_unix = now_unix;
-            self.accumulated_play_ms = 0;
-            self.last_tick = None;
-            self.now_playing_sent = false;
-            self.scrobbled = false;
+            self.start_listen();
+        }
+
+        // Repeat One and replays keep the same track, so a finished listen that is back at the
+        // beginning counts as a new one.
+        if snap.status == PlaybackStatus::Playing
+            && self.scrobbled
+            && self.accumulated_play_ms >= u64::from(track.duration_ms) * 8 / 10
+            && snap.position.projected_now(true) < REPLAY_WINDOW_MS
+        {
+            self.start_listen();
         }
 
         if snap.status == PlaybackStatus::Playing {
@@ -82,6 +91,8 @@ impl ScrobbleTracker {
             };
             if !self.now_playing_sent {
                 self.now_playing_sent = true;
+                // Counted from here, because the track may have been loaded paused for hours.
+                self.started_unix = now_unix;
                 actions.push(ScrobbleAction::NowPlaying(active_track.clone()));
             }
             if let Some(prev) = self.last_tick {
@@ -106,21 +117,25 @@ impl ScrobbleTracker {
         actions
     }
 
-    pub fn reset(&mut self) {
-        self.track_key = None;
-        self.track = None;
+    fn start_listen(&mut self) {
         self.started_unix = 0;
         self.accumulated_play_ms = 0;
         self.last_tick = None;
         self.now_playing_sent = false;
         self.scrobbled = false;
     }
+
+    pub fn reset(&mut self) {
+        self.track_key = None;
+        self.track = None;
+        self.start_listen();
+    }
 }
 
 fn track_session_key(track: &TrackRef) -> Option<String> {
     let title = track.name.trim();
     let artist = track.artists.first().map(|s| s.trim()).unwrap_or("");
-    if title.is_empty() || artist.is_empty() {
+    if title.is_empty() || artist.is_empty() || artist == "Unknown Artist" {
         return None;
     }
     if !track.uri.trim().is_empty() {
@@ -833,7 +848,8 @@ impl ScrobbleManager {
         sk: &str,
         track: &TrackRef,
     ) -> Result<(), String> {
-        let artist = track.artist_line();
+        // Last.fm files "A, B" as a separate artist, so only the main artist is sent.
+        let artist = track.artists.first().cloned().unwrap_or_default();
         let dur_secs = (track.duration_ms / 1000).to_string();
         let mut pairs: Vec<(&str, &str)> = vec![
             ("api_key", api_key),
@@ -879,7 +895,8 @@ impl ScrobbleManager {
         track: &TrackRef,
         started_unix: u64,
     ) -> Result<(), String> {
-        let artist = track.artist_line();
+        // Last.fm files "A, B" as a separate artist, so only the main artist is sent.
+        let artist = track.artists.first().cloned().unwrap_or_default();
         let ts_str = started_unix.to_string();
         let dur_secs = (track.duration_ms / 1000).to_string();
         let mut pairs: Vec<(&str, &str)> = vec![
@@ -1177,5 +1194,31 @@ mod tests {
         mgr.update_config(false, true, "k_new".to_owned());
         assert!(!mgr.status().lastfm_auth_pending);
         assert!(mgr.status().lastfm_auth_url.is_none());
+    }
+    #[test]
+    fn resumed_and_repeated_tracks_get_their_own_correct_scrobble() {
+        let mut tracker = ScrobbleTracker::default();
+        let t0 = Instant::now();
+        let mut snap = PlaybackSnapshot {
+            status: PlaybackStatus::Paused,
+            current_track: Some(sample_track("spotify:track:r1", "Loop", 40_000)),
+            ..PlaybackSnapshot::default()
+        };
+        // Loaded paused at 1000, but resumed only at 9000.
+        assert!(tracker.on_snapshot(&snap, t0, 1_000).is_empty());
+        snap.status = PlaybackStatus::Playing;
+
+        let mut started = Vec::new();
+        for step in 0..=18_u64 {
+            // 40 s track on Repeat One, observed every 5 s.
+            snap.position.position_ms = ((step * 5_000) % 40_000) as u32;
+            let now = t0 + std::time::Duration::from_secs(step * 5);
+            for action in tracker.on_snapshot(&snap, now, 9_000 + step * 5) {
+                if let ScrobbleAction::Scrobble { started_unix, .. } = action {
+                    started.push(started_unix);
+                }
+            }
+        }
+        assert_eq!(started, vec![9_000, 9_040]);
     }
 }

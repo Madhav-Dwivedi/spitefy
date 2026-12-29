@@ -363,7 +363,6 @@ pub(super) async fn handle(
             save_setting(engine, mutation_lock, tx, |s| s.keybindings = map).await;
         }
         UiRequest::SetGlobalHotkeys(map) => {
-            crate::win_hotkeys::sync_hotkeys(&map);
             save_setting(engine, mutation_lock, tx, |s| s.global_hotkeys = map).await;
         }
         UiRequest::SetReleaseRadarNotifications(on) => {

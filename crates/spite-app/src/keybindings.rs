@@ -22,6 +22,21 @@ pub fn effective_binding(overrides: &BTreeMap<String, String>, action_id: &str, 
         .unwrap_or_else(|| default.to_owned())
 }
 
+/// The shortcut of every action, defaults included. Actions without one are left out.
+pub fn effective_bindings(
+    overrides: &BTreeMap<String, String>,
+    global: bool,
+) -> BTreeMap<String, String> {
+    SHORTCUT_ACTIONS
+        .iter()
+        .map(|&(id, _, in_app, system_wide)| {
+            let default = if global { system_wide } else { in_app };
+            (id.to_owned(), effective_binding(overrides, id, default))
+        })
+        .filter(|(_, chord)| !chord.trim().is_empty())
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShortcutChord {
     pub ctrl: bool,
@@ -69,8 +84,37 @@ impl ShortcutChord {
         if self.shift {
             parts.push("Shift".to_owned());
         }
-        parts.push(format!("{:?}", self.key));
+        parts.push(key_name(self.key));
         parts.join("+")
+    }
+
+    pub fn has_command_modifier(self) -> bool {
+        self.ctrl || self.alt
+    }
+
+    /// Whether exactly this chord was pressed; holding the keys does not repeat it.
+    pub fn pressed(self, input: &egui::InputState) -> bool {
+        input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                    if *key == self.key
+                        && (modifiers.ctrl || modifiers.command) == self.ctrl
+                        && modifiers.alt == self.alt
+                        && modifiers.shift == self.shift
+            )
+        })
+    }
+
+    /// Why this chord cannot be a system-wide hotkey, if so.
+    pub fn global_hotkey_problem(self) -> Option<&'static str> {
+        if !self.has_command_modifier() {
+            Some("Global hotkeys need Ctrl or Alt, or the key would stop working in other apps.")
+        } else if self.to_win32_vk().is_none() {
+            Some("Windows cannot use this key as a global hotkey.")
+        } else {
+            None
+        }
     }
 
     /// Maps this chord to Win32 `(MOD_* bitmask, VK_* virtual-key code)` for `RegisterHotKey`.
@@ -85,81 +129,59 @@ impl ShortcutChord {
         if self.shift {
             mods |= 0x0004; // MOD_SHIFT
         }
+        use egui::Key;
+        let name = self.key.name();
         let vk = match self.key {
-            egui::Key::Space => 0x20,
-            egui::Key::ArrowLeft => 0x25,
-            egui::Key::ArrowUp => 0x26,
-            egui::Key::ArrowRight => 0x27,
-            egui::Key::ArrowDown => 0x28,
-            egui::Key::A => 0x41,
-            egui::Key::B => 0x42,
-            egui::Key::C => 0x43,
-            egui::Key::D => 0x44,
-            egui::Key::E => 0x45,
-            egui::Key::F => 0x46,
-            egui::Key::G => 0x47,
-            egui::Key::H => 0x48,
-            egui::Key::I => 0x49,
-            egui::Key::J => 0x4A,
-            egui::Key::K => 0x4B,
-            egui::Key::L => 0x4C,
-            egui::Key::M => 0x4D,
-            egui::Key::N => 0x4E,
-            egui::Key::O => 0x4F,
-            egui::Key::P => 0x50,
-            egui::Key::Q => 0x51,
-            egui::Key::R => 0x52,
-            egui::Key::S => 0x53,
-            egui::Key::T => 0x54,
-            egui::Key::U => 0x55,
-            egui::Key::V => 0x56,
-            egui::Key::W => 0x57,
-            egui::Key::X => 0x58,
-            egui::Key::Y => 0x59,
-            egui::Key::Z => 0x5A,
-            _ => return None,
+            Key::Space => 0x20,
+            Key::PageUp => 0x21,
+            Key::PageDown => 0x22,
+            Key::End => 0x23,
+            Key::Home => 0x24,
+            Key::ArrowLeft => 0x25,
+            Key::ArrowUp => 0x26,
+            Key::ArrowRight => 0x27,
+            Key::ArrowDown => 0x28,
+            Key::Insert => 0x2D,
+            Key::Delete => 0x2E,
+            Key::Semicolon => 0xBA,
+            Key::Equals | Key::Plus => 0xBB,
+            Key::Comma => 0xBC,
+            Key::Minus => 0xBD,
+            Key::Period => 0xBE,
+            Key::Slash => 0xBF,
+            Key::Backtick => 0xC0,
+            Key::OpenBracket => 0xDB,
+            Key::Backslash => 0xDC,
+            Key::CloseBracket => 0xDD,
+            Key::Quote => 0xDE,
+            _ => match name.as_bytes() {
+                // Letters and digits have their ASCII code.
+                [c] if c.is_ascii_alphanumeric() => u32::from(c.to_ascii_uppercase()),
+                [b'F', digits @ ..] => {
+                    let n: u32 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+                    (1..=24).contains(&n).then_some(0x6F + n)?
+                }
+                _ => return None,
+            },
         };
         Some((mods, vk))
     }
 }
 
+fn key_name(key: egui::Key) -> String {
+    let name = format!("{key:?}");
+    name.strip_prefix("Arrow").unwrap_or(&name).to_owned()
+}
+
 fn parse_key(token: &str) -> Option<egui::Key> {
-    match token {
-        "space" => Some(egui::Key::Space),
-        "left" => Some(egui::Key::ArrowLeft),
-        "right" => Some(egui::Key::ArrowRight),
-        "up" => Some(egui::Key::ArrowUp),
-        "down" => Some(egui::Key::ArrowDown),
-        "comma" | "," => Some(egui::Key::Comma),
-        "escape" | "esc" => Some(egui::Key::Escape),
-        "a" => Some(egui::Key::A),
-        "b" => Some(egui::Key::B),
-        "c" => Some(egui::Key::C),
-        "d" => Some(egui::Key::D),
-        "e" => Some(egui::Key::E),
-        "f" => Some(egui::Key::F),
-        "g" => Some(egui::Key::G),
-        "h" => Some(egui::Key::H),
-        "i" => Some(egui::Key::I),
-        "j" => Some(egui::Key::J),
-        "k" => Some(egui::Key::K),
-        "l" => Some(egui::Key::L),
-        "m" => Some(egui::Key::M),
-        "n" => Some(egui::Key::N),
-        "o" => Some(egui::Key::O),
-        "p" => Some(egui::Key::P),
-        "q" => Some(egui::Key::Q),
-        "r" => Some(egui::Key::R),
-        "s" => Some(egui::Key::S),
-        "t" => Some(egui::Key::T),
-        "u" => Some(egui::Key::U),
-        "v" => Some(egui::Key::V),
-        "w" => Some(egui::Key::W),
-        "x" => Some(egui::Key::X),
-        "y" => Some(egui::Key::Y),
-        "z" => Some(egui::Key::Z),
-        _ => None,
-    }
+    let token = match token {
+        "esc" => "escape",
+        "," => "comma",
+        other => other.strip_prefix("arrow").unwrap_or(other),
+    };
+    egui::Key::ALL.iter().copied().find(|key| {
+        key_name(*key).eq_ignore_ascii_case(token) || key.name().eq_ignore_ascii_case(token)
+    })
 }
 
 /// Returns pairs of `(action_a, action_b)` that share the same normalized chord.
@@ -198,5 +220,28 @@ mod tests {
         map.insert("like_current".into(), "ctrl+shift+l".into());
         let conflicts = detect_conflicts(&map);
         assert_eq!(conflicts.len(), 1);
+    }
+
+    #[test]
+    fn every_key_that_can_be_captured_is_saved_in_a_readable_form() {
+        for &key in egui::Key::ALL {
+            let chord = ShortcutChord { ctrl: true, alt: false, shift: false, key };
+            assert_eq!(ShortcutChord::parse(&chord.format()), Some(chord), "{key:?}");
+        }
+        // Saved by earlier versions.
+        assert!(ShortcutChord::parse("Ctrl+Alt+ArrowRight").is_some());
+    }
+
+    #[test]
+    fn default_hotkeys_can_be_registered_and_bare_keys_cannot() {
+        let defaults = effective_bindings(&BTreeMap::new(), true);
+        assert_eq!(defaults.len(), 3);
+        for raw in defaults.values() {
+            assert_eq!(ShortcutChord::parse(raw).unwrap().global_hotkey_problem(), None);
+        }
+        let vk = |raw: &str| ShortcutChord::parse(raw).unwrap().to_win32_vk().unwrap().1;
+        assert_eq!((vk("Ctrl+7"), vk("Ctrl+F12"), vk("Alt+K")), (0x37, 0x7B, 0x4B));
+        assert!(ShortcutChord::parse("K").unwrap().global_hotkey_problem().is_some());
+        assert!(detect_conflicts(&effective_bindings(&BTreeMap::new(), false)).is_empty());
     }
 }

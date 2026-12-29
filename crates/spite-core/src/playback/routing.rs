@@ -98,9 +98,7 @@ impl PlaybackController {
         let soloist = self.soloist.status();
         let preferred = self.preferred_remote_device_id.lock().clone();
         let explicit_remote = *self.explicit_remote_device.lock();
-        let is_local = explicit_uri.is_some_and(|u| {
-            u.starts_with("local:") || (u.contains("://") && !u.starts_with("spotify:"))
-        });
+        let is_local = explicit_uri.is_some_and(super::is_local_uri);
         choose_route(
             &cur.target,
             &soloist,

@@ -4,6 +4,7 @@ mod playback;
 mod protocol;
 mod settings;
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
@@ -12,7 +13,7 @@ use spite_core::{AppEngine, AppState};
 use spite_store::AppPaths;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{
-    Mutex as TokioMutex,
+    Mutex as TokioMutex, broadcast,
     mpsc::{self as tokio_mpsc, UnboundedSender},
 };
 
@@ -77,7 +78,15 @@ impl Bridge {
             let res_tx = res_tx.clone();
             let ctx = ctx.clone();
             rt.spawn(async move {
-                while let Ok(ev) = ev_rx.recv().await {
+                loop {
+                    let ev = match ev_rx.recv().await {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(missed)) => {
+                            log::warn!("skipped {missed} app events");
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     if res_tx.send(UiResponse::Event(Box::new(ev))).is_err() {
                         break;
                     }
@@ -112,41 +121,41 @@ impl Bridge {
             });
         }
 
-        // Dispatch UI requests asynchronously (with strict FIFO serialization for playlist mutations)
+        // Playlist changes and playback commands each run in the order they were made; everything
+        // else runs concurrently.
         {
-            let engine = Arc::clone(&engine);
-            let handle = rt.handle().clone();
-            let res_tx = res_tx.clone();
             let ctx = ctx.clone();
-            let mutation_lock = Arc::new(TokioMutex::new(()));
-            let playlist_mut_lock = Arc::new(TokioMutex::new(()));
-            let (pl_tx, mut pl_rx) = tokio_mpsc::unbounded_channel::<UiRequest>();
-            {
-                let eng = Arc::clone(&engine);
-                let tx = res_tx.clone();
-                let ui_ctx = ctx.clone();
-                let pmlock = Arc::clone(&playlist_mut_lock);
-                rt.spawn(async move {
-                    while let Some(req) = pl_rx.recv().await {
-                        handle_request(&eng, &pmlock, req, &tx).await;
-                        ui_ctx.request_repaint();
-                    }
-                });
-            }
+            let lock = Arc::new(TokioMutex::new(()));
+            let worker = |lock: Arc<TokioMutex<()>>| {
+                let (tx, rx) = tokio_mpsc::unbounded_channel();
+                rt.spawn(run_in_order(
+                    Arc::clone(&engine),
+                    lock,
+                    rx,
+                    res_tx.clone(),
+                    ctx.clone(),
+                ));
+                tx
+            };
+            let playlist_tx = worker(Arc::new(TokioMutex::new(())));
+            let playback_tx = worker(Arc::clone(&lock));
+            let engine = Arc::clone(&engine);
+            let res_tx = res_tx.clone();
+            let handle = rt.handle().clone();
             rt.spawn(async move {
                 while let Some(req) = req_rx.recv().await {
                     if is_serialized_playlist_mutation(&req) {
-                        let _ = pl_tx.send(req);
-                        continue;
+                        let _ = playlist_tx.send(req);
+                    } else if is_serialized_playback(&req) {
+                        let _ = playback_tx.send(req);
+                    } else {
+                        let (engine, lock) = (Arc::clone(&engine), Arc::clone(&lock));
+                        let (tx, ctx) = (res_tx.clone(), ctx.clone());
+                        handle.spawn(async move {
+                            handle_request(&engine, &lock, req, &tx).await;
+                            ctx.request_repaint();
+                        });
                     }
-                    let eng = Arc::clone(&engine);
-                    let tx = res_tx.clone();
-                    let ui_ctx = ctx.clone();
-                    let mlock = Arc::clone(&mutation_lock);
-                    handle.spawn(async move {
-                        handle_request(&eng, &mlock, req, &tx).await;
-                        ui_ctx.request_repaint();
-                    });
                 }
             });
         }
@@ -202,6 +211,69 @@ pub(crate) fn is_serialized_playlist_mutation(req: &UiRequest) -> bool {
             | UiRequest::RemoveFromPlaylist { .. }
             | UiRequest::ReorderPlaylistItems { .. }
     )
+}
+
+fn is_serialized_playback(req: &UiRequest) -> bool {
+    matches!(
+        req,
+        UiRequest::Play
+            | UiRequest::PlayUri(_)
+            | UiRequest::PlayUriForce(_)
+            | UiRequest::PlayContext { .. }
+            | UiRequest::PlayContextWithFallback { .. }
+            | UiRequest::PlayTrackList { .. }
+            | UiRequest::PlayLocalTracks { .. }
+            | UiRequest::PlaySearchTrack(_)
+            | UiRequest::PlayQueueItem { .. }
+            | UiRequest::Pause
+            | UiRequest::Next
+            | UiRequest::Prev
+            | UiRequest::Seek(_)
+            | UiRequest::SetVolume(_)
+            | UiRequest::SetShuffle(_)
+            | UiRequest::SetRepeat(_)
+            | UiRequest::AddToQueue(_)
+            | UiRequest::PlayNext(_)
+            | UiRequest::QueueReorder { .. }
+            | UiRequest::QueueRemove(_)
+            | UiRequest::QueueClearUpNext
+            | UiRequest::TransferDevice { .. }
+            | UiRequest::SetLocalEq(_)
+    )
+}
+
+/// Dragging a slider sends a request per frame. Only the newest value matters, and sending every
+/// one of them to Spotify would lag behind and use up the rate limit.
+fn is_superseded_by(req: &UiRequest, next: Option<&UiRequest>) -> bool {
+    matches!(
+        (req, next),
+        (UiRequest::SetVolume(_), Some(UiRequest::SetVolume(_)))
+            | (UiRequest::Seek(_), Some(UiRequest::Seek(_)))
+            | (UiRequest::SetLocalEq(_), Some(UiRequest::SetLocalEq(_)))
+    )
+}
+
+async fn run_in_order(
+    engine: Arc<AppEngine>,
+    lock: Arc<TokioMutex<()>>,
+    mut requests: tokio_mpsc::UnboundedReceiver<UiRequest>,
+    tx: mpsc::Sender<UiResponse>,
+    ctx: egui::Context,
+) {
+    let mut waiting = VecDeque::new();
+    while let Some(first) = requests.recv().await {
+        waiting.push_back(first);
+        while let Some(req) = waiting.pop_front() {
+            while let Ok(more) = requests.try_recv() {
+                waiting.push_back(more);
+            }
+            if is_superseded_by(&req, waiting.front()) {
+                continue;
+            }
+            handle_request(&engine, &lock, req, &tx).await;
+            ctx.request_repaint();
+        }
+    }
 }
 
 enum RequestDomain {
@@ -285,6 +357,7 @@ fn classify_request(req: &UiRequest) -> RequestDomain {
         | UiRequest::AddToQueue(_)
         | UiRequest::PlayNext(_)
         | UiRequest::PlaySearchTrack(_)
+        | UiRequest::PlayQueueItem { .. }
         | UiRequest::QueueReorder { .. }
         | UiRequest::QueueRemove(_)
         | UiRequest::QueueClearUpNext
@@ -323,6 +396,7 @@ fn classify_request(req: &UiRequest) -> RequestDomain {
         | UiRequest::Search(_)
         | UiRequest::SearchMore { .. }
         | UiRequest::LoadLibrary
+        | UiRequest::RefreshPlaylists
         | UiRequest::LoadPlaylist(_)
         | UiRequest::LoadPlaylistMore { .. }
         | UiRequest::LoadSavedTracksMore { .. }
@@ -435,7 +509,7 @@ pub fn parse_dotenv_var(contents: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::discovery::is_allowed_spotify_web_url;
-    use super::{UiRequest, is_serialized_playlist_mutation, parse_dotenv_var};
+    use super::*;
 
     #[test]
     fn parses_dotenv_client_id_cleanly() {
@@ -469,12 +543,13 @@ mod tests {
         ));
         assert!(is_serialized_playlist_mutation(&UiRequest::AddToPlaylist {
             playlist_id: "pl".into(),
-            track_uri: "spotify:track:1".into(),
+            track_uris: vec!["spotify:track:1".into()],
         }));
         assert!(is_serialized_playlist_mutation(
             &UiRequest::RemoveFromPlaylist {
                 playlist_id: "pl".into(),
-                track_uri: "spotify:track:1".into(),
+                entries: vec![("spotify:track:1".into(), 0)],
+                keep_other_copies: false,
                 snapshot_id: None,
             }
         ));
@@ -491,6 +566,17 @@ mod tests {
         assert!(!is_serialized_playlist_mutation(&UiRequest::ToggleSaveTrack(
             "t1".into()
         )));
+    }
+
+    #[test]
+    fn slider_requests_keep_only_the_newest_value_and_commands_keep_their_order() {
+        let volume = UiRequest::SetVolume(10);
+        assert!(is_superseded_by(&volume, Some(&UiRequest::SetVolume(20))));
+        assert!(!is_superseded_by(&volume, Some(&UiRequest::Pause)));
+        assert!(!is_superseded_by(&volume, None));
+        assert!(!is_superseded_by(&UiRequest::Next, Some(&UiRequest::Next)));
+        assert!(is_serialized_playback(&UiRequest::Next));
+        assert!(!is_serialized_playback(&UiRequest::ScanLocalFiles));
     }
 
     #[test]

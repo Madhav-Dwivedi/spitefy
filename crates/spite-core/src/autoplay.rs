@@ -13,7 +13,7 @@ use crate::model::{
 };
 use crate::playback::{PlaybackController, PlaybackError};
 
-const MANUAL_PLAY_DEBOUNCE: Duration = Duration::from_millis(2500);
+pub(crate) const MANUAL_PLAY_DEBOUNCE: Duration = Duration::from_millis(2500);
 const BURST_COOLDOWN: Duration = Duration::from_secs(12);
 const QUOTA_COOLDOWN: Duration = Duration::from_secs(300);
 const RECENT_URI_CAP: usize = 60;
@@ -122,7 +122,8 @@ impl AutoplayInner {
             } else {
                 AutoplayStatus::Disabled
             },
-            last_manual_play: now - Duration::from_secs(60),
+            // The clock starts at boot, so this can underflow when spitefy autostarts.
+            last_manual_play: now.checked_sub(Duration::from_secs(60)).unwrap_or(now),
             last_burst: None,
             quota_limited_until: None,
             queued_uris: Vec::new(),
@@ -344,6 +345,9 @@ impl AutoplayCoordinator {
             }
 
             inner.in_flight = true;
+            // Also starts the cooldown when nothing is found. Otherwise every playback event would
+            // repeat the searches and use up the Spotify quota.
+            inner.last_burst = Some(now);
             inner.status = AutoplayStatus::Buffering;
             inner.last_error = None;
             inner.push_recent(&seed_track.uri);

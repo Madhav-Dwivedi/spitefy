@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use spite_api::{Artist, TimeRange, Track as ApiTrack};
 use spite_discovery::{
@@ -9,6 +10,7 @@ use spite_store::BlocklistEntry;
 
 use super::catalog::read_cached_json;
 use super::{AppEngine, AppError};
+use crate::autoplay::MANUAL_PLAY_DEBOUNCE;
 use crate::model::{
     AlbumSummary, DiscoverFeed, HomeDiscoveryMix, PersonalMix, PlaylistSummary, TrackRef,
     TrackSource,
@@ -435,10 +437,17 @@ impl AppEngine {
         Ok(())
     }
 
-    pub(super) fn on_manual_play_reset(&self) {
+    pub(super) fn on_manual_play_reset(self: &Arc<Self>) {
         self.autoplay.on_manual_playback_start();
         self.playback.set_autoplay_uris(Vec::new());
         self.sync_state();
+        // Soloist's events for this play arrive inside the debounce window. Without a later
+        // check, a single track would end in silence although Autoplay is on.
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(MANUAL_PLAY_DEBOUNCE + Duration::from_millis(500)).await;
+            engine.trigger_autoplay_check().await;
+        });
     }
 
     pub(super) fn reconcile_autoplay_queue(&self, upcoming_authoritative: bool) {

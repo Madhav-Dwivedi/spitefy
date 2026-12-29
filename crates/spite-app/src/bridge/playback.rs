@@ -61,9 +61,15 @@ pub(super) async fn handle(
             }
         },
         UiRequest::PlayNext(track) => {
-            let title = track.name.clone();
-            engine.play_next(track);
-            let _ = tx.send(UiResponse::Toast(format!("Playing next: {title}")));
+            let _ = tx.send(match engine.play_next(track).await {
+                Ok(msg) => UiResponse::Toast(msg),
+                Err(err) => UiResponse::Error(err.to_string()),
+            });
+        }
+        UiRequest::PlayQueueItem { index, uris } => {
+            if let Err(err) = engine.play_queue_item(index, &uris).await {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
         }
         UiRequest::PlaySearchTrack(track) => {
             if let Err(err) = engine.play_search_track(track).await {

@@ -394,7 +394,7 @@ fn draw_queue(
                     ui.add_space(4.0);
                 }
                 let is_virtual_editable = idx < virtual_count;
-                let badge = if tr.uri.starts_with("spite:local:") {
+                let badge = if spite_core::is_local_uri(&tr.uri) {
                     Some(("Local", theme::text_dim()))
                 } else if autoplay_uris.iter().any(|u| u == &tr.uri) {
                     Some(("Autoplay", accent))
@@ -515,7 +515,7 @@ fn draw_queue(
                     )
                 };
                 if row.play {
-                    reqs.push(UiRequest::PlayUri(tr.uri.clone()));
+                    reqs.push(play_queue_item(&items, idx));
                 } else if row.artist_clicked
                     && let Some(aid) = tr.artist_ids.first().filter(|s| !s.is_empty())
                 {
@@ -541,6 +541,13 @@ fn draw_queue(
                 ui.add_space(bottom_pad);
             }
         });
+}
+
+pub fn play_queue_item(items: &[TrackRef], index: usize) -> UiRequest {
+    UiRequest::PlayQueueItem {
+        index,
+        uris: items[index..].iter().map(|t| t.uri.clone()).collect(),
+    }
 }
 
 fn autoplay_status_badge(ap: &spite_core::AutoplayState, accent: Color32) -> (String, Color32) {

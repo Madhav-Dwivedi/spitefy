@@ -122,12 +122,13 @@ fn draw_album_header(
                 }
             }
             if widgets::secondary_btn(ui, "Shuffle").clicked() && !album_uris.is_empty() {
+                let start = widgets::random_index(album_uris.len());
                 reqs.push(UiRequest::SetShuffle(true));
                 reqs.push(UiRequest::PlayContextWithFallback {
                     context_uri: album.uri.clone(),
-                    offset: Some(PlayOffset::Position(0)),
+                    offset: Some(PlayOffset::Position(start as u32)),
                     fallback_uris: album_uris.to_vec(),
-                    start_index: 0,
+                    start_index: start,
                 });
             }
             let save_lbl = if state.album_saved {

@@ -20,17 +20,22 @@ pub mod settings;
 pub mod setup;
 pub mod sidebar;
 pub mod stats;
+#[cfg(test)]
+mod table_bench;
 pub mod theme_studio;
 pub mod titlebar;
+pub mod track_table;
 pub mod widgets;
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use egui::{CentralPanel, Color32, Frame, Margin, Panel, ScrollArea};
 use spite_core::{PlaybackStatus, TrackQuery};
 
 use crate::bridge::{Bridge, UiRequest, read_dotenv_client_id};
 use crate::covers::CoverCache;
+use crate::keybindings;
 use crate::preset;
 use crate::shader::Background;
 use crate::state::{DrawerTab, Route, UiState};
@@ -50,6 +55,12 @@ fn filter_request_for_safe_jam(req: UiRequest) -> SafeJamAction {
     const QUEUED_MSG: &str = "Queued track safely for Jam.";
     const BLOCKED_MSG: &str = "Safe Jam mode blocked interrupting the Jam session.";
     match req {
+        UiRequest::PlaySearchTrack(track) => {
+            filter_request_for_safe_jam(UiRequest::PlayUri(track.uri))
+        }
+        UiRequest::PlayLocalTracks { .. } | UiRequest::PlayQueueItem { .. } => {
+            SafeJamAction::Block(BLOCKED_MSG)
+        }
         UiRequest::PlayUri(uri) => {
             if uri.starts_with("spotify:track:") {
                 SafeJamAction::Rewrite {
@@ -118,6 +129,9 @@ pub struct SpiteApp {
     last_theme_light: Option<bool>,
     smtc: Option<crate::win_smtc::WinSmtc>,
     force_quit: bool,
+    /// Hotkey settings that are registered with Windows; `None` while none are.
+    registered_hotkeys: Option<BTreeMap<String, String>>,
+    last_ui_at: Instant,
     pending_open_uri: Option<String>,
     #[cfg(debug_assertions)]
     qa: qa::QaDriver,
@@ -142,7 +156,7 @@ impl SpiteApp {
         crate::win_taskbar::set_egui_ctx(&cc.egui_ctx);
         let smtc = raw_hwnd.and_then(|h| {
             let _ = crate::win_tray::init(h);
-            crate::win_hotkeys::init(h, &state.app.settings.global_hotkeys);
+            crate::win_hotkeys::init(h);
             crate::win_taskbar::init(h);
             match crate::win_smtc::WinSmtc::new(h) {
                 Ok(s) => Some(s),
@@ -187,6 +201,8 @@ impl SpiteApp {
             last_theme_light: Some(is_light),
             smtc,
             force_quit: false,
+            registered_hotkeys: None,
+            last_ui_at: Instant::now(),
             pending_open_uri: initial_uri,
             #[cfg(debug_assertions)]
             qa: qa::QaDriver::from_env(),
@@ -383,7 +399,6 @@ impl SpiteApp {
                 }
             }
         }
-        self.sync_current_track(ctx, reqs);
         self.tick_sleep_timer(ctx, now, reqs);
         if let Some(smtc) = self.smtc.as_mut() {
             smtc.sync(&self.state.app.playback, self.state.app.settings.smtc_enabled);
@@ -418,29 +433,14 @@ impl SpiteApp {
                 }
             }
         }
-        for hk_act in crate::win_hotkeys::drain_actions() {
-            match hk_act.as_str() {
-                "play_pause" => {
-                    reqs.push(if is_playing {
-                        UiRequest::Pause
-                    } else {
-                        UiRequest::Play
-                    });
-                }
-                "next_track" => reqs.push(UiRequest::Next),
-                "prev_track" => reqs.push(UiRequest::Prev),
-                "toggle_mini_player" => {
-                    self.state.mini_player = !self.state.mini_player;
-                }
-                "like_current" => {
-                    if let Some(tr) = self.state.app.playback.current_track.as_ref()
-                        && !tr.id.is_empty()
-                    {
-                        reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
-                    }
-                }
-                _ => {}
+        for action in crate::win_hotkeys::drain_actions() {
+            if !matches!(
+                action.as_str(),
+                "play_pause" | "next_track" | "prev_track" | "like_current"
+            ) {
+                crate::win_tray::show_window();
             }
+            self.run_shortcut(ctx, &action, reqs);
         }
 
         for action in titlebar::drain_media_actions() {
@@ -511,17 +511,70 @@ impl SpiteApp {
         (p, accent)
     }
 
-    fn handle_keyboard_shortcuts(
-        &mut self,
-        ctx: &egui::Context,
-        now: f64,
-        reqs: &mut Vec<UiRequest>,
-    ) {
-        // Global modifier shortcuts (always active)
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Q)) {
-            self.force_quit = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    /// Runs an action from `keybindings::SHORTCUT_ACTIONS`.
+    fn run_shortcut(&mut self, ctx: &egui::Context, action: &str, reqs: &mut Vec<UiRequest>) {
+        let state = &mut self.state;
+        match action {
+            "play_pause" => {
+                reqs.push(if state.app.playback.status == PlaybackStatus::Playing {
+                    UiRequest::Pause
+                } else {
+                    UiRequest::Play
+                });
+            }
+            "next_track" => reqs.push(UiRequest::Next),
+            "prev_track" => reqs.push(UiRequest::Prev),
+            "like_current" => {
+                if let Some(track) = state.app.playback.current_track.as_ref()
+                    && !track.id.is_empty()
+                {
+                    reqs.push(UiRequest::ToggleSaveTrack(track.id.clone()));
+                }
+            }
+            "toggle_mini_player" => mini_player::toggle(ctx, state),
+            "toggle_lyrics" | "toggle_queue" | "focus_search" | "command_palette" => {
+                if state.mini_player {
+                    mini_player::toggle(ctx, state);
+                }
+                match action {
+                    "toggle_lyrics" => player_bar::toggle_panel(state, DrawerTab::Lyrics, reqs),
+                    "toggle_queue" => player_bar::toggle_panel(state, DrawerTab::Queue, reqs),
+                    "focus_search" => {
+                        state.now_playing_open = false;
+                        state.focus_search_box = true;
+                    }
+                    _ => {
+                        state.context_menu = None;
+                        state.settings_overlay_open = false;
+                        state.command_palette_open = !state.command_palette_open;
+                        if state.command_palette_open {
+                            state.command_palette_query.clear();
+                            state.command_palette_selected = 0;
+                            state.command_palette_focus = true;
+                        }
+                    }
+                }
+            }
+            _ => log::warn!("unknown shortcut action {action}"),
         }
+    }
+
+    /// Registers the global hotkeys after they changed. They are released while a new shortcut is
+    /// recorded, because Windows would swallow the keys otherwise.
+    fn sync_global_hotkeys(&mut self) {
+        let wanted = &self.state.app.settings.global_hotkeys;
+        if self.state.shortcut_capture_target.is_some() {
+            if self.registered_hotkeys.take().is_some() {
+                crate::win_hotkeys::sync_hotkeys(&BTreeMap::new());
+            }
+        } else if self.registered_hotkeys.as_ref() != Some(wanted) {
+            crate::win_hotkeys::sync_hotkeys(&keybindings::effective_bindings(wanted, true));
+            self.registered_hotkeys = Some(wanted.clone());
+        }
+    }
+
+    /// Keeps running in the tray instead of closing, when that is enabled.
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested())
             && self.state.app.settings.close_to_tray
             && !self.force_quit
@@ -530,17 +583,72 @@ impl SpiteApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             crate::win_tray::hide_window();
         }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
-            self.state.context_menu = None;
-            self.state.settings_overlay_open = false;
-            if self.state.mini_player {
-                mini_player::toggle(ctx, &mut self.state);
+    }
+
+    /// Current time in the clock of `UiState`. egui's own clock stands still while the window is
+    /// hidden, which would stop the sleep timer.
+    fn now(&self, ctx: &egui::Context) -> f64 {
+        let hidden = crate::win_tray::is_window_hidden()
+            || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if hidden {
+            self.state.last_frame + self.last_ui_at.elapsed().as_secs_f64()
+        } else {
+            ctx.input(|i| i.time)
+        }
+    }
+
+    fn send_requests(&mut self, reqs: Vec<UiRequest>) {
+        let safe_queue = self.state.is_jam_safe_queue();
+        for req in reqs {
+            if matches!(&req, UiRequest::ToggleSaveTrack(id) if spite_core::is_local_uri(id)) {
+                self.state
+                    .set_error("Local files cannot be saved to Liked Songs.");
+            } else if safe_queue {
+                match filter_request_for_safe_jam(req) {
+                    SafeJamAction::Forward(r) => self.bridge.send(r),
+                    SafeJamAction::Rewrite { req: r, toast } => {
+                        self.state.set_toast(toast);
+                        self.bridge.send(r);
+                    }
+                    SafeJamAction::Block(toast) => self.state.set_toast(toast),
+                }
+            } else {
+                self.bridge.send(req);
             }
-            self.state.command_palette_open = !self.state.command_palette_open;
-            if self.state.command_palette_open {
-                self.state.command_palette_query.clear();
-                self.state.command_palette_selected = 0;
-                self.state.command_palette_focus = true;
+        }
+    }
+
+    fn handle_keyboard_shortcuts(
+        &mut self,
+        ctx: &egui::Context,
+        now: f64,
+        reqs: &mut Vec<UiRequest>,
+    ) {
+        // The next keys are recorded by Settings instead of running something.
+        if self.state.shortcut_capture_target.is_some() {
+            return;
+        }
+        if ctx.input(|i| i.modifiers.command_only() && i.key_pressed(egui::Key::Q)) {
+            self.force_quit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        let typing = ctx.egui_wants_keyboard_input();
+        let dialog_open = self.is_dialog_open();
+        for (action, chord) in
+            keybindings::effective_bindings(&self.state.app.settings.keybindings, false)
+        {
+            let Some(chord) = keybindings::ShortcutChord::parse(&chord) else {
+                continue;
+            };
+            let works_everywhere = chord.has_command_modifier()
+                && !matches!(
+                    action.as_str(),
+                    "play_pause" | "next_track" | "prev_track" | "like_current"
+                );
+            if (works_everywhere || !(typing || dialog_open))
+                && ctx.input(|i| chord.pressed(i))
+            {
+                self.run_shortcut(ctx, &action, reqs);
             }
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F))
@@ -556,9 +664,6 @@ impl SpiteApp {
             self.state.context_menu = None;
             self.state.command_palette_open = false;
             self.state.settings_overlay_open = !self.state.settings_overlay_open;
-        }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::M)) {
-            mini_player::toggle(ctx, &mut self.state);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.state.context_menu.is_some() {
@@ -594,17 +699,10 @@ impl SpiteApp {
         }
 
         // Unmodified shortcuts when not typing and no modal dialog is open
-        if !ctx.egui_wants_keyboard_input()
-            && !self.state.command_palette_open
-            && !self.state.settings_overlay_open
-            && !self.state.create_playlist_open
-            && self.state.add_to_playlist_uri.is_none()
-            && !self.state.edit_playlist_open
-            && !self.state.create_folder_open
-            && self.state.rename_folder_id.is_none()
-            && !self.state.import_folders_open
-        {
-            if !self.state.mini_player && ctx.input(|i| i.key_pressed(egui::Key::L)) {
+        if !typing && !dialog_open {
+            if !self.state.mini_player
+                && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::L))
+            {
                 self.state.now_playing_open = !self.state.now_playing_open;
                 if self.state.now_playing_open {
                     self.state.np_opened_at = now;
@@ -625,19 +723,6 @@ impl SpiteApp {
                     reqs.push(UiRequest::SetVolume(restore));
                 }
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
-                if self.state.app.playback.status == PlaybackStatus::Playing {
-                    reqs.push(UiRequest::Pause);
-                } else {
-                    reqs.push(UiRequest::Play);
-                }
-            }
-            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::ArrowRight)) {
-                reqs.push(UiRequest::Next);
-            }
-            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::ArrowLeft)) {
-                reqs.push(UiRequest::Prev);
-            }
         }
 
         if !self.state.mini_player {
@@ -655,6 +740,18 @@ impl SpiteApp {
                 self.try_nav_forward(now, reqs);
             }
         }
+    }
+
+    fn is_dialog_open(&self) -> bool {
+        let state = &self.state;
+        state.command_palette_open
+            || state.settings_overlay_open
+            || state.create_playlist_open
+            || state.add_to_playlist_uri.is_some()
+            || state.edit_playlist_open
+            || state.create_folder_open
+            || state.rename_folder_id.is_some()
+            || state.import_folders_open
     }
 
     fn render_app_content(
@@ -977,7 +1074,9 @@ impl SpiteApp {
             if high_rate {
                 ctx.request_repaint_after(Duration::from_millis(33));
             } else if animated_bg {
-                ctx.request_repaint_after(Duration::from_millis(if is_playing { 33 } else { 120 }));
+                // The slow drift needs no 30 fps while another window has the focus.
+                let smooth = is_playing && ctx.input(|i| i.focused);
+                ctx.request_repaint_after(Duration::from_millis(if smooth { 33 } else { 120 }));
             } else if is_playing {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
@@ -1066,20 +1165,10 @@ impl eframe::App for SpiteApp {
         self.bg.destroy(gl);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.covers.drain(&ctx);
-
-        let now = ctx.input(|i| i.time);
-        let dt = if self.state.last_frame > 0.0 {
-            (now - self.state.last_frame).clamp(0.0, 0.1)
-        } else {
-            0.016
-        };
-        self.state.last_frame = now;
-        self.state.bg_time = (self.state.bg_time + dt) % 3600.0;
-        self.state.layer_time = (self.state.layer_time + dt) % 3600.0;
-
+    /// Runs before every `ui`, and also while the window is minimized or hidden in the tray, when
+    /// eframe skips `ui`. Media keys, hotkeys, tray and timers have to work then too.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = self.now(ctx);
         let mut reqs = Vec::new();
         self.drain_responses(&mut reqs);
         if !self.state.update_checked_startup {
@@ -1092,34 +1181,44 @@ impl eframe::App for SpiteApp {
             self.state.update_state,
             spite_core::UpdateState::ReadyToRestart { .. }
         ) {
+            // The update is started on exit, so this must not end up in the tray.
+            self.force_quit = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        self.handle_close_request(ctx);
+        self.sync_global_hotkeys();
+        self.process_system_events(ctx, now, &mut reqs);
+        self.send_requests(reqs);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.covers.drain(&ctx);
+
+        let now = ctx.input(|i| i.time);
+        let dt = if self.state.last_frame > 0.0 {
+            (now - self.state.last_frame).clamp(0.0, 0.1)
+        } else {
+            0.016
+        };
+        self.last_ui_at = Instant::now();
+        self.state.last_frame = now;
+        self.state.bg_time = (self.state.bg_time + dt) % 3600.0;
+        self.state.layer_time = (self.state.layer_time + dt) % 3600.0;
+
+        let mut reqs = Vec::new();
         #[cfg(debug_assertions)]
         {
             self.poll_qa(&ctx, &mut reqs);
             self.apply_qa_overrides();
         }
-        self.process_system_events(&ctx, now, &mut reqs);
+        self.sync_current_track(&ctx, &mut reqs);
         let (p, accent) = self.sync_theme_and_backdrop(&ctx);
         self.handle_keyboard_shortcuts(&ctx, now, &mut reqs);
         self.render_app_content(ui, &ctx, accent, &mut reqs);
         self.schedule_repaint(&ctx, p);
+        self.send_requests(reqs);
 
-        let safe_queue = self.state.is_jam_safe_queue();
-        for req in reqs {
-            if safe_queue {
-                match filter_request_for_safe_jam(req) {
-                    SafeJamAction::Forward(r) => self.bridge.send(r),
-                    SafeJamAction::Rewrite { req: r, toast } => {
-                        self.state.set_toast(toast);
-                        self.bridge.send(r);
-                    }
-                    SafeJamAction::Block(toast) => self.state.set_toast(toast),
-                }
-            } else {
-                self.bridge.send(req);
-            }
-        }
         #[cfg(debug_assertions)]
         self.tick_qa_ack(&ctx);
         #[cfg(debug_assertions)]
@@ -1192,6 +1291,14 @@ mod tests {
                 ..
             } => assert_eq!(uri, "spotify:track:f0"),
             _ => panic!("expected Rewrite AddToQueue"),
+        }
+
+        for uri in ["spotify:track:q0", "local:file:C:/q0.mp3"] {
+            let uris = vec![uri.to_owned()];
+            assert!(matches!(
+                filter_request_for_safe_jam(UiRequest::PlayQueueItem { index: 0, uris }),
+                SafeJamAction::Block(_)
+            ));
         }
 
         assert!(matches!(

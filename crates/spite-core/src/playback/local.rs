@@ -1,10 +1,10 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rand::Rng as _;
 use spite_audio::{LocalAudioState, LocalPlaybackStatus, path_from_local_uri, read_metadata};
 use spite_soloist::{RepeatMode, SoloistCommand, SoloistPosition};
 
-use super::{PlaybackController, PlaybackError};
+use super::{PlaybackController, PlaybackError, is_local_uri};
 use crate::model::{PlaybackStatus, PlaybackTarget, TrackRef, TrackSource};
 
 impl PlaybackController {
@@ -15,9 +15,17 @@ impl PlaybackController {
     pub(super) async fn stop_local_if_active(&self) {
         let was_local = matches!(self.snapshot_tx.borrow().target, PlaybackTarget::Local);
         *self.local_queue.lock() = (Vec::new(), 0);
-        self.local_user_queue.lock().clear();
+        *self.resume_soloist_after_local.lock() = false;
+        *self.local_list_bridge.lock() = None;
         if was_local {
             let _ = self.local_backend.stop().await;
+            // Release the target, otherwise Spotify updates would still be ignored.
+            self.snapshot_tx.send_modify(|cur| {
+                if matches!(cur.target, PlaybackTarget::Local) {
+                    cur.target = PlaybackTarget::None;
+                    cur.status = PlaybackStatus::Idle;
+                }
+            });
         }
     }
 
@@ -25,13 +33,12 @@ impl PlaybackController {
         const MAX_QUEUE_DEPTH: usize = 85;
         let vq_items = self.virtual_queue.lock().items();
         let vq_active = self.virtual_queue.lock().is_active();
-        let user_q: Vec<TrackRef> = self.local_user_queue.lock().iter().cloned().collect();
         let (tracks, idx) = self.local_queue.lock().clone();
         let shuffle = *self.local_shuffle.lock();
         let repeat = *self.local_repeat.lock();
 
         let mut upcoming = Vec::with_capacity(MAX_QUEUE_DEPTH);
-        let mut user_uris = Vec::with_capacity(vq_items.len() + user_q.len());
+        let mut user_uris = Vec::with_capacity(vq_items.len());
         let mut vq_count = 0usize;
         for t in vq_items {
             if upcoming.len() >= MAX_QUEUE_DEPTH {
@@ -40,13 +47,6 @@ impl PlaybackController {
             user_uris.push(t.uri.clone());
             upcoming.push(t);
             vq_count += 1;
-        }
-        for t in user_q {
-            if upcoming.len() >= MAX_QUEUE_DEPTH {
-                break;
-            }
-            user_uris.push(t.uri.clone());
-            upcoming.push(t);
         }
 
         if !tracks.is_empty() && !shuffle {
@@ -79,10 +79,16 @@ impl PlaybackController {
         &self,
         track: TrackRef,
     ) -> Result<(), PlaybackError> {
+        // Keep the volume the user already hears; a remote speaker's level must not carry over.
+        let volume = self.own_volume();
+        let _ = self.local_backend.set_volume(volume).await;
         self.local_backend
             .play_local(&track.uri)
             .await
             .map_err(PlaybackError::Unavailable)?;
+        *self.local_started_at.lock() = Some(Instant::now());
+        self.virtual_queue.lock().resume_local_control();
+        self.record_local_play(&track);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -100,6 +106,7 @@ impl PlaybackController {
                 timestamp_ms: now_ms,
                 speed: 1.0,
             };
+            cur.volume = volume;
             cur.shuffle = shuffle;
             cur.repeat = repeat;
         });
@@ -129,8 +136,56 @@ impl PlaybackController {
         let idx = start_index.min(tracks.len().saturating_sub(1));
         let chosen = tracks[idx].clone();
         *self.local_queue.lock() = (tracks, idx);
-        self.local_user_queue.lock().clear();
-        self.start_local_track_unlocked(chosen).await
+        *self.resume_soloist_after_local.lock() = false;
+        self.start_list_track_unlocked(chosen).await
+    }
+
+    /// Starts one entry of `local_queue`, which may also contain Spotify tracks.
+    async fn start_list_track_unlocked(&self, track: TrackRef) -> Result<(), PlaybackError> {
+        if is_local_uri(&track.uri) {
+            *self.local_list_bridge.lock() = None;
+            return self.start_local_track_unlocked(track).await;
+        }
+        self.play_spotify_between_local(track).await
+    }
+
+    /// Plays a Spotify track on Soloist while `local_queue` waits to continue after it.
+    async fn play_spotify_between_local(&self, track: TrackRef) -> Result<(), PlaybackError> {
+        self.ensure_soloist_active().await?;
+        let _ = self.local_backend.stop().await;
+        *self.last_local_play_at.lock() = Some(Instant::now());
+        *self.local_list_bridge.lock() = Some(track.uri.clone());
+        *self.handed_to_soloist.lock() = false;
+        self.snapshot_tx.send_modify(|cur| {
+            cur.target = PlaybackTarget::Soloist;
+            cur.context_uri = None;
+            cur.context_name = None;
+        });
+        self.soloist
+            .send_command(SoloistCommand::PlayUri(track.uri))
+            .await?;
+        self.rebuild_upcoming_queue();
+        Ok(())
+    }
+
+    /// Best available metadata for a URI: the current list, the library cache, or file tags.
+    pub(crate) fn known_track(&self, uri: &str) -> TrackRef {
+        if let Some(found) = self.local_queue.lock().0.iter().find(|t| t.uri == uri) {
+            return found.clone();
+        }
+        if let Ok(Some(json)) = self.store.cached_track_json(uri)
+            && let Ok(track) = serde_json::from_str::<TrackRef>(&json)
+        {
+            return track;
+        }
+        if is_local_uri(uri) {
+            return local_track_from_uri(uri);
+        }
+        TrackRef {
+            id: spite_soloist::spotify_uri_id(uri).unwrap_or_default().to_owned(),
+            uri: uri.to_owned(),
+            ..TrackRef::default()
+        }
     }
 
     pub(super) async fn step_local_unlocked(
@@ -142,11 +197,8 @@ impl PlaybackController {
         let shuffle = *self.local_shuffle.lock();
 
         if is_auto_finish && repeat == RepeatMode::Track {
-            let current = {
-                let (tracks, idx) = self.local_queue.lock().clone();
-                tracks.get(idx).cloned()
-            }
-            .or_else(|| self.snapshot_tx.borrow().current_track.clone());
+            // The playing track may come from Up Next, so it is not always `local_queue[idx]`.
+            let current = self.snapshot_tx.borrow().current_track.clone();
             if let Some(track) = current {
                 return self.start_local_track_unlocked(track).await;
             }
@@ -156,28 +208,10 @@ impl PlaybackController {
         if advance {
             let vnext_opt = self.virtual_queue.lock().pop_next();
             if let Some(vnext) = vnext_opt {
-                if vnext.uri.starts_with("spite:local:") {
+                if is_local_uri(&vnext.uri) {
                     return self.start_local_track_unlocked(vnext).await;
                 }
-                // Mixed queue handoff: Local -> Spotify Soloist
-                let _ = self.local_backend.stop().await;
-                self.snapshot_tx.send_modify(|cur| {
-                    if matches!(cur.target, PlaybackTarget::Local) {
-                        cur.target = PlaybackTarget::Soloist;
-                    }
-                });
-                if !self.soloist.status().is_active {
-                    let _ = self.soloist.send_command(SoloistCommand::Activate).await;
-                }
-                self.soloist
-                    .send_command(SoloistCommand::PlayUri(vnext.uri))
-                    .await?;
-                self.rebuild_upcoming_queue();
-                return Ok(());
-            }
-            let queued_opt = self.local_user_queue.lock().pop_front();
-            if let Some(queued) = queued_opt {
-                return self.start_local_track_unlocked(queued).await;
+                return self.play_spotify_between_local(vnext).await;
             }
             let next_track: Option<TrackRef> = {
                 let mut q = self.local_queue.lock();
@@ -204,9 +238,12 @@ impl PlaybackController {
             };
 
             if let Some(track) = next_track {
-                return self.start_local_track_unlocked(track).await;
+                return self.start_list_track_unlocked(track).await;
             }
             let _ = self.local_backend.stop().await;
+            if std::mem::take(&mut *self.resume_soloist_after_local.lock()) {
+                return self.continue_soloist_after_local().await;
+            }
             self.snapshot_tx.send_modify(|cur| {
                 if matches!(cur.target, PlaybackTarget::Local) {
                     cur.status = PlaybackStatus::Idle;
@@ -258,9 +295,37 @@ impl PlaybackController {
             }
         };
         if let Some(track) = prev_track {
-            return self.start_local_track_unlocked(track).await;
+            return self.start_list_track_unlocked(track).await;
         }
         Ok(())
+    }
+
+    /// Moves on after a track ended, skipping files that were deleted or cannot be decoded.
+    async fn advance_after_finish(&self) {
+        const MAX_SKIPS: usize = 25;
+        for _ in 0..MAX_SKIPS {
+            match self.step_local_unlocked(true, true).await {
+                Ok(()) => return,
+                Err(err) => log::warn!("skipping unplayable queue item: {err}"),
+            }
+            if *self.local_repeat.lock() == RepeatMode::Track {
+                break;
+            }
+        }
+        self.snapshot_tx.send_modify(|cur| {
+            if matches!(cur.target, PlaybackTarget::Local) {
+                cur.status = PlaybackStatus::Idle;
+                cur.position = SoloistPosition::default();
+            }
+        });
+    }
+
+    fn record_local_play(&self, track: &TrackRef) {
+        if let Ok(json) = serde_json::to_string(track)
+            && let Err(err) = self.store.record_play(&track.uri, &json, None)
+        {
+            log::debug!("failed to record local play history: {err}");
+        }
     }
 
     pub async fn handle_local_audio_state(&self, st: &LocalAudioState) {
@@ -283,8 +348,14 @@ impl PlaybackController {
             };
             if should_handle {
                 let _cmd = self.cmd_lock.lock().await;
-                if matches!(self.snapshot_tx.borrow().target, PlaybackTarget::Local) {
-                    let _ = self.step_local_unlocked(true, true).await;
+                // The user may have started another track while this waited for the lock.
+                let superseded = self
+                    .local_backend
+                    .subscribe_state()
+                    .is_some_and(|rx| rx.borrow().generation != st.generation);
+                if !superseded && matches!(self.snapshot_tx.borrow().target, PlaybackTarget::Local)
+                {
+                    self.advance_after_finish().await;
                 }
             }
             return;

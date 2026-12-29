@@ -852,18 +852,21 @@ fn draw_playlist_row(
             if ui.input(|i| i.pointer.any_released())
                 && let Some(drag) = state.track_drag.take()
             {
-                let mut added = 0usize;
-                for tr in drag.tracks {
-                    if tr.uri.starts_with("spotify:track:") {
-                        reqs.push(UiRequest::AddToPlaylist {
-                            playlist_id: pl.id.clone(),
-                            track_uri: tr.uri,
-                        });
-                        added += 1;
-                    }
-                }
+                let track_uris: Vec<String> = drag
+                    .tracks
+                    .into_iter()
+                    .map(|t| t.uri)
+                    .filter(|uri| uri.starts_with("spotify:track:"))
+                    .collect();
+                let added = track_uris.len();
                 if added > 0 {
+                    reqs.push(UiRequest::AddToPlaylist {
+                        playlist_id: pl.id.clone(),
+                        track_uris,
+                    });
                     state.set_toast(format!("Adding {added} track(s) to \"{}\".", pl.name));
+                } else {
+                    state.set_error("Local files cannot be added to Spotify playlists.");
                 }
             }
         } else if dragging_this {

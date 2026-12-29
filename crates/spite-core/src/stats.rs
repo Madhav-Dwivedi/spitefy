@@ -155,7 +155,7 @@ mod tests {
         };
         let t2 = TrackRef {
             id: "2".into(),
-            uri: "spite:local:C:/a.flac".into(),
+            uri: "local:file:C:/a.flac".into(),
             name: "Dawn".into(),
             artists: vec!["Local Artist".into()],
             album_name: "Morning".into(),

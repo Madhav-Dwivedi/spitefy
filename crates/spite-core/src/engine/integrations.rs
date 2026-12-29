@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use spite_api::{ConnectDevice, PlayOffset};
@@ -7,11 +8,11 @@ use spite_soloist::{SoloistCommand, SoloistStatus, SoloistUpdateOutcome};
 use spite_store::AppSettings;
 
 use super::{AppEngine, AppError};
-use crate::model::{JamSessionState, TrackRef};
+use crate::model::{JamSessionState, PlaybackTarget, TrackRef};
 
 impl AppEngine {
     pub async fn play_context(
-        &self,
+        self: &Arc<Self>,
         context_uri: &str,
         offset: Option<PlayOffset>,
         fallback_track_uri: Option<&str>,
@@ -24,7 +25,7 @@ impl AppEngine {
     }
 
     pub async fn play_context_with_fallback_uris(
-        &self,
+        self: &Arc<Self>,
         context_uri: &str,
         offset: Option<PlayOffset>,
         fallback_uris: &[String],
@@ -38,7 +39,7 @@ impl AppEngine {
     }
 
     pub async fn play_track_list(
-        &self,
+        self: &Arc<Self>,
         uris: &[String],
         start_index: usize,
     ) -> Result<(), AppError> {
@@ -62,7 +63,12 @@ impl AppEngine {
     }
 
     pub async fn save_soloist_api_key(&self, key: &str) -> Result<SoloistStatus, AppError> {
-        Ok(self.soloist.save_api_key(key).await?)
+        let status = self.soloist.save_api_key(key).await?;
+        // The first key is saved while Soloist has never been started, so start it now.
+        if !status.enabled && self.settings.lock().soloist_enabled {
+            return Ok(self.soloist.start().await);
+        }
+        Ok(status)
     }
 
     pub async fn check_soloist_update(&self) -> Result<SoloistUpdateOutcome, AppError> {
@@ -161,7 +167,7 @@ impl AppEngine {
             enabled: cfg.enabled,
             bands_db: cfg.bands_db,
             preamp_db: cfg.preamp_db,
-            replaygain_db: if cfg.replaygain_enabled { -3.0 } else { 0.0 },
+            replaygain_enabled: cfg.replaygain_enabled,
         });
         self.save_settings(|s| s.local_eq = cfg)?;
         Ok(())
@@ -176,6 +182,7 @@ impl AppEngine {
             let t = s.trim().to_owned();
             (!t.is_empty()).then_some(t)
         });
+        self.playback.set_local_output_device(cleaned.clone());
         self.save_settings(|s| s.audio_output_device_id = cleaned)?;
         Ok(())
     }
@@ -238,7 +245,7 @@ impl AppEngine {
     }
 
     pub async fn play_local_tracks(
-        &self,
+        self: &Arc<Self>,
         tracks: Vec<TrackRef>,
         start_index: usize,
     ) -> Result<(), AppError> {
@@ -474,8 +481,8 @@ impl AppEngine {
 
         let current_version = env!("CARGO_PKG_VERSION");
         match crate::updater::check_latest_release(&self.lyrics_http, current_version, None).await {
+            // The check time is not saved here: the banner has to return on the next launch.
             Ok(crate::updater::UpdateCheckOutcome::Available { release, .. }) => {
-                let _ = self.save_settings(|s| s.last_update_check_epoch = now);
                 if !force && release.tag == settings.dismissed_update_tag {
                     return Ok(crate::updater::UpdateState::UpToDate { checked_at: now });
                 }
@@ -534,9 +541,52 @@ impl AppEngine {
         Ok(())
     }
 
-    pub fn play_next(&self, track: TrackRef) {
+    /// Queues a track right after the current one and returns the message to show.
+    pub async fn play_next(&self, track: TrackRef) -> Result<String, AppError> {
+        let title = track.name.clone();
+        if let PlaybackTarget::RemoteConnect { device_name, .. } = self.playback.snapshot().target {
+            // Up Next only drives this computer; other devices have their own queue.
+            self.add_to_queue(&track.uri).await?;
+            return Ok(format!("Added to the queue on {device_name}: {title}"));
+        }
         self.playback.play_next(track);
         self.sync_state();
+        Ok(format!("Playing next: {title}"))
+    }
+
+    /// Jumps to a track in the shown queue without throwing away what follows it.
+    ///
+    /// `uris` are the clicked entry and everything after it, `index` is its position.
+    pub async fn play_queue_item(
+        self: &Arc<Self>,
+        index: usize,
+        uris: &[String],
+    ) -> Result<(), AppError> {
+        let Some(uri) = uris.first() else {
+            return Ok(());
+        };
+        if self.playback.queue_skip_to(index, uri) {
+            self.playback.next().await?;
+            self.sync_state();
+            return Ok(());
+        }
+        let queue = self.playback.queue();
+        let context_start = queue
+            .upcoming
+            .len()
+            .saturating_sub(queue.context_lookahead_count);
+        let context = self.playback.snapshot().context_uri.unwrap_or_default();
+        if !context.is_empty() && index >= context_start && index < queue.upcoming.len() {
+            return self
+                .play_context_with_fallback_uris(
+                    &context,
+                    Some(PlayOffset::Uri(uri.clone())),
+                    uris,
+                    0,
+                )
+                .await;
+        }
+        self.play_track_list(uris, 0).await
     }
 
     pub fn queue_reorder(&self, from: usize, to: usize) -> bool {
@@ -598,6 +648,7 @@ impl AppEngine {
         if !self.soloist.status().logged_in {
             return Err(AppError::Message(self.soloist.not_ready_message()));
         }
+        self.playback.stop_local_playback().await;
         self.playback.set_explicit_remote_device(false);
         self.playback.set_preferred_remote_device(None);
         self.playback.clear_connect_meta();
@@ -626,7 +677,16 @@ impl AppEngine {
     }
 
     pub async fn add_to_queue(&self, uri: &str) -> Result<(), AppError> {
-        self.playback.add_to_queue(uri).await?;
+        if self.playback.is_local_session() && !crate::playback::is_local_uri(uri) {
+            // Soloist is paused behind the local file, so its own queue would not be reached.
+            let mut track = self.playback.known_track(uri);
+            if track.name.is_empty() && !track.id.is_empty() {
+                track = TrackRef::from_api_track(&self.api.track(&track.id).await?);
+            }
+            self.playback.queue_virtual_append(track);
+        } else {
+            self.playback.add_to_queue(uri).await?;
+        }
         self.jam.record_local_queue();
         self.sync_state();
         Ok(())
@@ -654,6 +714,7 @@ impl AppEngine {
                 .as_ref()
                 .is_some_and(|d| d.name.eq_ignore_ascii_case(&soloist_name));
 
+        self.playback.stop_local_playback().await;
         if !is_soloist {
             // Stop & yield local Soloist BEFORE transferring so both devices never play at once.
             let _ = self.playback.deactivate_soloist().await;

@@ -366,13 +366,18 @@ fn context_lookahead_extends_unshuffled_playlist_queue_past_20_and_clears_on_shu
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[derive(Default)]
 struct MockLocalBackend {
     played: Mutex<Vec<String>>,
     stopped: Mutex<usize>,
+    volume: Mutex<Option<u8>>,
 }
 
 impl LocalPlaybackBackend for MockLocalBackend {
     fn play_local(&self, uri_or_path: &str) -> BoxFuture<'_, Result<(), String>> {
+        if uri_or_path.contains("missing") {
+            return Box::pin(async { Err("local file not found".to_owned()) });
+        }
         self.played.lock().push(uri_or_path.to_owned());
         Box::pin(async { Ok(()) })
     }
@@ -385,7 +390,8 @@ impl LocalPlaybackBackend for MockLocalBackend {
     fn seek(&self, _position_ms: u32) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
-    fn set_volume(&self, _volume: u8) -> BoxFuture<'_, Result<(), String>> {
+    fn set_volume(&self, volume: u8) -> BoxFuture<'_, Result<(), String>> {
+        *self.volume.lock() = Some(volume);
         Box::pin(async { Ok(()) })
     }
     fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
@@ -404,10 +410,7 @@ async fn local_queue_playback_next_prev_repeat_and_auto_advance_work() {
     let auth = SpotifyAuth::new(String::new());
     let api = SpotifyApiClient::new(auth);
     let soloist = SoloistManager::new(SoloistConfig::new(paths.soloist_root.clone()));
-    let mock = Arc::new(MockLocalBackend {
-        played: Mutex::new(Vec::new()),
-        stopped: Mutex::new(0),
-    });
+    let mock = Arc::new(MockLocalBackend::default());
     let ctrl = PlaybackController::new(soloist, api, Arc::clone(&store), Some(mock.clone()));
 
     let local_tracks: Vec<TrackRef> = (1..=3)
@@ -469,5 +472,140 @@ async fn local_queue_playback_next_prev_repeat_and_auto_advance_work() {
     ctrl.prev().await.unwrap();
     assert_eq!(ctrl.snapshot().current_track.unwrap().name, "Local 3");
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn local_controller(name: &str) -> (Arc<PlaybackController>, Arc<MockLocalBackend>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("spite_pb_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let paths = spite_store::AppPaths::in_dir(dir.clone());
+    paths.ensure_dirs().unwrap();
+    let store = Store::open(&paths.db_path).unwrap();
+    let api = SpotifyApiClient::new(SpotifyAuth::new(String::new()));
+    let soloist = SoloistManager::new(SoloistConfig::new(paths.soloist_root.clone()));
+    let mock = Arc::new(MockLocalBackend::default());
+    let ctrl = PlaybackController::new(soloist, api, store, Some(mock.clone()));
+    (ctrl, mock, dir)
+}
+
+fn local_file(name: &str) -> TrackRef {
+    let uri = format!("local:file:C:/Music/{name}.flac");
+    TrackRef {
+        id: uri.clone(),
+        uri,
+        name: name.to_owned(),
+        artists: vec!["Local Artist".into()],
+        duration_ms: 180_000,
+        source: TrackSource::Local(format!("C:/Music/{name}.flac").into()),
+        ..TrackRef::default()
+    }
+}
+
+fn finished(generation: u64) -> LocalAudioState {
+    LocalAudioState {
+        status: LocalPlaybackStatus::Idle,
+        path: None,
+        position_ms: 180_000,
+        generation,
+        finished_generation: generation,
+    }
+}
+
+fn soloist_playing(uri: &str) -> SoloistEvent {
+    SoloistEvent::PlaybackState(Box::new(SoloistSnapshot {
+        status: "playing".into(),
+        item: SoloistEntity {
+            uri: uri.into(),
+            name: "Spotify Song".into(),
+            duration_ms: 200_000,
+            ..Default::default()
+        },
+        is_active: true,
+        volume: 40,
+        ..Default::default()
+    }))
+}
+
+#[tokio::test]
+async fn spotify_state_does_not_replace_a_local_session() {
+    let (ctrl, _mock, dir) = local_controller("guard");
+    ctrl.play_local_track_list(vec![local_file("one"), local_file("two")], 0)
+        .await
+        .unwrap();
+
+    // Soloist reports its paused or stale track while the local file plays.
+    let event = soloist_playing("spotify:track:other");
+    assert!(ctrl.apply_soloist_event(&event).is_none());
+    // Right after the start this is an echo, not somebody taking over.
+    assert!(!ctrl.is_soloist_takeover(&event));
+    // Not signed in, so this would fail if it still asked Spotify for the player state.
+    ctrl.refresh_connect_state().await.unwrap();
+    assert_eq!(ctrl.snapshot().target, PlaybackTarget::Local);
+    assert_eq!(ctrl.snapshot().current_track.unwrap().name, "one");
+
+    // Once local playback is stopped, Spotify updates count again.
+    ctrl.stop_local_playback().await;
+    ctrl.apply_soloist_event(&event);
+    assert_eq!(ctrl.snapshot().target, PlaybackTarget::Soloist);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn local_files_in_up_next_play_locally_and_unplayable_ones_are_skipped() {
+    let (ctrl, mock, dir) = local_controller("upnext");
+    ctrl.play_local_track_list(vec![local_file("one"), local_file("two")], 0)
+        .await
+        .unwrap();
+    ctrl.queue_virtual_append(local_file("missing"));
+    ctrl.queue_virtual_append(local_file("queued"));
+
+    ctrl.handle_local_audio_state(&finished(1)).await;
+    assert_eq!(ctrl.snapshot().current_track.unwrap().name, "queued");
+    ctrl.handle_local_audio_state(&finished(2)).await;
+    assert_eq!(ctrl.snapshot().current_track.unwrap().name, "two");
+    assert_eq!(mock.played.lock().len(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn repeat_one_repeats_the_track_that_came_from_up_next() {
+    let (ctrl, _mock, dir) = local_controller("repeat");
+    ctrl.play_local_track_list(vec![local_file("one")], 0).await.unwrap();
+    ctrl.play_next(local_file("queued"));
+    ctrl.next().await.unwrap();
+    ctrl.set_repeat(RepeatMode::Track).await.unwrap();
+    ctrl.handle_local_audio_state(&finished(1)).await;
+    assert_eq!(ctrl.snapshot().current_track.unwrap().name, "queued");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn local_playback_keeps_the_volume_and_enters_play_history() {
+    let (ctrl, mock, dir) = local_controller("volume");
+    ctrl.restore_volume(30);
+    ctrl.play_local_track_list(vec![local_file("one")], 0).await.unwrap();
+    assert_eq!(*mock.volume.lock(), Some(30));
+    assert_eq!(ctrl.snapshot().volume, 30);
+
+    ctrl.set_volume(55).await.unwrap();
+    assert_eq!(ctrl.own_volume(), 55);
+    assert_eq!(ctrl.store.recent_history(5).unwrap().len(), 1);
+    assert!(ctrl.store.recent_spotify_history(5).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn up_next_is_watched_while_soloist_plays_and_returns_after_a_remote_device() {
+    let (ctrl, _mock, dir) = local_controller("watch");
+    ctrl.apply_soloist_event(&soloist_playing("spotify:track:now"));
+    assert!(!ctrl.has_pending_handoff());
+    ctrl.play_next(local_file("queued"));
+    assert!(ctrl.has_pending_handoff());
+
+    // A phone takes over, then playback comes back to this computer.
+    ctrl.set_remote_upcoming(Vec::new(), Vec::new());
+    assert_eq!(ctrl.queue().virtual_up_next_count, 0);
+    ctrl.apply_soloist_event(&soloist_playing("spotify:track:now"));
+    assert!(ctrl.has_pending_handoff());
     let _ = std::fs::remove_dir_all(&dir);
 }

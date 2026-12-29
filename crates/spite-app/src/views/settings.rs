@@ -270,6 +270,10 @@ fn draw_appearance(
                 }
             }
             ui.add_space(4.0);
+            if widgets::primary_btn(ui, "Open Theme Studio", accent).clicked() {
+                state.settings_overlay_open = false;
+                state.navigate(Route::ThemeStudio);
+            }
             if widgets::secondary_btn(ui, "Edit theme.conf").clicked() {
                 let conf = themes_dir.join("theme.conf");
                 match theme::ensure_theme_file(&conf, accent) {

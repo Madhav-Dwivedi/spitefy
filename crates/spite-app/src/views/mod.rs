@@ -20,6 +20,7 @@ pub mod settings;
 pub mod setup;
 pub mod sidebar;
 pub mod stats;
+pub mod theme_studio;
 pub mod titlebar;
 pub mod widgets;
 
@@ -285,7 +286,7 @@ impl SpiteApp {
                     });
                 }
             }
-            Route::Search | Route::Settings | Route::Setup => {}
+            Route::Search | Route::Settings | Route::Setup | Route::ThemeStudio => {}
         }
     }
 
@@ -861,6 +862,13 @@ impl SpiteApp {
                             Route::Stats => {
                                 stats::draw(ui, &mut self.state, &mut self.covers, accent, reqs)
                             }
+                            Route::ThemeStudio => theme_studio::draw(
+                                ui,
+                                &mut self.state,
+                                self.bridge.themes_dir(),
+                                accent,
+                                reqs,
+                            ),
                             Route::Playlist(id) => detail::draw_playlist(
                                 ui,
                                 id,

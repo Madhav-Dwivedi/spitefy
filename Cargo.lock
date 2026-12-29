@@ -4195,7 +4195,7 @@ dependencies = [
 
 [[package]]
 name = "spite-api"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "keyring",
@@ -4213,7 +4213,7 @@ dependencies = [
 
 [[package]]
 name = "spite-app"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -4240,7 +4240,7 @@ dependencies = [
 
 [[package]]
 name = "spite-audio"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "lofty",
  "log",
@@ -4255,7 +4255,7 @@ dependencies = [
 
 [[package]]
 name = "spite-cli"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "env_logger",
  "log",
@@ -4269,7 +4269,7 @@ dependencies = [
 
 [[package]]
 name = "spite-core"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "keyring",
  "log",
@@ -4293,7 +4293,7 @@ dependencies = [
 
 [[package]]
 name = "spite-discovery"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "log",
  "reqwest",
@@ -4308,7 +4308,7 @@ dependencies = [
 
 [[package]]
 name = "spite-lyrics"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "kakasi",
  "log",
@@ -4323,7 +4323,7 @@ dependencies = [
 
 [[package]]
 name = "spite-soloist"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "futures-util",
@@ -4343,7 +4343,7 @@ dependencies = [
 
 [[package]]
 name = "spite-store"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "directories",
  "log",

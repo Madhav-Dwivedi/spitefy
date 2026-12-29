@@ -328,8 +328,24 @@ fn audio_thread(
                 AudioCmd::Shutdown => break,
                 AudioCmd::SetVolume(vol) => {
                     volume = vol.min(100);
+                    let target_vol = f32::from(volume) / 100.0;
+                    if let Some((ref old_p, started, dur, ref mut start_vol)) = fading_out {
+                        *start_vol = start_vol.min(target_vol);
+                        let frac = (started.elapsed().as_secs_f32()
+                            / dur.as_secs_f32().max(0.05))
+                        .clamp(0.0, 1.0);
+                        old_p.set_volume(*start_vol * (1.0 - frac));
+                    }
                     if let Some(ref p) = player {
-                        p.set_volume(f32::from(volume) / 100.0);
+                        let applied = if let Some((started, dur)) = fading_in {
+                            let frac = (started.elapsed().as_secs_f32()
+                                / dur.as_secs_f32().max(0.05))
+                            .clamp(0.0, 1.0);
+                            target_vol * frac
+                        } else {
+                            target_vol
+                        };
+                        p.set_volume(applied);
                     }
                 }
                 AudioCmd::SetOutputDevice(name) => {
@@ -342,7 +358,30 @@ fn audio_thread(
                     crossfade_secs = secs.min(12);
                 }
                 AudioCmd::ClearQueuedNext => {
-                    queued_next = None;
+                    if queued_next.take().is_some()
+                        && let Some(old) = player.take()
+                    {
+                        let raw_pos =
+                            old.get_pos().as_millis().min(u128::from(u32::MAX)) as u32;
+                        state.position_ms = raw_pos.saturating_sub(gapless_offset_ms);
+                        gapless_offset_ms = 0;
+                        old.stop();
+                        if let Some(ref active_sink) = sink
+                            && state.path.is_some()
+                            && state.status != LocalPlaybackStatus::Idle
+                        {
+                            match reload_player(active_sink, &state, volume, &dsp) {
+                                Ok(reloaded) => player = Some(reloaded),
+                                Err(err) => {
+                                    log::warn!("failed to evict gapless queued track: {err}");
+                                    state.status = LocalPlaybackStatus::Idle;
+                                    state.path = None;
+                                    state.position_ms = 0;
+                                    let _ = state_tx.send(state.clone());
+                                }
+                            }
+                        }
+                    }
                 }
                 AudioCmd::Stop => {
                     if let Some(p) = player.take() {
@@ -360,10 +399,16 @@ fn audio_thread(
                     let _ = state_tx.send(state.clone());
                 }
                 AudioCmd::Pause(reply) => {
+                    if let Some((old_fade, _, _, _)) = fading_out.take() {
+                        old_fade.stop();
+                    }
+                    fading_in = None;
                     if let Some(ref p) = player {
                         p.pause();
+                        p.set_volume(f32::from(volume) / 100.0);
+                        let raw_pos = p.get_pos().as_millis().min(u128::from(u32::MAX)) as u32;
                         state.status = LocalPlaybackStatus::Paused;
-                        state.position_ms = p.get_pos().as_millis().min(u128::from(u32::MAX)) as u32;
+                        state.position_ms = raw_pos.saturating_sub(gapless_offset_ms);
                         let _ = state_tx.send(state.clone());
                     }
                     let _ = reply.send(Ok(()));
@@ -384,6 +429,7 @@ fn audio_thread(
                             .try_seek(Duration::from_millis(u64::from(position_ms)))
                             .map_err(|e| format!("seek unsupported for this file: {e:?}"));
                         if res.is_ok() {
+                            gapless_offset_ms = 0;
                             state.position_ms = position_ms;
                             let _ = state_tx.send(state.clone());
                         }
@@ -435,11 +481,12 @@ fn audio_thread(
                         reopen = false;
                     } else if crossfade_secs > 0 && prev_playing {
                         if let Some(old) = prev_player {
+                            let start_vol = old.volume().clamp(0.0, 1.0);
                             fading_out = Some((
                                 old,
                                 std::time::Instant::now(),
                                 Duration::from_secs(u64::from(crossfade_secs)),
-                                f32::from(volume) / 100.0,
+                                start_vol,
                             ));
                         }
                     } else if let Some(old) = prev_player {
@@ -499,13 +546,20 @@ fn audio_thread(
 
         // The device was changed in Settings or disappeared: move playback over.
         if reopen {
+            if let Some((old_fade, _, _, _)) = fading_out.take() {
+                old_fade.stop();
+            }
+            fading_in = None;
+            queued_next = None;
             if let Some(old) = player.take() {
                 if state.status != LocalPlaybackStatus::Idle && !device_lost.load(Ordering::Acquire)
                 {
-                    state.position_ms = old.get_pos().as_millis().min(u128::from(u32::MAX)) as u32;
+                    let raw_pos = old.get_pos().as_millis().min(u128::from(u32::MAX)) as u32;
+                    state.position_ms = raw_pos.saturating_sub(gapless_offset_ms);
                 }
                 old.stop();
             }
+            gapless_offset_ms = 0;
             sink = None;
             if state.path.is_some() && state.status != LocalPlaybackStatus::Idle {
                 let moved = open_sink(device.as_deref(), &device_lost).and_then(|opened| {

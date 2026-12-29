@@ -179,6 +179,8 @@ impl LocalPlaybackBackend for NoopLocalBackend {
     }
 }
 
+type GaplessQueued = (TrackRef, bool, Option<usize>, u64);
+
 pub struct PlaybackController {
     soloist: Arc<SoloistManager>,
     api: Arc<SpotifyApiClient>,
@@ -211,8 +213,9 @@ pub struct PlaybackController {
     own_volume: AtomicU8,
     local_gapless_enabled: AtomicBool,
     local_crossfade_secs: AtomicU8,
-    /// Pre-queued next local track for sample-accurate gapless promotion: `(track, from_virtual_queue, next_list_idx)`.
-    gapless_queued: Mutex<Option<(TrackRef, bool, Option<usize>)>>,
+    /// Pre-queued next local track for sample-accurate gapless promotion:
+    /// `(track, from_virtual_queue, next_list_idx, queued_at_generation)`.
+    gapless_queued: Mutex<Option<GaplessQueued>>,
     cmd_lock: AsyncMutex<()>,
 }
 
@@ -379,19 +382,28 @@ impl PlaybackController {
         self.refresh_context_lookahead_from_store();
     }
 
+    pub(super) fn invalidate_gapless_queued(&self) {
+        if self.gapless_queued.lock().take().is_some() {
+            self.local_backend.clear_queued_next();
+        }
+    }
+
     pub fn play_next(&self, track: TrackRef) {
         self.virtual_queue.lock().play_next(track);
+        self.invalidate_gapless_queued();
         self.refresh_virtual_queue_view();
     }
 
     pub fn queue_virtual_append(&self, track: TrackRef) {
         self.virtual_queue.lock().append(track);
+        self.invalidate_gapless_queued();
         self.refresh_virtual_queue_view();
     }
 
     pub fn queue_reorder(&self, from: usize, to: usize) -> bool {
         let changed = self.virtual_queue.lock().reorder(from, to);
         if changed {
+            self.invalidate_gapless_queued();
             self.refresh_virtual_queue_view();
         }
         changed
@@ -407,13 +419,16 @@ impl PlaybackController {
         for _ in 0..index {
             queue.remove(0);
         }
+        drop(queue);
         *self.handed_to_soloist.lock() = false;
+        self.invalidate_gapless_queued();
         true
     }
 
     pub fn queue_remove(&self, index: usize) -> bool {
         let removed = self.virtual_queue.lock().remove(index).is_some();
         if removed {
+            self.invalidate_gapless_queued();
             self.refresh_virtual_queue_view();
         }
         removed
@@ -421,6 +436,7 @@ impl PlaybackController {
 
     pub fn queue_clear_up_next(&self) {
         self.virtual_queue.lock().clear();
+        self.invalidate_gapless_queued();
         self.refresh_virtual_queue_view();
     }
 

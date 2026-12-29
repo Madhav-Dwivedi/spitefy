@@ -187,6 +187,9 @@ impl PlaybackController {
                     let chosen = tracks[idx].clone();
                     *self.local_queue.lock() = (tracks, idx);
                     *self.resume_soloist_after_local.lock() = false;
+                    if self.soloist.status().is_active {
+                        let _ = self.soloist.send_command(SoloistCommand::Pause).await;
+                    }
                     self.start_local_track_unlocked(chosen).await
                 } else {
                     Err(PlaybackError::Unavailable(
@@ -489,6 +492,7 @@ impl PlaybackController {
             }
             RouteTarget::Local => {
                 *self.local_shuffle.lock() = enabled;
+                self.invalidate_gapless_queued();
                 self.snapshot_tx.send_modify(|cur| {
                     cur.shuffle = enabled;
                 });
@@ -520,6 +524,7 @@ impl PlaybackController {
             }
             RouteTarget::Local => {
                 *self.local_repeat.lock() = mode;
+                self.invalidate_gapless_queued();
                 self.snapshot_tx.send_modify(|cur| {
                     cur.repeat = mode;
                 });

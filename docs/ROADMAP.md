@@ -2,6 +2,8 @@
 
 This document captures the phased design and engineering plan for **spitefy** following `v0.2.0`.
 
+> **Status:** **Completed (`v0.5.0`)** — All three phases (PRs `#3`–`#16`) have been implemented and merged into `main`. A few implementation details were refined for Windows reliability (e.g., `Shell_NotifyIconW` `NIF_INFO` tray balloon notifications for unpackaged `.exe` compatibility, `rodio::cpal` audio endpoint enumeration alongside a Windows Volume Mixer shortcut, and `.conf` theme files in Theme Studio).
+
 ---
 
 ## Guiding Principles & Guardrails
@@ -23,7 +25,7 @@ flowchart LR
 
 ---
 
-## Phase 1: `v0.3.0` — Seamless Discovery, Virtual Queue & Reliability Foundation
+## Phase 1: `v0.3.0` — Seamless Discovery, Virtual Queue & Reliability Foundation ✅ (PRs `#3`–`#6`)
 
 **Goal:** Make finding and queueing new music feel as effortless as native Spotify/Spotifast (strictly on official APIs), unlock editable and mixed Local+Spotify queues, and establish self-updating + runtime performance foundations.
 
@@ -86,7 +88,7 @@ flowchart LR
 
 ---
 
-## Phase 2: `v0.4.0` — Power-User UI, Lyrics Stage & Windows 11 Native Ergonomics
+## Phase 2: `v0.4.0` — Power-User UI, Lyrics Stage & Windows 11 Native Ergonomics ✅ (PRs `#7`–`#9`, `#14`–`#15`)
 
 **Goal:** Elevate daily desktop ergonomics to best-in-class Windows 11 native quality — fast keyboard/mouse workflows, richer Now Playing & Lyrics experience, and deep Windows shell integration.
 
@@ -139,7 +141,7 @@ flowchart LR
 
 ---
 
-## Phase 3: `v0.5.0` — Local Audio Pro, Stats/Wrapped, Smart Playlists & Theme Studio
+## Phase 3: `v0.5.0` — Local Audio Pro, Stats/Wrapped, Smart Playlists & Theme Studio ✅ (PRs `#10`–`#13`, `#16`)
 
 **Goal:** Turn `spitefy` into a complete personal music hub — audiophile-grade local playback, rich local listening analytics, rule-based library automation, and an in-app visual customization studio.
 

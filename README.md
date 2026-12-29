@@ -18,11 +18,12 @@ Native Rust desktop Spotify client for Windows built on the Personal-tier Spotif
 
 ## Capabilities
 
-- **Playback and Connect:** Streams Spotify audio locally through Spotify Soloist and controls remote Spotify Connect speakers and Jam sessions, with `disallows`-aware transport locking, Safe Queue mode, and unshuffled playlist/album context lookahead beyond the 20-track API limit.
-- **Discovery and mixes:** Combines Followed-Artist Release Radar, personalized ListenBrainz and Last.fm feeds, Song and Artist Radio Studio, Autoplay queue continuation, `"Don't Recommend"` SQLite filtering, and local **Made For You** mixes (`Daylist`, `Daily Mix 1–3`, `On Repeat`, `Repeat Rewind`, `Weekly Discovery`).
-- **Library and local files:** Manages playlists, collaborative/non-owned follows, local SQLite playlist folders (with drag-and-drop and Spotify folder JSON import), Liked Songs, dedicated Album views with in-album order and shuffle, and a local `FLAC` / `MP3` / `OGG` / `WAV` / `M4A` / `AAC` scanner and player (`lofty` + `rodio`).
-- **Lyrics and visuals:** Fetches syllable-, word-, and line-synced lyrics (LRCLib + NetEase TTML) with per-track timing offsets, alongside 31 data-driven theme presets, cover-reactive accent tinting, OpenGL or `wgpu` rendering, and Windows 11 Mica / Acrylic backdrops.
-- **Windows desktop integration:** Publishes metadata, artwork, and timeline controls to Windows System Media Transport Controls (SMTC), provides a system tray icon with close-to-tray behavior, enforces single-instance launches with `spotify:` URI forwarding, updates Discord Rich Presence over local named-pipe IPC, and scrobbles to ListenBrainz and Last.fm.
+- **Playback, Virtual Queue, and Connect:** Streams Spotify audio locally through Spotify Soloist and controls remote Spotify Connect speakers and Jam sessions, with `disallows`-aware transport locking, Safe Queue mode, and a `VirtualQueue` supporting mixed Local + Spotify playback, Play Next, drag-to-reorder, remove, clear, and save-as-playlist.
+- **Discovery and mixes:** Combines Followed-Artist Release Radar (with Windows tray alerts for new drops), personalized ListenBrainz and Last.fm feeds, Song and Artist Radio Studio, Artist **Fans Also Like** shelves, 12 empty-search Genre & Mood browse cards, 250ms-debounced unified Search (instant local + Spotify) with Search-to-Autoplay, `"Don't Recommend"` SQLite filtering, and local **Made For You** mixes (`Daylist`, `Daily Mix 1–3`, `On Repeat`, `Repeat Rewind`, `Weekly Discovery`).
+- **Library, Smart Playlists, and Local Audio Pro:** Manages playlists, collaborative/non-owned follows, local SQLite playlist folders (with drag-and-drop and Spotify folder JSON import), Liked Songs, multi-select track operations (`Ctrl+Click`, `Shift+Click`, `Ctrl+A`) with universal drag-and-drop, rule-based **Smart Playlists**, a **Duplicate Cleaner**, CSV/M3U8/XSPF playlist export, and an indexed `FLAC` / `MP3` / `OGG` / `WAV` / `M4A` / `AAC` local library (`Tracks | Albums | Artists | Folders`, live folder watcher, gapless playback, ReplayGain, and a 10-band biquad EQ popover).
+- **Listening Stats & Local Wrapped:** Tracks play history locally in SQLite with a dedicated **Stats** view featuring `7d` / `30d` / `This Year` / `All Time` timeframes, KPI cards, a 7×24 listening clock heatmap, Top Tracks/Artists/Albums, and 960×540 shareable PNG card export.
+- **Lyrics, Mini Player, and Theme Studio:** Fetches syllable-, word-, and line-synced lyrics (local sidecar `.lrc`, LRCLib, and NetEase TTML) with offline pure-Rust transliteration (Japanese Romaji, Korean Hangul, Chinese Pinyin, Cyrillic), click-to-seek, and per-track timing offsets; includes a 3-mode Mini Player (`Standard`, `MicroBar`, `LyricsStrip`), 31 built-in theme presets, an in-app **Theme & Kawarp Shader Studio**, OpenGL or `wgpu` rendering, and Windows 11 Mica / Acrylic backdrops.
+- **Windows desktop integration & updater:** Publishes metadata, artwork, and timeline controls to Windows SMTC, adds a Windows Taskbar thumbnail toolbar (`ITaskbarList3` Prev/Play-Pause/Next + progress), supports customizable in-app shortcuts and Win32 global hotkeys (`RegisterHotKey`), provides a Local Audio output device picker + Windows Volume Mixer shortcut, zero-CPU close-to-tray hiding, single-instance `spotify:` URI forwarding, Discord Rich Presence, ListenBrainz/Last.fm scrobbling, and an in-app GitHub Releases updater with `SHA256SUMS.txt` verification.
 
 ## Setup
 
@@ -76,19 +77,21 @@ cargo build --release -p spite-app -p spite-cli
 
 | Crate | Responsibility |
 | --- | --- |
-| `crates/spite-app` | `eframe` / `egui` desktop UI, OpenGL + `wgpu` Kawarp shader, themes, lyrics view, tray, SMTC, single-instance IPC, crash logger |
-| `crates/spite-core` | `AppEngine`, `PlaybackController`, Connect Jam coordinator, Autoplay scheduler, Discord IPC, ListenBrainz/Last.fm scrobbler |
-| `crates/spite-api` | Authorization Code + PKCE flow (`127.0.0.1:5589`) and Personal-tier OpenAPI REST client with quota/403 guards |
-| `crates/spite-soloist` | Official Spotify Soloist installer/updater, Windows Job Object supervisor, typed WebSocket client |
-| `crates/spite-store` | Bundled WAL SQLite database (`spite_v2.db`), playlist folders, cache/history pruning, atomic `settings_v2.json` |
-| `crates/spite-discovery` | Personalized mixes, Song/Artist Radio Studio, Fresh Releases, Release Radar, cached Spotify URI resolution |
-| `crates/spite-lyrics` | LRC, enhanced LRC, and TTML parsers alongside LRCLib + NetEase fetchers and per-track offset storage |
-| `crates/spite-audio` | Local filesystem scanner, `lofty` tag/artwork reader, and `rodio`/`symphonia` audio playback backend |
-| `crates/spite-cli` | Headless verification and automation CLI covering auth, Soloist, playback, Jam, discovery, scrobbling, and local files |
+| `crates/spite-app` | `eframe` / `egui` desktop UI, OpenGL + `wgpu` Kawarp shader, Theme Studio, 3-mode Mini Player, Stats view, tray, SMTC, Win32 Taskbar toolbar & global hotkeys, single-instance IPC, crash logger |
+| `crates/spite-core` | `AppEngine`, `PlaybackController` + `VirtualQueue`, Connect Jam coordinator, Autoplay scheduler, Listening Stats, Smart Playlists & Duplicate Cleaner, GitHub Releases updater, Discord IPC, ListenBrainz/Last.fm scrobbler |
+| `crates/spite-api` | Authorization Code + PKCE flow (`127.0.0.1:5589`) and Personal-tier OpenAPI REST client with single-flight GET coalescing and quota/403 guards |
+| `crates/spite-soloist` | Official Spotify Soloist installer/updater, `KeyVault` abstraction, Windows Job Object supervisor, typed WebSocket client |
+| `crates/spite-store` | Bundled WAL SQLite database (`spite_v2.db`, schema v7), playlist folders, smart playlists, local track index, cache/history management, atomic `settings_v2.json` |
+| `crates/spite-discovery` | Personalized mixes, Song/Artist Radio Studio, Genre/Mood browse cards, Fans Also Like, Fresh Releases, Release Radar, cached Spotify URI resolution |
+| `crates/spite-lyrics` | LRC, enhanced LRC, TTML, and local sidecar `.lrc` loaders, offline transliteration (Romaji/Hangul/Pinyin/Cyrillic), LRCLib + NetEase fetchers, and per-track offsets |
+| `crates/spite-audio` | Recursive filesystem scanner + `notify` folder watcher, `lofty` tag/artwork/ReplayGain reader, and `rodio`/`symphonia` gapless playback + 10-band biquad EQ DSP |
+| `crates/spite-cli` | Headless verification and automation CLI covering auth, Soloist, playback, Jam, discovery, stats, updates, scrobbling, and local files |
 
 Additional contributor notes and system boundaries are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Keyboard shortcuts
+
+In-app shortcuts and optional system-wide Windows hotkeys (`RegisterHotKey`) can be customized in **Settings -> Shortcuts & Hotkeys**. Default bindings:
 
 | Shortcut | Action |
 | --- | --- |
@@ -99,10 +102,11 @@ Additional contributor notes and system boundaries are documented in [docs/ARCHI
 | `Ctrl+F` | Filter tracks and shelves on the active page |
 | `Ctrl+,` | Open or close Settings overlay |
 | `Ctrl+M` | Toggle compact Mini Player window |
+| `Ctrl+A` | Select all tracks in the active track list |
 | `L` | Toggle full-screen Now Playing / Lyrics stage |
 | `M` | Mute / unmute volume |
 | `Ctrl+Q` | Quit application (bypasses Close to System Tray) |
-| `Esc` | Dismiss active menu, modal, filter, Now Playing, or Mini Player |
+| `Esc` | Dismiss active menu, modal, selection, filter, Now Playing, or Mini Player |
 
 ## Headless CLI reference
 
@@ -120,6 +124,8 @@ cargo run -p spite-cli -- radio song "<track>" --artist "<artist>" --popularity 
 cargo run -p spite-cli -- lyrics fetch "<title>" --artist "<artist>"
 cargo run -p spite-cli -- lyrics offset <track_key> <offset_ms>
 cargo run -p spite-cli -- local scan [dir]
+cargo run -p spite-cli -- stats [7d|30d|year|all]
+cargo run -p spite-cli -- update check
 cargo run -p spite-cli -- scrobble status
 cargo run -p spite-cli -- discord status
 ```

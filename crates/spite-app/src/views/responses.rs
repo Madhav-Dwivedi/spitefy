@@ -38,6 +38,25 @@ impl SpiteApp {
                     _ => None,
                 };
                 self.state.app = *next;
+                if let Some(track) = &self.state.app.playback.current_track {
+                    let is_playing =
+                        self.state.app.playback.status == spite_core::PlaybackStatus::Playing;
+                    let uri_changed =
+                        self.state.last_notified_track_uri.as_deref() != Some(track.uri.as_str());
+                    if self.state.had_initial_playback
+                        && is_playing
+                        && uri_changed
+                        && self.state.app.settings.track_change_notifications
+                        && !track.name.trim().is_empty()
+                    {
+                        let body = format!("{} — {}", track.name, track.artist_line());
+                        crate::win_tray::show_balloon("Now Playing", &body);
+                    }
+                    if is_playing || !self.state.had_initial_playback {
+                        self.state.last_notified_track_uri = Some(track.uri.clone());
+                    }
+                }
+                self.state.had_initial_playback = true;
                 if (!was_jam && self.state.app.jam.is_active())
                     || (next_remote_id.is_some() && next_remote_id != prev_remote_id)
                 {
@@ -69,15 +88,8 @@ impl SpiteApp {
                 }
             }
             UiResponse::Event(ev) => match *ev {
-                AppEvent::TrackChanged(track) => {
-                    if self.state.app.settings.track_change_notifications
-                        && !track.name.trim().is_empty()
-                    {
-                        let body = format!("{} — {}", track.name, track.artist_line());
-                        crate::win_tray::show_balloon("Now Playing", &body);
-                    }
-                }
-                AppEvent::PlaybackUpdated(_)
+                AppEvent::TrackChanged(_)
+                | AppEvent::PlaybackUpdated(_)
                 | AppEvent::AuthUpdated(_)
                 | AppEvent::SoloistUpdated(_) => {}
                 AppEvent::Toast(msg) => self.state.set_toast(msg),

@@ -174,6 +174,8 @@ pub struct SimpleTrack {
     pub is_local: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub artists: Vec<SimpleArtist>,
+    #[serde(default)]
+    pub is_playable: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +204,8 @@ pub struct Track {
     pub album: SimpleAlbum,
     #[serde(default)]
     pub popularity: Option<u32>,
+    #[serde(default)]
+    pub is_playable: Option<bool>,
 }
 
 impl Track {

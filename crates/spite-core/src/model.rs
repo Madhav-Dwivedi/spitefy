@@ -33,6 +33,8 @@ pub struct TrackRef {
     pub cover_url: String,
     pub duration_ms: u32,
     pub explicit: bool,
+    #[serde(default)]
+    pub is_unavailable: bool,
     pub source: TrackSource,
 }
 
@@ -62,6 +64,7 @@ impl TrackRef {
             cover_url: entity.cover_url.clone(),
             duration_ms: entity.duration_ms,
             explicit: entity.explicit,
+            is_unavailable: false,
             source: TrackSource::Spotify,
         })
     }
@@ -84,6 +87,7 @@ impl TrackRef {
             cover_url,
             duration_ms: track.duration_ms,
             explicit: track.explicit,
+            is_unavailable: track.is_playable == Some(false),
             source: if track.is_local {
                 TrackSource::Local(PathBuf::new())
             } else {
@@ -109,6 +113,7 @@ impl TrackRef {
             cover_url,
             duration_ms: track.duration_ms,
             explicit: track.explicit,
+            is_unavailable: track.is_playable == Some(false),
             source: if track.is_local {
                 TrackSource::Local(PathBuf::new())
             } else {
@@ -133,6 +138,7 @@ impl TrackRef {
                 .unwrap_or_default(),
             duration_ms: meta.duration_ms,
             explicit: false,
+            is_unavailable: false,
             source: TrackSource::Local(meta.path.clone()),
         }
     }

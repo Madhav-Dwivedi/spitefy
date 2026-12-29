@@ -38,15 +38,24 @@ pub struct CoverCache {
 }
 
 impl CoverCache {
+    #[allow(dead_code)]
     pub fn new(rt: Handle) -> Self {
+        Self::new_with_proxy(rt, "system", "")
+    }
+
+    pub fn new_with_proxy(rt: Handle, proxy_mode: &str, proxy_url: &str) -> Self {
         let (tx, rx) = mpsc::channel();
         let (static_tx, static_rx) = mpsc::channel();
-        let http = reqwest::Client::builder()
-            .user_agent("spitefy/0.2.0")
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = spite_api::apply_proxy(
+            reqwest::Client::builder()
+                .user_agent("spitefy/0.2.0")
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(15)),
+            proxy_mode,
+            proxy_url,
+        )
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             http,
             rt,

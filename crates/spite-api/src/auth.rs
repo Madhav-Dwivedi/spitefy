@@ -284,6 +284,14 @@ pub struct SpotifyAuth {
 
 impl SpotifyAuth {
     pub fn new(initial_client_id: impl Into<String>) -> Arc<Self> {
+        Self::new_with_proxy(initial_client_id, "system", "")
+    }
+
+    pub fn new_with_proxy(
+        initial_client_id: impl Into<String>,
+        proxy_mode: &str,
+        proxy_url: &str,
+    ) -> Arc<Self> {
         let client_id = validate_client_id(&initial_client_id.into()).unwrap_or_default();
         let initial_session = AuthSession {
             client_id: client_id.clone(),
@@ -291,12 +299,16 @@ impl SpotifyAuth {
         };
         let initial_status = build_status(&initial_session);
         let (status_tx, _) = watch::channel(initial_status);
-        let http = Client::builder()
-            .user_agent("spitefy/0.2.0")
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let http = crate::apply_proxy(
+            Client::builder()
+                .user_agent("spitefy/0.2.0")
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(20)),
+            proxy_mode,
+            proxy_url,
+        )
+        .build()
+        .unwrap_or_else(|_| Client::new());
         Arc::new(Self {
             http,
             redirect_uri: REDIRECT_URI.to_owned(),

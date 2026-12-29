@@ -155,15 +155,26 @@ impl AppEngine {
         let _ = store.purge_expired_cache();
         let _ = store.prune_play_history(PLAY_HISTORY_LIMIT);
         let settings = AppSettings::load_or_default(&paths.settings_path);
-        apply_proxy_env(&settings);
-        let auth = SpotifyAuth::new(settings.spotify_client_id.clone());
-        let api = SpotifyApiClient::new(Arc::clone(&auth));
-        let lyrics_http = reqwest::Client::builder()
-            .user_agent("spitefy/0.2.0")
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let auth = SpotifyAuth::new_with_proxy(
+            settings.spotify_client_id.clone(),
+            &settings.proxy_mode,
+            &settings.proxy_url,
+        );
+        let api = SpotifyApiClient::new_with_proxy(
+            Arc::clone(&auth),
+            &settings.proxy_mode,
+            &settings.proxy_url,
+        );
+        let lyrics_http = spite_api::apply_proxy(
+            reqwest::Client::builder()
+                .user_agent("spitefy/0.2.0")
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(15)),
+            &settings.proxy_mode,
+            &settings.proxy_url,
+        )
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
 
         let mut soloist_cfg = SoloistConfig::new(paths.soloist_root.clone());
         soloist_cfg.cache_limit_mb = settings.soloist_cache_limit_mb;
@@ -204,10 +215,12 @@ impl AppEngine {
         };
         let autoplay = Arc::new(AutoplayCoordinator::new(settings.autoplay_enabled));
         let jam = Arc::new(JamCoordinator::new());
-        let scrobble = ScrobbleManager::new(
+        let scrobble = ScrobbleManager::new_with_proxy(
             settings.scrobble_listenbrainz,
             settings.scrobble_lastfm,
             settings.lastfm_api_key.clone(),
+            &settings.proxy_mode,
+            &settings.proxy_url,
         );
         let discord = DiscordRpcManager::new(
             settings.discord_rpc_enabled,
@@ -570,34 +583,6 @@ impl AppEngine {
             }
             changed
         });
-    }
-}
-
-/// Applies user-configured HTTP/SOCKS5 proxy settings to process env vars at boot
-/// so all `reqwest` clients (`system-proxy` + `socks`) honor the choice uniformly.
-fn apply_proxy_env(settings: &AppSettings) {
-    match settings.proxy_mode.trim().to_ascii_lowercase().as_str() {
-        "manual" => {
-            let url = settings.proxy_url.trim();
-            if spite_store::validate_proxy_config("manual", url).is_ok() {
-                // SAFETY: called once during `AppEngine::boot` before spawning worker threads.
-                unsafe {
-                    std::env::set_var("HTTP_PROXY", url);
-                    std::env::set_var("HTTPS_PROXY", url);
-                    std::env::set_var("ALL_PROXY", url);
-                }
-            }
-        }
-        "none" => {
-            // SAFETY: called once during `AppEngine::boot` before spawning worker threads.
-            unsafe {
-                std::env::set_var("NO_PROXY", "*");
-                std::env::remove_var("HTTP_PROXY");
-                std::env::remove_var("HTTPS_PROXY");
-                std::env::remove_var("ALL_PROXY");
-            }
-        }
-        _ => {}
     }
 }
 

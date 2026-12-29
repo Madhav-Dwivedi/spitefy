@@ -217,6 +217,7 @@ pub fn draw(
                 filter: filter.clone(),
                 sort: state.liked_sort,
                 group: None,
+                show_unavailable: state.app.settings.show_unavailable_tracks,
             });
             if table.rows.is_empty() {
                 home::empty_panel(ui, &format!("No liked songs match \"{filter}\"."));
@@ -490,6 +491,7 @@ fn draw_local_files(
         filter: filter.clone(),
         sort: state.local_sort,
         group: group_by.zip(state.local_group_filter.clone()),
+        show_unavailable: true,
     });
 
     egui::Frame::NONE

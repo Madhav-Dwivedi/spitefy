@@ -9,7 +9,7 @@ use spite_core::{
     TrackQuery, TrackRef, UpdateState,
 };
 use spite_discovery::{
-    CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, RadioSeed, RecencyWindow,
+    CreatedForPlaylist, DiscoveryPopularity, FlowMode, RadioMixResult, RadioSeed, RecencyWindow,
     ResolvedLbPlaylist,
 };
 use spite_soloist::RepeatMode;
@@ -107,6 +107,10 @@ pub enum UiRequest {
         seed: RadioSeed,
         popularity: DiscoveryPopularity,
         limit: usize,
+        flow_mode: FlowMode,
+        target_energy: Option<f32>,
+        target_valence: Option<f32>,
+        target_bpm: Option<f32>,
     },
     SaveRadioAsPlaylist {
         name: String,

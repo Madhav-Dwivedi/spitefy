@@ -2,7 +2,7 @@
 
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Stroke, Ui, vec2};
 use spite_core::{PlaybackStatus, TrackRef};
-use spite_discovery::{DiscoveryPopularity, RadioSeed};
+use spite_discovery::{DiscoveryPopularity, FlowMode, RadioSeed};
 
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
@@ -35,11 +35,21 @@ pub fn start_radio(
     state.loading_radio = true;
     state.now_playing_open = false;
     state.navigate(Route::Discover);
+    let target_bpm = state
+        .radio_bpm_input
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && (40.0..=240.0).contains(v));
     reqs.push(UiRequest::BuildRadio {
         generation,
         seed,
         popularity: state.radio_popularity,
         limit: 16,
+        flow_mode: state.radio_flow,
+        target_energy: state.radio_energy_preset,
+        target_valence: state.radio_valence_preset,
+        target_bpm,
     });
 }
 
@@ -397,7 +407,70 @@ fn draw_radio_studio(
                         theme::text_dim(),
                     ));
                 }
+                if widgets::chip(
+                    ui,
+                    if state.radio_dials_open {
+                        "Hide Vibe & Flow"
+                    } else {
+                        "Vibe & DJ Flow"
+                    },
+                    state.radio_dials_open || state.radio_flow != FlowMode::Default,
+                    accent,
+                )
+                .clicked()
+                {
+                    state.radio_dials_open = !state.radio_dials_open;
+                }
             });
+
+            if state.radio_dials_open {
+                ui.add_space(8.0);
+                widgets::row_wrapped_centered(ui, 30.0, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    ui.label(fonts::rich_regular("Flow:", 12.5, theme::text_dim()));
+                    for mode in FlowMode::ALL {
+                        if widgets::chip(ui, mode.label(), state.radio_flow == mode, accent)
+                            .clicked()
+                        {
+                            state.radio_flow = mode;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                widgets::row_wrapped_centered(ui, 30.0, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    ui.label(fonts::rich_regular("Energy:", 12.5, theme::text_dim()));
+                    for (lbl, val) in [
+                        ("Any", None),
+                        ("Chill", Some(0.28_f32)),
+                        ("Balanced", Some(0.55)),
+                        ("High", Some(0.84)),
+                    ] {
+                        if widgets::chip(ui, lbl, state.radio_energy_preset == val, accent)
+                            .clicked()
+                        {
+                            state.radio_energy_preset = val;
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.label(fonts::rich_regular("Mood:", 12.5, theme::text_dim()));
+                    for (lbl, val) in [
+                        ("Any", None),
+                        ("Moody", Some(0.25_f32)),
+                        ("Neutral", Some(0.55)),
+                        ("Upbeat", Some(0.85)),
+                    ] {
+                        if widgets::chip(ui, lbl, state.radio_valence_preset == val, accent)
+                            .clicked()
+                        {
+                            state.radio_valence_preset = val;
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.label(fonts::rich_regular("Target BPM:", 12.5, theme::text_dim()));
+                    widgets::text_input(ui, &mut state.radio_bpm_input, 72.0, "e.g. 124");
+                });
+            }
 
             if let Some(mix) = state.radio_mix.clone() {
                 ui.add_space(12.0);
@@ -413,6 +486,24 @@ fn draw_radio_studio(
                         theme::text(),
                     ));
                     theme::status_pill(ui, mix.source.label(), accent);
+                    if mix.flow_mode != FlowMode::Default {
+                        theme::status_pill(ui, mix.flow_mode.label(), accent);
+                    }
+                    if !mix.audio_badges.is_empty() {
+                        let sample_badges: Vec<String> = mix
+                            .tracks
+                            .iter()
+                            .filter_map(|t| mix.audio_badges.get(&t.id)?.format_pill())
+                            .take(3)
+                            .collect();
+                        if !sample_badges.is_empty() {
+                            ui.label(fonts::rich_regular(
+                                sample_badges.join(" · "),
+                                11.5,
+                                theme::text_faint(),
+                            ));
+                        }
+                    }
                     if mix.quota_limited {
                         theme::status_pill(
                             ui,

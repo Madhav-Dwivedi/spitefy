@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use spite_api::{Artist, TimeRange, Track as ApiTrack};
 use spite_discovery::{
-    DiscoveryEngine, DiscoveryPopularity, RadioMixResult, RadioOptions, RadioSeed, RecencyWindow,
-    ResolvedLbPlaylist, TasteProfile,
+    DiscoveryEngine, DiscoveryPopularity, FlowMode, RadioMixResult, RadioOptions, RadioSeed,
+    RecencyWindow, ResolvedLbPlaylist, TasteProfile,
 };
 use spite_store::BlocklistEntry;
 
@@ -254,12 +254,30 @@ impl AppEngine {
         popularity: DiscoveryPopularity,
         limit: usize,
     ) -> Result<RadioMixResult, AppError> {
-        let key = {
+        self.build_radio_with_flow(seed, popularity, limit, FlowMode::Default, None, None, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn build_radio_with_flow(
+        &self,
+        seed: RadioSeed,
+        popularity: DiscoveryPopularity,
+        limit: usize,
+        flow_mode: FlowMode,
+        target_energy: Option<f32>,
+        target_valence: Option<f32>,
+        target_bpm: Option<f32>,
+    ) -> Result<RadioMixResult, AppError> {
+        let (key, reccobeats_enabled) = {
             let s = self.settings.lock();
             let trimmed = s.lastfm_api_key.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            (
+                (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                s.reccobeats_enabled,
+            )
         };
-        Ok(self
+        let mut mix = self
             .discovery
             .build_radio(RadioOptions {
                 seed,
@@ -271,7 +289,27 @@ impl AppEngine {
                 allow_network_resolve: true,
                 include_seed_track: true,
             })
-            .await?)
+            .await?;
+        if reccobeats_enabled
+            && (target_energy.is_some() || target_valence.is_some() || target_bpm.is_some())
+        {
+            mix = self
+                .discovery
+                .enrich_radio_with_acoustic_dials(
+                    mix,
+                    target_energy,
+                    target_valence,
+                    target_bpm,
+                    popularity,
+                    limit,
+                )
+                .await;
+        }
+        let mix = self
+            .discovery
+            .sequence_radio_mix(mix, flow_mode, reccobeats_enabled)
+            .await;
+        Ok(mix)
     }
 
     pub async fn save_radio_as_playlist(

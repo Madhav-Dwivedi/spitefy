@@ -65,7 +65,22 @@ pub(super) async fn handle(
             seed,
             popularity,
             limit,
-        } => match engine.build_radio(seed, popularity, limit).await {
+            flow_mode,
+            target_energy,
+            target_valence,
+            target_bpm,
+        } => match engine
+            .build_radio_with_flow(
+                seed,
+                popularity,
+                limit,
+                flow_mode,
+                target_energy,
+                target_valence,
+                target_bpm,
+            )
+            .await
+        {
             Ok(mix) => {
                 let refs: Vec<TrackRef> = mix.tracks.iter().map(TrackRef::from_api_track).collect();
                 check_saved_batch(engine, &refs, tx).await;

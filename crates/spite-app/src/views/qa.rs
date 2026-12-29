@@ -987,6 +987,7 @@ impl SpiteApp {
                     make_api_track("qa-rad-4", "Sit Next to Me", "Foster The People", "Sacred Hearts Club", 243_000),
                 ],
                 quota_limited: false,
+                ..RadioMixResult::default()
             });
         }
         if self.state.discover.created_for_playlists.is_empty() {

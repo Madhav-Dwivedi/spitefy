@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use spite_core::AppEngine;
-use spite_discovery::{DiscoveryPopularity, RadioSeed};
+use spite_discovery::{DiscoveryPopularity, FlowMode, RadioSeed};
 use spite_soloist::{SoloistCommand, SoloistEvent};
 use spite_store::AppPaths;
 
@@ -574,6 +574,7 @@ async fn cmd_radio(engine: &AppEngine, args: &[String]) -> Result<(), String> {
         );
     };
     let mut popularity = DiscoveryPopularity::from_key(&engine.state().settings.discovery_popularity);
+    let mut flow_mode = FlowMode::Default;
     let mut rest: Vec<String> = Vec::new();
     let mut artist_flag: Option<String> = None;
     let mut i = 1;
@@ -584,6 +585,13 @@ async fn cmd_radio(engine: &AppEngine, args: &[String]) -> Result<(), String> {
                     .get(i + 1)
                     .ok_or_else(|| "missing value after --popularity".to_owned())?;
                 popularity = DiscoveryPopularity::from_key(val);
+                i += 2;
+            }
+            "--flow" | "-f" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value after --flow".to_owned())?;
+                flow_mode = FlowMode::from_key(val);
                 i += 2;
             }
             "--artist" | "-a" => {
@@ -638,7 +646,7 @@ async fn cmd_radio(engine: &AppEngine, args: &[String]) -> Result<(), String> {
     };
 
     let mix = engine
-        .build_radio(seed, popularity, 15)
+        .build_radio_with_flow(seed, popularity, 15, flow_mode, None, None, None)
         .await
         .map_err(|e| e.to_string())?;
     println!(

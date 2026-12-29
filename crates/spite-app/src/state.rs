@@ -9,7 +9,7 @@ use spite_core::{
     SearchBundle, SmartPlaylistSpec, StatsRange, TrackRef,
 };
 use spite_discovery::{
-    CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, ResolvedLbPlaylist,
+    CreatedForPlaylist, DiscoveryPopularity, FlowMode, RadioMixResult, ResolvedLbPlaylist,
 };
 use spite_store::{BlocklistEntry, PlaylistFolder};
 
@@ -271,6 +271,11 @@ pub struct UiState {
     pub radio_seed_artist: String,
     pub radio_seed_track: String,
     pub radio_popularity: DiscoveryPopularity,
+    pub radio_flow: FlowMode,
+    pub radio_energy_preset: Option<f32>,
+    pub radio_valence_preset: Option<f32>,
+    pub radio_bpm_input: String,
+    pub radio_dials_open: bool,
     pub radio_mix: Option<RadioMixResult>,
     pub radio_generation: u64,
     pub radio_auto_play_gen: Option<u64>,
@@ -488,6 +493,11 @@ impl UiState {
             radio_seed_artist: String::new(),
             radio_seed_track: String::new(),
             radio_popularity,
+            radio_flow: FlowMode::Default,
+            radio_energy_preset: None,
+            radio_valence_preset: None,
+            radio_bpm_input: String::new(),
+            radio_dials_open: false,
             radio_mix: None,
             radio_generation: 0,
             radio_auto_play_gen: None,

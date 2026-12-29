@@ -9,6 +9,10 @@ use tokio::sync::Semaphore;
 use crate::art::{self, ProcessedArt};
 
 const MAX_CACHED_TEXTURES: usize = 256;
+const MAX_PENDING_FETCHES: usize = 64;
+const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+const MAX_IMAGE_DIM: u32 = 4096;
+const MAX_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_UPLOADS_PER_FRAME: usize = 6;
 const MAX_CONCURRENT_FETCHES: usize = 8;
 const FAILED_RETRY_TTL: Duration = Duration::from_secs(60);
@@ -75,6 +79,13 @@ impl CoverCache {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.textures.clear();
+        self.processed.clear();
+        self.last_used.clear();
+        self.failed.clear();
+    }
+
     fn touch_lru(&mut self, key: &str) {
         self.access_tick = self.access_tick.wrapping_add(1);
         let tick = self.access_tick;
@@ -119,6 +130,9 @@ impl CoverCache {
                     }
                 }
                 Err(()) => {
+                    if self.failed.len() > 256 {
+                        self.failed.retain(|_, at| at.elapsed() < FAILED_RETRY_TTL);
+                    }
                     self.failed.insert(url, Instant::now());
                 }
             }
@@ -219,7 +233,7 @@ impl CoverCache {
     }
 
     fn enqueue_fetch(&mut self, ctx: &egui::Context, trimmed: &str) {
-        if self.pending.contains(trimmed) {
+        if self.pending.contains(trimmed) || self.pending.len() >= MAX_PENDING_FETCHES {
             return;
         }
         let key = trimmed.to_owned();
@@ -238,25 +252,65 @@ impl CoverCache {
     }
 }
 
+async fn read_capped_local_file(path: &str) -> Result<Vec<u8>, ()> {
+    let meta = tokio::fs::metadata(path).await.map_err(|_| ())?;
+    if meta.len() as usize > MAX_IMAGE_BYTES {
+        return Err(());
+    }
+    let bytes = tokio::fs::read(path).await.map_err(|_| ())?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(());
+    }
+    Ok(bytes)
+}
+
 async fn fetch_and_decode(http: &reqwest::Client, url: &str) -> Result<DecodedCover, ()> {
     let bytes = if let Some(local_path) = url.strip_prefix("local_art:") {
-        tokio::fs::read(local_path).await.map_err(|_| ())?
+        read_capped_local_file(local_path).await?
     } else if !url.starts_with("http://") && !url.starts_with("https://") {
-        tokio::fs::read(url).await.map_err(|_| ())?
+        read_capped_local_file(url).await?
     } else {
-        let resp = http.get(url).send().await.map_err(|_| ())?;
+        let mut resp = http.get(url).send().await.map_err(|_| ())?;
         if !resp.status().is_success() {
             return Err(());
         }
-        resp.bytes().await.map_err(|_| ())?.to_vec()
+        if resp
+            .content_length()
+            .is_some_and(|len| len as usize > MAX_IMAGE_BYTES)
+        {
+            return Err(());
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|_| ())? {
+            if buf.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                return Err(());
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        buf
     };
     tokio::task::spawn_blocking(move || decode_cover(&bytes))
         .await
         .map_err(|_| ())?
 }
 
+fn load_bounded_image(bytes: &[u8]) -> Result<image::DynamicImage, ()> {
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(());
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| ())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+    reader.limits(limits);
+    reader.decode().map_err(|_| ())
+}
+
 fn decode_static_cover(bytes: &[u8]) -> Result<egui::ColorImage, ()> {
-    let img = image::load_from_memory(bytes).map_err(|_| ())?;
+    let img = load_bounded_image(bytes)?;
     let thumb = if img.width() > 384 || img.height() > 384 {
         img.thumbnail(384, 384)
     } else {
@@ -272,7 +326,7 @@ fn decode_static_cover(bytes: &[u8]) -> Result<egui::ColorImage, ()> {
 }
 
 fn decode_cover(bytes: &[u8]) -> Result<DecodedCover, ()> {
-    let img = image::load_from_memory(bytes).map_err(|_| ())?;
+    let img = load_bounded_image(bytes)?;
     let thumb = if img.width() > 384 || img.height() > 384 {
         img.thumbnail(384, 384)
     } else {

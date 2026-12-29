@@ -106,6 +106,8 @@ impl Store {
             [],
         )?;
         guard.execute("DELETE FROM artist_releases", [])?;
+        guard.execute("DELETE FROM playlist_tracks", [])?;
+        guard.execute("DELETE FROM playlist_snapshots", [])?;
         Ok(())
     }
 
@@ -173,35 +175,39 @@ impl Store {
             return Ok(out);
         }
         let guard = self.conn.lock();
-        let mut stmt = guard.prepare(
-            "SELECT track_id, bpm, energy, danceability, valence, acousticness,
-                    instrumentalness, speechiness, liveness, loudness, key_pc, mode,
-                    source, fetched_at
-             FROM audio_features_cache
-             WHERE track_id = ?1",
-        )?;
-        for id in track_ids {
-            if let Some(row) = stmt
-                .query_row(params![id], |r| {
-                    Ok(AudioFeaturesRow {
-                        track_id: r.get(0)?,
-                        bpm: r.get::<_, Option<f64>>(1)?.map(|v| v as f32),
-                        energy: r.get::<_, Option<f64>>(2)?.map(|v| v as f32),
-                        danceability: r.get::<_, Option<f64>>(3)?.map(|v| v as f32),
-                        valence: r.get::<_, Option<f64>>(4)?.map(|v| v as f32),
-                        acousticness: r.get::<_, Option<f64>>(5)?.map(|v| v as f32),
-                        instrumentalness: r.get::<_, Option<f64>>(6)?.map(|v| v as f32),
-                        speechiness: r.get::<_, Option<f64>>(7)?.map(|v| v as f32),
-                        liveness: r.get::<_, Option<f64>>(8)?.map(|v| v as f32),
-                        loudness: r.get::<_, Option<f64>>(9)?.map(|v| v as f32),
-                        key_pc: r.get(10)?,
-                        mode: r.get(11)?,
-                        source: r.get(12)?,
-                        fetched_at: r.get(13)?,
-                    })
+        for chunk in track_ids.chunks(400) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT track_id, bpm, energy, danceability, valence, acousticness,
+                        instrumentalness, speechiness, liveness, loudness, key_pc, mode,
+                        source, fetched_at
+                 FROM audio_features_cache
+                 WHERE track_id IN ({placeholders})"
+            );
+            let mut stmt = guard.prepare(&sql)?;
+            let params_vec: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let rows = stmt.query_map(params_vec.as_slice(), |r| {
+                Ok(AudioFeaturesRow {
+                    track_id: r.get(0)?,
+                    bpm: r.get::<_, Option<f64>>(1)?.map(|v| v as f32),
+                    energy: r.get::<_, Option<f64>>(2)?.map(|v| v as f32),
+                    danceability: r.get::<_, Option<f64>>(3)?.map(|v| v as f32),
+                    valence: r.get::<_, Option<f64>>(4)?.map(|v| v as f32),
+                    acousticness: r.get::<_, Option<f64>>(5)?.map(|v| v as f32),
+                    instrumentalness: r.get::<_, Option<f64>>(6)?.map(|v| v as f32),
+                    speechiness: r.get::<_, Option<f64>>(7)?.map(|v| v as f32),
+                    liveness: r.get::<_, Option<f64>>(8)?.map(|v| v as f32),
+                    loudness: r.get::<_, Option<f64>>(9)?.map(|v| v as f32),
+                    key_pc: r.get(10)?,
+                    mode: r.get(11)?,
+                    source: r.get(12)?,
+                    fetched_at: r.get(13)?,
                 })
-                .optional()?
-            {
+            })?;
+            for row in rows.flatten() {
                 out.insert(row.track_id.clone(), row);
             }
         }

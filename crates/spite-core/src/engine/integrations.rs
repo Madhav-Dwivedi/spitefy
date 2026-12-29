@@ -217,11 +217,19 @@ impl AppEngine {
     }
 
     pub fn storage_usage(&self) -> StorageUsageSummary {
-        let db_bytes = std::fs::metadata(&self.paths.db_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let cover_cache_bytes = dir_size_bytes(&self.paths.data_dir.join("covers"))
-            + dir_size_bytes(&self.paths.data_dir.join("local_covers"));
+        let db_file = |suffix: &str| {
+            let mut os = self.paths.db_path.as_os_str().to_os_string();
+            os.push(suffix);
+            std::fs::metadata(std::path::PathBuf::from(os))
+                .map(|m| m.len())
+                .unwrap_or(0)
+        };
+        let db_bytes = db_file("")
+            .saturating_add(db_file("-wal"))
+            .saturating_add(db_file("-shm"));
+        let cover_cache_bytes = dir_size_bytes(&self.paths.cache_dir.join("local_covers"))
+            .saturating_add(dir_size_bytes(&self.paths.cache_dir.join("covers")))
+            .saturating_add(dir_size_bytes(&self.paths.cache_dir.join("lyrics")));
         let soloist_cache_bytes = dir_size_bytes(&self.paths.soloist_root.join("cache"));
         let logs_bytes = dir_size_bytes(&self.paths.logs_dir);
         StorageUsageSummary {
@@ -234,16 +242,29 @@ impl AppEngine {
 
     pub fn clear_cover_cache(&self) -> Result<u64, AppError> {
         let mut freed = 0_u64;
-        for sub in ["covers", "local_covers"] {
-            let dir = self.paths.data_dir.join(sub);
+        for dir in [
+            self.paths.cache_dir.join("local_covers"),
+            self.paths.cache_dir.join("covers"),
+            self.paths.cache_dir.join("lyrics"),
+        ] {
             freed = freed.saturating_add(clear_dir_contents(&dir));
         }
         Ok(freed)
     }
 
-    pub fn clear_soloist_cache(&self) -> Result<u64, AppError> {
+    pub async fn clear_soloist_cache(&self) -> Result<u64, AppError> {
+        let was_enabled = self.settings().soloist_enabled;
+        if was_enabled {
+            let _ = self.soloist.set_enabled(false).await;
+        }
         let dir = self.paths.soloist_root.join("cache");
-        Ok(clear_dir_contents(&dir))
+        let freed = tokio::task::spawn_blocking(move || clear_dir_contents(&dir))
+            .await
+            .unwrap_or(0);
+        if was_enabled {
+            let _ = self.soloist.set_enabled(true).await;
+        }
+        Ok(freed)
     }
 
     pub fn list_local_output_devices(&self) -> Vec<String> {
@@ -858,10 +879,18 @@ fn dir_size_bytes(path: &std::path::Path) -> u64 {
     };
     let mut total = 0_u64;
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             total = total.saturating_add(dir_size_bytes(&p));
-        } else if let Ok(meta) = entry.metadata() {
+        } else if ft.is_file()
+            && let Ok(meta) = entry.metadata()
+        {
             total = total.saturating_add(meta.len());
         }
     }
@@ -874,13 +903,21 @@ fn clear_dir_contents(path: &std::path::Path) -> u64 {
     };
     let mut freed = 0_u64;
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             let sz = dir_size_bytes(&p);
             if std::fs::remove_dir_all(&p).is_ok() {
                 freed = freed.saturating_add(sz);
             }
-        } else if let Ok(meta) = entry.metadata() {
+        } else if ft.is_file()
+            && let Ok(meta) = entry.metadata()
+        {
             let sz = meta.len();
             if std::fs::remove_file(&p).is_ok() {
                 freed = freed.saturating_add(sz);

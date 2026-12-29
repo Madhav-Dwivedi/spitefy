@@ -193,7 +193,30 @@ impl Store {
                 OR (spotify_uri IS NULL AND resolved_at <= ?2)",
             params![pos_cutoff, neg_cutoff],
         )?;
-        Ok(removed_api + removed_disc)
+        let removed_rel = guard.execute(
+            "DELETE FROM artist_releases WHERE fetched_at <= ?1",
+            params![pos_cutoff],
+        )?;
+        let removed_sim = guard.execute(
+            "DELETE FROM similar_artists_cache WHERE updated_at <= ?1",
+            params![neg_cutoff],
+        )?;
+        let nf_cutoff = now.saturating_sub(14 * 86_400);
+        let removed_feat = guard.execute(
+            "DELETE FROM audio_features_cache WHERE source = 'not_found' AND fetched_at <= ?1",
+            params![nf_cutoff],
+        )?;
+        let removed_pl = guard.execute(
+            "DELETE FROM playlist_snapshots WHERE updated_at <= ?1",
+            params![pos_cutoff],
+        )?;
+        let _ = guard.execute(
+            "DELETE FROM playlist_tracks
+             WHERE playlist_id NOT IN (SELECT playlist_id FROM playlist_snapshots)",
+            [],
+        );
+        let _ = guard.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(removed_api + removed_disc + removed_rel + removed_sim + removed_feat + removed_pl)
     }
 
 

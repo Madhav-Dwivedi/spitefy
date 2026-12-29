@@ -564,8 +564,9 @@ async fn handle_integrations_and_updates(
             let eng = Arc::clone(engine);
             if let Ok(Ok(freed)) = tokio::task::spawn_blocking(move || eng.clear_cover_cache()).await
             {
+                let _ = tx.send(UiResponse::CoverCacheCleared);
                 let _ = tx.send(UiResponse::Toast(format!(
-                    "Cleared {:.1} MB of cached cover art.",
+                    "Cleared {:.1} MB of cached cover art & lyrics.",
                     freed as f64 / (1024.0 * 1024.0)
                 )));
                 let eng2 = Arc::clone(engine);
@@ -575,10 +576,7 @@ async fn handle_integrations_and_updates(
             }
         }
         UiRequest::ClearSoloistCache => {
-            let eng = Arc::clone(engine);
-            if let Ok(Ok(freed)) =
-                tokio::task::spawn_blocking(move || eng.clear_soloist_cache()).await
-            {
+            if let Ok(freed) = engine.clear_soloist_cache().await {
                 let _ = tx.send(UiResponse::Toast(format!(
                     "Cleared {:.1} MB of Soloist audio cache.",
                     freed as f64 / (1024.0 * 1024.0)

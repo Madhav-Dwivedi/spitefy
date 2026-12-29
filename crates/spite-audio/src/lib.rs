@@ -4,6 +4,7 @@ pub mod dsp;
 pub mod metadata;
 pub mod player;
 pub mod scanner;
+pub mod watcher;
 
 pub use dsp::{EQ_BAND_FREQS_HZ, EqConfig, SharedDspParams};
 pub use metadata::{
@@ -11,3 +12,4 @@ pub use metadata::{
 };
 pub use player::{LocalAudioEngine, LocalAudioError, LocalAudioState, LocalPlaybackStatus};
 pub use scanner::scan_directories;
+pub use watcher::LocalFolderWatcher;

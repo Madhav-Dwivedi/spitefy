@@ -197,6 +197,11 @@ pub(super) async fn handle(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
+        UiRequest::SetLocalEq(cfg) => {
+            if let Err(err) = engine.set_local_eq(cfg) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
         other => return Some(other),
     }
     None

@@ -47,6 +47,7 @@ pub trait LocalPlaybackBackend: Send + Sync {
     fn seek(&self, position_ms: u32) -> BoxFuture<'_, Result<(), String>>;
     fn set_volume(&self, volume: u8) -> BoxFuture<'_, Result<(), String>>;
     fn stop(&self) -> BoxFuture<'_, Result<(), String>>;
+    fn set_eq_config(&self, _cfg: spite_audio::EqConfig) {}
     fn subscribe_state(&self) -> Option<watch::Receiver<LocalAudioState>> {
         None
     }
@@ -105,6 +106,10 @@ impl LocalPlaybackBackend for CoreLocalAudioBackend {
     fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
         let engine = Arc::clone(&self.engine);
         Box::pin(async move { engine.stop() })
+    }
+
+    fn set_eq_config(&self, cfg: spite_audio::EqConfig) {
+        self.engine.set_eq_config(cfg);
     }
 
     fn subscribe_state(&self) -> Option<watch::Receiver<LocalAudioState>> {
@@ -240,6 +245,10 @@ impl PlaybackController {
 
     pub fn queue(&self) -> QueueSnapshot {
         self.queue_tx.borrow().clone()
+    }
+
+    pub fn set_local_eq(&self, cfg: spite_audio::EqConfig) {
+        self.local_backend.set_eq_config(cfg);
     }
 
     pub fn subscribe_queue(&self) -> watch::Receiver<QueueSnapshot> {

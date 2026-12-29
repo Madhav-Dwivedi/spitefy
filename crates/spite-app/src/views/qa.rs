@@ -128,6 +128,12 @@ impl SpiteApp {
                         "home" => self.state.navigate(Route::Home),
                         "discover" => self.state.navigate(Route::Discover),
                         "library" => self.state.navigate(Route::Library),
+                        "stats" => self.state.navigate(Route::Stats),
+                        "theme_studio" => self.state.navigate(Route::ThemeStudio),
+                        "shortcuts" => {
+                            self.state.settings_tab = crate::state::SettingsCategory::Shortcuts;
+                            self.state.navigate(Route::Settings);
+                        }
                         "search" => self.state.navigate(Route::Search),
                         "settings" => self.state.navigate(Route::Settings),
                         "setup" => self.state.navigate(Route::Setup),

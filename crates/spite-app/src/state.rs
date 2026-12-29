@@ -112,6 +112,7 @@ pub enum Route {
     Search,
     Library,
     Stats,
+    ThemeStudio,
     Playlist(String),
     Album(String),
     Artist(String),
@@ -304,6 +305,7 @@ pub struct UiState {
     pub local_audio_devices: Vec<String>,
     pub local_audio_devices_loaded: bool,
     pub release_radar_notified: bool,
+    pub theme_studio: crate::views::theme_studio::ThemeStudioDraft,
 
     pub playlist_detail: Option<Playlist>,
     pub playlist_following: Option<bool>,
@@ -511,6 +513,7 @@ impl UiState {
             local_audio_devices: Vec::new(),
             local_audio_devices_loaded: false,
             release_radar_notified: false,
+            theme_studio: crate::views::theme_studio::ThemeStudioDraft::default(),
             playlist_detail: None,
             playlist_following: None,
             playlist_sort: TrackSort::Default,

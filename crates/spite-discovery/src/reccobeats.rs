@@ -253,6 +253,7 @@ impl ReccoBeatsClient {
                         .get("Retry-After")
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|s| s.is_finite())
                         .map(|s| s.clamp(0.5, 10.0))
                         .unwrap_or_else(|| (1_u64 << attempt) as f64);
                     attempt += 1;

@@ -111,6 +111,7 @@ mod imp {
             return;
         };
         unsafe {
+            let _ = list.HrInit();
             if dur_ms == 0 {
                 let _ = list.SetProgressState(hwnd, TBPF_NOPROGRESS);
             } else {

@@ -423,33 +423,6 @@ mod imp {
     pub fn is_active() -> bool {
         false
     }
-    pub fn show_balloon(title: &str, body: &str) {
-        if is_qa_env() || !TRAY_ACTIVE.load(Ordering::Acquire) {
-            return;
-        }
-        let raw = TRAY_HWND.load(Ordering::Relaxed);
-        if raw == 0 {
-            return;
-        }
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: HWND(raw as *mut _),
-            uID: TRAY_ICON_ID,
-            uFlags: NIF_INFO,
-            dwInfoFlags: NIIF_INFO,
-            ..Default::default()
-        };
-        for (dst, ch) in nid.szInfoTitle.iter_mut().take(63).zip(title.encode_utf16()) {
-            *dst = ch;
-        }
-        for (dst, ch) in nid.szInfo.iter_mut().take(255).zip(body.encode_utf16()) {
-            *dst = ch;
-        }
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-        }
-    }
-
     pub fn is_window_hidden() -> bool {
         false
     }

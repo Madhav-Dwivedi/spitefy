@@ -957,9 +957,15 @@ async fn read_callback_request(stream: &mut TcpStream, expected_state: &str) -> 
     let req = String::from_utf8_lossy(&buf[..n]);
     let first_line = req.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
-    let Some(_method) = parts.next() else {
+    let Some(method) = parts.next() else {
         return CallbackOutcome::Ignore;
     };
+    if !method.eq_ignore_ascii_case("GET") {
+        let _ = stream
+            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return CallbackOutcome::Ignore;
+    }
     let Some(target) = parts.next() else {
         return CallbackOutcome::Ignore;
     };
@@ -970,7 +976,10 @@ async fn read_callback_request(stream: &mut TcpStream, expected_state: &str) -> 
         return CallbackOutcome::Ignore;
     }
     let Ok(url) = Url::parse(&format!("http://127.0.0.1:5589{target}")) else {
-        return CallbackOutcome::Rejected("Malformed OAuth callback request.".to_owned());
+        let _ = stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return CallbackOutcome::Ignore;
     };
     if url.path() != "/callback" {
         return CallbackOutcome::Ignore;

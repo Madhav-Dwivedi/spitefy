@@ -122,9 +122,10 @@ pub fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?.trim_start_matches('*').to_ascii_lowercase();
+        let Some((hash, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let name = rest.trim().trim_start_matches('*').to_ascii_lowercase();
         let base = Path::new(&name)
             .file_name()
             .and_then(|s| s.to_str())
@@ -273,6 +274,32 @@ pub(crate) async fn check_latest_release_at(
 /// Downloads the release zip + `SHA256SUMS.txt`, verifies integrity, extracts
 /// `spitefy.exe` (and co-located `spite-cli.exe`), and performs a safe Windows
 /// rename-in-place swap. Returns the path to relaunch.
+fn is_safe_path_component(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains(['/', '\\', ':', '\0']) {
+        return false;
+    }
+    let mut comps = Path::new(raw).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+fn is_trusted_github_download_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    matches!(
+        parsed.host_str(),
+        Some("github.com")
+            | Some("objects.githubusercontent.com")
+            | Some("release-assets.githubusercontent.com")
+            | Some("raw.githubusercontent.com")
+    )
+}
+
+const MAX_UPDATE_ARCHIVE_BYTES: u64 = 200 * 1024 * 1024;
+
 pub async fn download_and_stage_windows(
     http: &reqwest::Client,
     release: &ReleaseInfo,
@@ -280,6 +307,18 @@ pub async fn download_and_stage_windows(
     current_exe: &Path,
     mut on_state: impl FnMut(UpdateState),
 ) -> Result<PathBuf, String> {
+    if !is_safe_path_component(&release.tag) {
+        return Err(format!("refusing unsafe release tag '{}'", release.tag));
+    }
+    if !is_safe_path_component(&release.zip_filename) {
+        return Err(format!(
+            "refusing unsafe release asset name '{}'",
+            release.zip_filename
+        ));
+    }
+    if !is_trusted_github_download_url(&release.zip_url) {
+        return Err("refusing to download update archive from untrusted URL".to_owned());
+    }
     let stage_dir = updates_dir.join(&release.tag);
     tokio::fs::create_dir_all(&stage_dir)
         .await
@@ -302,6 +341,9 @@ pub async fn download_and_stage_windows(
         ));
     }
     let total = resp.content_length();
+    if total.is_some_and(|len| len > MAX_UPDATE_ARCHIVE_BYTES) {
+        return Err("update archive exceeds maximum allowed size (200 MB)".to_owned());
+    }
     on_state(UpdateState::Downloading {
         tag: release.tag.clone(),
         received: 0,
@@ -313,6 +355,9 @@ pub async fn download_and_stage_windows(
         .await
         .map_err(|e| format!("failed reading update archive body: {e}"))?;
     let received = bytes.len() as u64;
+    if received > MAX_UPDATE_ARCHIVE_BYTES {
+        return Err("update archive exceeds maximum allowed size (200 MB)".to_owned());
+    }
     on_state(UpdateState::Downloading {
         tag: release.tag.clone(),
         received,
@@ -333,6 +378,9 @@ pub async fn download_and_stage_windows(
             release.tag
         )
     })?;
+    if !is_trusted_github_download_url(sums_url) {
+        return Err("refusing to download SHA256SUMS.txt from untrusted URL".to_owned());
+    }
     let sums_resp = http
         .get(sums_url)
         .header("User-Agent", format!("spitefy/{}", env!("CARGO_PKG_VERSION")))

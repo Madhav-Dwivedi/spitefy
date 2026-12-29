@@ -13,5 +13,5 @@ pub use db::{
     StoreError, StoreStats, TrackFeedbackRow,
 };
 pub use paths::AppPaths;
-pub use settings::{AppSettings, LocalEqSettings};
+pub use settings::{AppSettings, LocalEqSettings, validate_proxy_config};
 pub use time::{days_from_civil, now_epoch_secs, now_epoch_secs_u64};

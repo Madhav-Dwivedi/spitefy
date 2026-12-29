@@ -96,6 +96,30 @@ pub struct AppSettings {
     pub global_hotkeys: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub local_eq: LocalEqSettings,
+    #[serde(default = "default_true")]
+    pub gapless_playback: bool,
+    #[serde(default)]
+    pub crossfade_secs: u8,
+    #[serde(default)]
+    pub mono_audio: bool,
+    #[serde(default = "default_normalization_level")]
+    pub normalization_level: String,
+    #[serde(default = "default_true")]
+    pub allow_explicit: bool,
+    #[serde(default = "default_true")]
+    pub show_unavailable_tracks: bool,
+    #[serde(default)]
+    pub compact_track_rows: bool,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    #[serde(default)]
+    pub track_change_notifications: bool,
+    #[serde(default = "default_startup_mode")]
+    pub startup_mode: String,
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String,
+    #[serde(default)]
+    pub proxy_url: String,
 }
 
 fn default_true() -> bool {
@@ -104,6 +128,54 @@ fn default_true() -> bool {
 
 fn default_recency_window() -> String {
     "current".to_owned()
+}
+
+fn default_normalization_level() -> String {
+    "normal".to_owned()
+}
+
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
+fn default_startup_mode() -> String {
+    "off".to_owned()
+}
+
+fn default_proxy_mode() -> String {
+    "system".to_owned()
+}
+
+/// Validates a proxy mode (`system`, `none`, `manual`) and URL (`http://`, `https://`, `socks5://`, `socks5h://`).
+pub fn validate_proxy_config(mode: &str, url: &str) -> Result<(), String> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "system" | "none" => Ok(()),
+        "manual" => {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                return Err(
+                    "Enter a proxy URL (e.g. http://127.0.0.1:8080 or socks5://127.0.0.1:1080)."
+                        .to_owned(),
+                );
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let valid_scheme = lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("socks5://")
+                || lower.starts_with("socks5h://");
+            if !valid_scheme {
+                return Err(
+                    "Proxy URL must start with http://, https://, socks5://, or socks5h://."
+                        .to_owned(),
+                );
+            }
+            if trimmed.chars().any(char::is_whitespace) {
+                return Err("Proxy URL must not contain spaces.".to_owned());
+            }
+            Ok(())
+        }
+        other => Err(format!("Unknown proxy mode '{other}'.")),
+    }
 }
 
 impl Default for AppSettings {
@@ -151,6 +223,18 @@ impl Default for AppSettings {
             keybindings: std::collections::BTreeMap::new(),
             global_hotkeys: std::collections::BTreeMap::new(),
             local_eq: LocalEqSettings::default(),
+            gapless_playback: default_true(),
+            crossfade_secs: 0,
+            mono_audio: false,
+            normalization_level: default_normalization_level(),
+            allow_explicit: default_true(),
+            show_unavailable_tracks: default_true(),
+            compact_track_rows: false,
+            ui_scale: default_ui_scale(),
+            track_change_notifications: false,
+            startup_mode: default_startup_mode(),
+            proxy_mode: default_proxy_mode(),
+            proxy_url: String::new(),
         }
     }
 }
@@ -264,6 +348,18 @@ mod tests {
             keybindings: std::collections::BTreeMap::new(),
             global_hotkeys: std::collections::BTreeMap::new(),
             local_eq: LocalEqSettings::default(),
+            gapless_playback: false,
+            crossfade_secs: 4,
+            mono_audio: true,
+            normalization_level: "loud".into(),
+            allow_explicit: false,
+            show_unavailable_tracks: false,
+            compact_track_rows: true,
+            ui_scale: 1.1,
+            track_change_notifications: true,
+            startup_mode: "minimized".into(),
+            proxy_mode: "manual".into(),
+            proxy_url: "socks5://127.0.0.1:1080".into(),
         };
         original.save_atomic(&path).unwrap();
         let loaded = AppSettings::load_or_default(&path);
@@ -284,5 +380,15 @@ mod tests {
         assert!(path.with_extension("json.corrupt").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_proxy_configs() {
+        assert!(validate_proxy_config("system", "").is_ok());
+        assert!(validate_proxy_config("none", "").is_ok());
+        assert!(validate_proxy_config("manual", "http://127.0.0.1:8080").is_ok());
+        assert!(validate_proxy_config("manual", "socks5://127.0.0.1:1080").is_ok());
+        assert!(validate_proxy_config("manual", "").is_err());
+        assert!(validate_proxy_config("manual", "ftp://127.0.0.1:21").is_err());
     }
 }

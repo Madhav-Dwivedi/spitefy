@@ -3,6 +3,8 @@ mod discovery;
 mod integrations;
 mod watchers;
 
+pub use integrations::StorageUsageSummary;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -153,6 +155,7 @@ impl AppEngine {
         let _ = store.purge_expired_cache();
         let _ = store.prune_play_history(PLAY_HISTORY_LIMIT);
         let settings = AppSettings::load_or_default(&paths.settings_path);
+        apply_proxy_env(&settings);
         let auth = SpotifyAuth::new(settings.spotify_client_id.clone());
         let api = SpotifyApiClient::new(Arc::clone(&auth));
         let lyrics_http = reqwest::Client::builder()
@@ -179,8 +182,13 @@ impl AppEngine {
             bands_db: settings.local_eq.bands_db,
             preamp_db: settings.local_eq.preamp_db,
             replaygain_enabled: settings.local_eq.replaygain_enabled,
-            ..spite_audio::EqConfig::default()
+            normalization_level: spite_audio::NormalizationLevel::from_key(
+                &settings.normalization_level,
+            ),
+            mono_downmix: settings.mono_audio,
         });
+        playback.set_local_gapless(settings.gapless_playback);
+        playback.set_local_crossfade_secs(settings.crossfade_secs);
         playback.set_local_output_device(settings.audio_output_device_id.clone());
         playback.restore_volume(settings.volume);
         let initial_watch_dirs: Vec<std::path::PathBuf> = settings
@@ -562,6 +570,34 @@ impl AppEngine {
             }
             changed
         });
+    }
+}
+
+/// Applies user-configured HTTP/SOCKS5 proxy settings to process env vars at boot
+/// so all `reqwest` clients (`system-proxy` + `socks`) honor the choice uniformly.
+fn apply_proxy_env(settings: &AppSettings) {
+    match settings.proxy_mode.trim().to_ascii_lowercase().as_str() {
+        "manual" => {
+            let url = settings.proxy_url.trim();
+            if spite_store::validate_proxy_config("manual", url).is_ok() {
+                // SAFETY: called once during `AppEngine::boot` before spawning worker threads.
+                unsafe {
+                    std::env::set_var("HTTP_PROXY", url);
+                    std::env::set_var("HTTPS_PROXY", url);
+                    std::env::set_var("ALL_PROXY", url);
+                }
+            }
+        }
+        "none" => {
+            // SAFETY: called once during `AppEngine::boot` before spawning worker threads.
+            unsafe {
+                std::env::set_var("NO_PROXY", "*");
+                std::env::remove_var("HTTP_PROXY");
+                std::env::remove_var("HTTPS_PROXY");
+                std::env::remove_var("ALL_PROXY");
+            }
+        }
+        _ => {}
     }
 }
 

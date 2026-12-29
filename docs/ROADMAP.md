@@ -2,7 +2,7 @@
 
 This document captures the phased design and engineering plan for **spitefy** following `v0.2.0`.
 
-> **Status:** **Completed (`v0.5.0`)** — All three phases (PRs `#3`–`#16`) have been implemented and merged into `main`. A few implementation details were refined for Windows reliability (e.g., `Shell_NotifyIconW` `NIF_INFO` tray balloon notifications for unpackaged `.exe` compatibility, `rodio::cpal` audio endpoint enumeration alongside a Windows Volume Mixer shortcut, and `.conf` theme files in Theme Studio).
+> **Status:** **Completed (`v0.5.0`)** — All three roadmap phases (PRs `#3`–`#16`) plus the `v0.5.0` follow-up milestones (PRs `#18`–`#31`: TrackTable performance, Discovery v2, Workspace Refactor Pass, and Gapless/Crossfade Local Audio + Spotify Desktop Settings Parity) have been implemented and merged into `main`. A few implementation details were refined for Windows reliability (e.g., `Shell_NotifyIconW` `NIF_INFO` tray balloon notifications for unpackaged `.exe` compatibility, `rodio::cpal` audio endpoint enumeration alongside a Windows Volume Mixer shortcut, and `.conf` theme files in Theme Studio).
 
 ---
 
@@ -190,6 +190,15 @@ flowchart LR
 - **PR 3.3:** `spite-store` play history retention + Listening Stats / Local Wrapped view + `spite-cli stats`.
 - **PR 3.4:** Smart Playlists rule engine + Duplicate Finder + CSV/M3U8/XSPF import/export.
 - **PR 3.5:** In-app Theme & Kawarp Shader Studio with live preview and JSON import/export.
+
+---
+
+## Post-Phase 3 `v0.5.0` Additions ✅ (PRs `#18`–`#31`)
+
+- **Track Table Virtualization & Bugfixes (PR `#18`):** Cached/virtualized `TrackTable` (`29.5ms` → `0.13ms/frame`), UI-thread Win32 hotkey hook fix, mandatory `SHA256SUMS.txt` updater verification, local backward seeking, and single-copy duplicate removal.
+- **Discovery v2 — Taste Engine & DJ Sequencing (PRs `#19`–`#22`):** Pure-Rust, official-API-only upgrade incorporating SQLite schema `v8` (`audio_features_cache`, `track_feedback`), ReccoBeats acoustic features, recency/dormancy/skip-penalty taste scoring, multi-seed + negative-seed Autoplay, Camelot/DJ harmonic flow sequencing, Radio Studio acoustic vibe dials, and Spotify Extended Streaming History JSON import.
+- **Workspace Refactor Pass (PRs `#23`–`#27`):** Centralized `spite-store::time`, decomposed `spite-store/src/db/`, `bridge/{library,settings}.rs`, `views/{settings,drawer,widgets}/`, and `spite-cli/src/commands/`.
+- **Gapless/Crossfade Local Audio & Spotify Desktop Settings Parity (PRs `#28`–`#31`):** True gapless local playback with `0–12s` dual-sink crossfade, Mono Audio downmix, ReplayGain normalization levels (`Quiet`/`Normal`/`Loud`), explicit-content filter in Autoplay & Radio, Windows Startup `Run` registry key (`--minimized`), live UI Zoom (`85%`–`125%`), Compact Track Rows, track-change tray notifications, Storage Usage breakdown + Cover/Soloist cache clearers, and HTTP/HTTPS/SOCKS5 proxy settings.
 
 ---
 

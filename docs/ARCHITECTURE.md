@@ -5,7 +5,7 @@ This document captures the codebase boundaries, runtime model, storage schema, W
 ## 1. Crate Boundaries and Dependency Flow
 
 ```text
-spite-app (egui/eframe UI, cached/virtualized TrackTable, OpenGL + wgpu shaders, Win32 Tray/SMTC/Taskbar/Hotkeys/IPC, crash logger)
+spite-app (egui/eframe UI, cached/virtualized TrackTable, OpenGL + wgpu shaders, Win32 Tray/SMTC/Taskbar/Hotkeys/Startup/IPC, crash logger)
   |
   v  UiRequest / UiResponse channel (bridge/ -> Tokio runtime, FIFO playlist & playback lanes)
 spite-core (AppEngine engine/, PlaybackController + VirtualQueue + advance.rs, JamCoordinator, Multi-Seed Autoplay, HistoryImport, Stats, SmartPlaylists, Updater, Scrobbler, DiscordRpc)
@@ -15,7 +15,7 @@ spite-core (AppEngine engine/, PlaybackController + VirtualQueue + advance.rs, J
   +--> spite-store      WAL SQLite (spite_v2.db, v8) + atomic settings (settings_v2.json)
   +--> spite-discovery  ReccoBeats client, Recency/Dormancy Taste Engine, Camelot/DJ Flow Sequencer, Radio Studio, Genre cards, Fans Also Like, Fresh Releases, Release Radar, Made For You mixes (engine/)
   +--> spite-lyrics     LRC/TTML + local sidecar .lrc, offline transliteration, LRCLib + NetEase fetchers, offsets
-  +--> spite-audio      Local scanner + notify watcher (lofty) + rodio/symphonia sink + backward seek + 10-band EQ/ReplayGain DSP
+  +--> spite-audio      Local scanner + notify watcher (lofty) + rodio/symphonia sink + true gapless/0-12s crossfade + backward seek + mono/normalization/10-band EQ DSP
 ```
 
 Architectural rules:
@@ -29,7 +29,7 @@ Architectural rules:
 - **UI <-> Engine separation (`crates/spite-app/src/bridge/`):** The `eframe` render thread never blocks on network I/O or mutexes held across awaits. All actions are dispatched via an `mpsc` `UiRequest` channel (`protocol.rs`) into domain handlers (`settings.rs`, `playback.rs`, `library.rs`, `discovery.rs`) on a background multi-threaded Tokio worker and returned via `UiResponse` events that trigger `ctx.request_repaint()`.
 - **Playback serialization & Virtual Queue (`crates/spite-core/src/playback/`):** Split into `mod.rs`, `routing.rs`, `local.rs`, `queue.rs`, `advance.rs`, `state.rs`, and `commands.rs`. Mutating playback commands acquire `cmd_lock` in order and select one active backend:
   - **Virtual Queue (`queue.rs`, `advance.rs`):** Maintains `user_up_next` and `context_upcoming` across Soloist and Local sessions, supporting Play Next, reorder, remove, clear, save-as-playlist, and seamless mixed Local <-> Spotify handoff while yielding cleanly to remote Connect/Jam devices.
-  - **Local Audio (`spite-audio`):** Activated for `spite:local:` URIs and local play queues (`LocalPlaybackBackend`), with backward seeking, per-track ReplayGain + 10-band biquad EQ (`DspSource`), live audio output device hot-switching via `rodio::cpal`, and incremental `notify` folder watching.
+  - **Local Audio (`spite-audio`):** Activated for `spite:local:` URIs and local play queues (`LocalPlaybackBackend`), with true gapless pre-queueing (pre-buffered onto the active `rodio::Sink` with `gapless_offset_ms` tracking), `0–12s` dual-sink crossfade blending, backward seeking, Mono Audio downmix, per-track ReplayGain with `Quiet`/`Normal`/`Loud` normalization levels + 10-band biquad EQ (`DspSource`), live audio output device hot-switching via `rodio::cpal`, and incremental `notify` folder watching.
   - **Spotify Soloist (`spite-soloist`):** Managed child process attached to a Windows `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` handle so Soloist terminates automatically if `spitefy` exits or crashes. Uses a `KeyVault` trait (`KeyringVault` in production, `MemoryKeyVault` in tests) for credential isolation.
   - **Spotify Connect (`spite-api`):** Used when another Connect device is active or explicitly targeted, avoiding Soloist hijacking during passive Connect / Jam observation.
 - **In-album playback:** `play_context_with_fallback_uris` sends `PUT /me/player/play` with `context_uri` + `offset.uri`, retries without `device_id` on transient `404` responses, and falls back to the remaining album track URI list rather than a single track so album order and in-album shuffle remain intact.
@@ -38,7 +38,7 @@ Architectural rules:
 ## 3. Storage, SQLite Schema, and Migration
 
 - **Directory discovery (`crates/spite-store/src/paths.rs`):** Resolves OS locations under `spitefy` and performs a one-time, non-destructive migration from legacy `spite-fy` folders without overwriting existing files.
-- **Settings (`settings_v2.json`):** Serialized atomically via unique temporary files, `sync_all()`, and bounded rename retries so interrupted writes cannot corrupt settings. All fields use `#[serde(default)]` for forward compatibility.
+- **Settings (`settings_v2.json`):** Serialized atomically via unique temporary files, `sync_all()`, and bounded rename retries so interrupted writes cannot corrupt settings. All fields use `#[serde(default)]` for forward compatibility, covering playback DSP (gapless, crossfade, mono, normalization level), explicit-content filtering, live UI zoom (`0.85`–`1.25`), compact track rows, track-change notifications, Windows startup mode, and HTTP/HTTPS/SOCKS5 proxy configuration (validated via `validate_proxy_config` and applied to `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` on boot and live updates). `AppEngine::storage_usage()` reports SQLite DB, cover art cache, Soloist binary, and log sizes with selective cover/Soloist cache clearers.
 - **SQLite (`spite_v2.db`, schema `v8`):** Configured with `WAL` mode and `PRAGMA busy_timeout = 5000`. Tables:
   - `api_cache` (TTL-backed Web API response cache + ETag support)
   - `playlist_snapshots` and `playlist_tracks` (offline library snapshots + unshuffled context queue lookahead)
@@ -58,7 +58,7 @@ Architectural rules:
 
 - **Dual Renderer (`crates/spite-app/src/renderer.rs`, `shader.rs`):** Defaults to `OpenGL` (`glow`) for Windows 11 DWM Mica / Mica Alt / Acrylic window backdrop compatibility (`win_backdrop.rs`). Supports opt-in `wgpu` (used automatically in headless/RDP verification via `SPITE_RENDERER=wgpu`), and automatically retries once with `--renderer-retry` on the alternate backend if startup fails.
 - **Single-Instance & Deep Links (`crates/spite-app/src/single_instance.rs`):** Acquires `Local\spitefy_v2_single_instance_mutex` and listens on `\\.\pipe\spitefy_v2_ipc` for `"SHOW"` and `"URI:spotify:..."` messages. Any `--renderer-retry` handoff explicitly drops the mutex guard before spawning the fallback process.
-- **SMTC, System Tray, Taskbar & Global Hotkeys (`win_smtc.rs`, `win_tray.rs`, `win_taskbar.rs`, `win_hotkeys.rs`):** Syncs WinRT `SystemMediaTransportControls` metadata, album art thumbnails, status, and hardware media keys; registers a notification area icon supporting close-to-tray hide/restore while keeping tray, media keys, hotkeys, and sleep timer active; shows tray balloon notifications (`NIF_INFO`) for Release Radar drops; hooks the main HWND WndProc subclass (`views/titlebar.rs`) on the UI thread for `ITaskbarList3` thumbnail toolbar buttons + taskbar progress and Win32 `RegisterHotKey` global shortcuts.
+- **SMTC, System Tray, Taskbar, Startup & Global Hotkeys (`win_smtc.rs`, `win_tray.rs`, `win_taskbar.rs`, `win_startup.rs`, `win_hotkeys.rs`):** Syncs WinRT `SystemMediaTransportControls` metadata, album art thumbnails, status, and hardware media keys; registers a notification area icon supporting close-to-tray hide/restore while keeping tray, media keys, hotkeys, and sleep timer active; shows tray balloon notifications (`NIF_INFO`) for Release Radar drops and optional track-change alerts; manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`"spitefy"`) with optional `--minimized` launch; hooks the main HWND WndProc subclass (`views/titlebar.rs`) on the UI thread for `ITaskbarList3` thumbnail toolbar buttons + taskbar progress and Win32 `RegisterHotKey` global shortcuts.
 - **In-App Updater (`crates/spite-core/src/updater.rs`):** Checks GitHub Releases (`ETag`-aware, 24h throttled), requires and verifies `SHA256SUMS.txt` before extracting, and performs an atomic `.exe` -> `.old` swap and relaunch on Windows.
 - **Crash Hook (`crates/spite-app/src/crash.rs`):** Installs a panic hook and fatal startup logger targeting `<data_dir>/logs/last-crash.log` with rotation up to 10 `crash-*.log` files.
 

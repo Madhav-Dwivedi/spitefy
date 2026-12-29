@@ -32,15 +32,19 @@ jobs:
         id: meta
         shell: pwsh
         run: |
+          $cargoToml = Get-Content -Raw "Cargo.toml"
+          $pkgVersion = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "0.5.0" }
           $tag = "${{ github.ref_name }}"
           if ("${{ github.event_name }}" -eq "workflow_dispatch") {
             if ("${{ inputs.tag }}" -ne "") {
               $tag = "${{ inputs.tag }}"
             } else {
-              $tag = "v0.2.0-" + "${{ github.sha }}".Substring(0, 7)
+              $tag = "v$pkgVersion-" + "${{ github.sha }}".Substring(0, 7)
             }
           }
+          $cleanVersion = ($tag -replace '^[vV]', '') -replace '-.*$', ''
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$cleanVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Run Workspace Tests
         shell: pwsh
@@ -50,10 +54,11 @@ jobs:
         shell: pwsh
         run: cargo build --release -p spite-app -p spite-cli
 
-      - name: Package Release Archive and Checksums
+      - name: Package Portable Archive, Windows Installer, and Checksums
         shell: pwsh
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
+          $version = "${{ steps.meta.outputs.version }}"
           $dist = "dist/spitefy-$tag-windows-x64"
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           Copy-Item "target/release/spitefy.exe" "$dist/"
@@ -62,11 +67,38 @@ jobs:
           Copy-Item "THIRD_PARTY_NOTICES.md" "$dist/"
           Copy-Item "README.md" "$dist/"
 
-          $zipPath = "dist/spitefy-$tag-windows-x64.zip"
+          $zipName = "spitefy-$tag-windows-x64.zip"
+          $zipPath = "dist/$zipName"
           Compress-Archive -Path "$dist/*" -DestinationPath $zipPath -Force
 
-          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  spitefy-$tag-windows-x64.zip" | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultIscc) {
+              $iscc = $defaultIscc
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = $defaultIscc
+            }
+          }
+          $absDist = (Resolve-Path $dist).Path
+          $absOut = (Resolve-Path "dist").Path
+          & $iscc "/DMyAppVersion=$version" "/DMyAppTag=$tag" "/DDistDir=$absDist" "/DOutputDir=$absOut" "packaging/windows/spitefy.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupName = "spitefy-$tag-windows-x64-setup.exe"
+          $setupPath = "dist/$setupName"
+          if (-not (Test-Path $setupPath)) {
+            Write-Error "Expected installer not found at $setupPath"
+            exit 1
+          }
+
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupHash = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$zipHash  $zipName"
+            "$setupHash  $setupName"
+          ) | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
           Get-Content "dist/SHA256SUMS.txt"
 
       - name: Upload Build Artifact
@@ -75,6 +107,7 @@ jobs:
           name: spitefy-windows-x64
           path: |
             dist/*.zip
+            dist/*.exe
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -83,5 +116,6 @@ jobs:
         with:
           files: |
             dist/*.zip
+            dist/*.exe
             dist/SHA256SUMS.txt
           generate_release_notes: true

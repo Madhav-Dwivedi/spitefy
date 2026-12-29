@@ -359,6 +359,32 @@ pub(super) async fn handle(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
+        UiRequest::SetKeybindings(map) => {
+            save_setting(engine, mutation_lock, tx, |s| s.keybindings = map).await;
+        }
+        UiRequest::SetGlobalHotkeys(map) => {
+            crate::win_hotkeys::sync_hotkeys(&map);
+            save_setting(engine, mutation_lock, tx, |s| s.global_hotkeys = map).await;
+        }
+        UiRequest::SetReleaseRadarNotifications(on) => {
+            save_setting(engine, mutation_lock, tx, |s| {
+                s.release_radar_notifications = on
+            })
+            .await;
+        }
+        UiRequest::SetAudioOutputDevice(dev) => {
+            let _guard = mutation_lock.lock().await;
+            if let Err(err) = engine.set_audio_output_device(dev) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        }
+        UiRequest::LoadLocalAudioDevices => {
+            let eng = Arc::clone(engine);
+            let devs = tokio::task::spawn_blocking(move || eng.list_local_output_devices())
+                .await
+                .unwrap_or_default();
+            let _ = tx.send(UiResponse::LocalAudioDevicesLoaded(devs));
+        }
         UiRequest::DismissUpdateTag(tag) => {
             if let Err(err) = engine.dismiss_update_tag(&tag) {
                 let _ = tx.send(UiResponse::Error(err.to_string()));

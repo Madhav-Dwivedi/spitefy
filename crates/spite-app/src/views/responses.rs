@@ -142,6 +142,22 @@ impl SpiteApp {
                 self.state.made_for_you_loading = false;
             }
             UiResponse::DiscoverLoaded(feed) => {
+                if self.state.app.settings.release_radar_notifications
+                    && !self.state.release_radar_notified
+                    && !feed.release_radar.is_empty()
+                {
+                    self.state.release_radar_notified = true;
+                    let first = &feed.release_radar[0];
+                    crate::win_tray::show_balloon(
+                        "New Release Radar Drops",
+                        &format!(
+                            "{} new release(s) ready — including {} by {}",
+                            feed.release_radar.len(),
+                            first.name,
+                            first.artists.join(", ")
+                        ),
+                    );
+                }
                 self.state.discover = feed;
                 self.state.discover_loaded = true;
                 self.state.loading_discover = false;
@@ -439,6 +455,10 @@ impl SpiteApp {
                 if self.state.active_smart_playlist_id.as_deref() == Some(id.as_str()) {
                     self.state.active_smart_tracks = tracks;
                 }
+            }
+            UiResponse::LocalAudioDevicesLoaded(devs) => {
+                self.state.local_audio_devices = devs;
+                self.state.local_audio_devices_loaded = true;
             }
             UiResponse::Toast(msg) => self.state.set_toast(msg),
             UiResponse::Error(err) => {

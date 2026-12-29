@@ -71,6 +71,7 @@ fn draw_inner(
         SettingsCategory::Appearance => draw_appearance(ui, state, covers, themes_dir, accent, reqs),
         SettingsCategory::Playback => draw_playback(ui, state, accent, reqs),
         SettingsCategory::Window => draw_window(ui, state, accent, reqs),
+        SettingsCategory::Shortcuts => draw_shortcuts(ui, state, accent, reqs),
         SettingsCategory::Spotify => draw_spotify_and_soloist(ui, state, accent, reqs),
         SettingsCategory::Discovery => draw_discovery(ui, state, accent, reqs),
         SettingsCategory::Integrations => draw_integrations(ui, state, accent, reqs),
@@ -379,6 +380,203 @@ fn draw_playback(
                 reqs.push(UiRequest::SaveCacheLimit(mb));
             }
         });
+        ui.add_space(14.0);
+
+        if !state.local_audio_devices_loaded {
+            state.local_audio_devices_loaded = true;
+            reqs.push(UiRequest::LoadLocalAudioDevices);
+        }
+        widgets::row_wrapped_centered(ui, 34.0, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            ui.label(fonts::rich_regular(
+                "Audio Output Device (Local Files):",
+                13.0,
+                theme::text_dim(),
+            ));
+            let active_dev = state
+                .app
+                .settings
+                .audio_output_device_id
+                .clone()
+                .unwrap_or_else(|| "System Default".to_owned());
+            egui::ComboBox::from_id_salt("local_audio_device_combo")
+                .selected_text(&active_dev)
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(
+                            state.app.settings.audio_output_device_id.is_none(),
+                            "System Default",
+                        )
+                        .clicked()
+                    {
+                        state.app.settings.audio_output_device_id = None;
+                        reqs.push(UiRequest::SetAudioOutputDevice(None));
+                    }
+                    for dev in &state.local_audio_devices {
+                        let sel = state.app.settings.audio_output_device_id.as_deref()
+                            == Some(dev.as_str());
+                        if ui.selectable_label(sel, dev).clicked() {
+                            state.app.settings.audio_output_device_id = Some(dev.clone());
+                            reqs.push(UiRequest::SetAudioOutputDevice(Some(dev.clone())));
+                        }
+                    }
+                });
+            if widgets::secondary_btn(ui, "Refresh").clicked() {
+                reqs.push(UiRequest::LoadLocalAudioDevices);
+            }
+            if widgets::secondary_btn(ui, "Windows Volume Mixer").clicked() {
+                reqs.push(UiRequest::OpenExternalUrl(
+                    "ms-settings:apps-volume".to_owned(),
+                ));
+            }
+        });
+    });
+}
+
+fn draw_shortcuts(
+    ui: &mut Ui,
+    state: &mut UiState,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    if let Some((is_global, action_id)) = state.shortcut_capture_target.clone() {
+        let mut captured: Option<crate::keybindings::ShortcutChord> = None;
+        let mut cancel = false;
+        ui.input(|i| {
+            if i.key_pressed(egui::Key::Escape) {
+                cancel = true;
+                return;
+            }
+            for ev in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    captured = Some(crate::keybindings::ShortcutChord {
+                        ctrl: modifiers.ctrl || modifiers.command,
+                        alt: modifiers.alt,
+                        shift: modifiers.shift,
+                        key: *key,
+                    });
+                    break;
+                }
+            }
+        });
+        if cancel {
+            state.shortcut_capture_target = None;
+        } else if let Some(chord) = captured {
+            let formatted = chord.format();
+            if is_global {
+                state
+                    .app
+                    .settings
+                    .global_hotkeys
+                    .insert(action_id, formatted);
+                reqs.push(UiRequest::SetGlobalHotkeys(
+                    state.app.settings.global_hotkeys.clone(),
+                ));
+            } else {
+                state.app.settings.keybindings.insert(action_id, formatted);
+                reqs.push(UiRequest::SetKeybindings(
+                    state.app.settings.keybindings.clone(),
+                ));
+            }
+            state.shortcut_capture_target = None;
+        }
+    }
+
+    let in_app_conflicts = crate::keybindings::detect_conflicts(&state.app.settings.keybindings);
+    let global_conflicts = crate::keybindings::detect_conflicts(&state.app.settings.global_hotkeys);
+
+    section_card(ui, |ui| {
+        widgets::row_centered(ui, 30.0, |ui| {
+            ui.label(fonts::rich_semibold(
+                "Keyboard Shortcuts & Windows Global Hotkeys",
+                16.5,
+                theme::text(),
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::secondary_btn(ui, "Reset to Defaults").clicked() {
+                    state.app.settings.keybindings.clear();
+                    state.app.settings.global_hotkeys.clear();
+                    reqs.push(UiRequest::SetKeybindings(std::collections::BTreeMap::new()));
+                    reqs.push(UiRequest::SetGlobalHotkeys(
+                        std::collections::BTreeMap::new(),
+                    ));
+                    state.set_toast("Reset all shortcuts to defaults.");
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(fonts::rich_regular(
+            "Click any shortcut button and press your desired key combination (Esc to cancel). Global Hotkeys work system-wide on Windows via RegisterHotKey.",
+            12.0,
+            theme::text_faint(),
+        ));
+
+        if !in_app_conflicts.is_empty() || !global_conflicts.is_empty() {
+            ui.add_space(8.0);
+            ui.label(fonts::rich_semibold(
+                format!(
+                    "Warning: {} shortcut conflict(s) detected.",
+                    in_app_conflicts.len() + global_conflicts.len()
+                ),
+                12.5,
+                Color32::from_rgb(245, 166, 35),
+            ));
+        }
+
+        ui.add_space(12.0);
+        for &(action_id, label, def_in_app, def_global) in crate::keybindings::SHORTCUT_ACTIONS {
+            let cur_in_app = crate::keybindings::effective_binding(
+                &state.app.settings.keybindings,
+                action_id,
+                def_in_app,
+            );
+            let cur_global = crate::keybindings::effective_binding(
+                &state.app.settings.global_hotkeys,
+                action_id,
+                def_global,
+            );
+            let capturing_app = state
+                .shortcut_capture_target
+                .as_ref()
+                .is_some_and(|(g, id)| !*g && id == action_id);
+            let capturing_glob = state
+                .shortcut_capture_target
+                .as_ref()
+                .is_some_and(|(g, id)| *g && id == action_id);
+
+            widgets::row_centered(ui, 34.0, |ui| {
+                ui.label(fonts::rich_semibold(label, 13.0, theme::text()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let glob_lbl = if capturing_glob {
+                        "Press keys…".to_owned()
+                    } else if cur_global.is_empty() {
+                        "Global: Unset".to_owned()
+                    } else {
+                        format!("Global: {cur_global}")
+                    };
+                    if widgets::chip(ui, &glob_lbl, capturing_glob, accent).clicked() {
+                        state.shortcut_capture_target = Some((true, action_id.to_owned()));
+                    }
+                    let app_lbl = if capturing_app {
+                        "Press keys…".to_owned()
+                    } else {
+                        format!("App: {cur_in_app}")
+                    };
+                    if widgets::chip(ui, &app_lbl, capturing_app, accent).clicked() {
+                        state.shortcut_capture_target = Some((false, action_id.to_owned()));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        }
     });
 }
 
@@ -830,6 +1028,28 @@ fn draw_discovery(
                 ));
                 ui.label(fonts::rich_regular(
                     "Automatically queues hybrid ListenBrainz + Last.fm matches near track completion (pauses automatically for 'After current track' sleep timer).",
+                    12.0,
+                    theme::text_faint(),
+                ));
+            });
+        });
+        ui.add_space(12.0);
+
+        widgets::row_centered(ui, 36.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let mut notify = state.app.settings.release_radar_notifications;
+            if widgets::toggle_switch(ui, &mut notify, accent).changed() {
+                state.app.settings.release_radar_notifications = notify;
+                reqs.push(UiRequest::SetReleaseRadarNotifications(notify));
+            }
+            ui.vertical(|ui| {
+                ui.label(fonts::rich_semibold(
+                    "Windows notifications for fresh Release Radar drops",
+                    14.0,
+                    theme::text(),
+                ));
+                ui.label(fonts::rich_regular(
+                    "Shows a Windows tray notification when new releases from your followed artists are discovered.",
                     12.0,
                     theme::text_faint(),
                 ));

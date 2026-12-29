@@ -137,8 +137,12 @@ impl SpiteApp {
 
         crate::single_instance::set_egui_ctx(&cc.egui_ctx);
         crate::win_tray::set_egui_ctx(&cc.egui_ctx);
+        crate::win_hotkeys::set_egui_ctx(&cc.egui_ctx);
+        crate::win_taskbar::set_egui_ctx(&cc.egui_ctx);
         let smtc = raw_hwnd.and_then(|h| {
             let _ = crate::win_tray::init(h);
+            crate::win_hotkeys::init(h, &state.app.settings.global_hotkeys);
+            crate::win_taskbar::init(h);
             match crate::win_smtc::WinSmtc::new(h) {
                 Ok(s) => Some(s),
                 Err(err) => {
@@ -396,6 +400,46 @@ impl SpiteApp {
                 None => "spitefy".to_owned(),
             };
             crate::win_tray::update_tooltip(&tip);
+        }
+        let (pos_ms, dur_ms, is_playing) = self.state.playback_progress();
+        crate::win_taskbar::update_progress(is_playing, pos_ms, dur_ms);
+
+        for tb_act in crate::win_taskbar::drain_actions() {
+            match tb_act {
+                crate::win_taskbar::TaskbarAction::Prev => reqs.push(UiRequest::Prev),
+                crate::win_taskbar::TaskbarAction::Next => reqs.push(UiRequest::Next),
+                crate::win_taskbar::TaskbarAction::PlayPause => {
+                    reqs.push(if is_playing {
+                        UiRequest::Pause
+                    } else {
+                        UiRequest::Play
+                    });
+                }
+            }
+        }
+        for hk_act in crate::win_hotkeys::drain_actions() {
+            match hk_act.as_str() {
+                "play_pause" => {
+                    reqs.push(if is_playing {
+                        UiRequest::Pause
+                    } else {
+                        UiRequest::Play
+                    });
+                }
+                "next_track" => reqs.push(UiRequest::Next),
+                "prev_track" => reqs.push(UiRequest::Prev),
+                "toggle_mini_player" => {
+                    self.state.mini_player = !self.state.mini_player;
+                }
+                "like_current" => {
+                    if let Some(tr) = self.state.app.playback.current_track.as_ref()
+                        && !tr.id.is_empty()
+                    {
+                        reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
+                    }
+                }
+                _ => {}
+            }
         }
 
         for action in titlebar::drain_media_actions() {
@@ -1008,6 +1052,7 @@ impl eframe::App for SpiteApp {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        crate::win_hotkeys::unregister_all();
         crate::win_tray::remove();
         self.smtc = None;
         self.bg.destroy(gl);

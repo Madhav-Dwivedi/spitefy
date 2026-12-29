@@ -262,7 +262,12 @@ fn classify_request(req: &UiRequest) -> RequestDomain {
         | UiRequest::CheckForUpdates { .. }
         | UiRequest::DownloadAndApplyUpdate(_)
         | UiRequest::DismissUpdateTag(_)
-        | UiRequest::SetAutoCheckUpdates(_) => RequestDomain::Settings,
+        | UiRequest::SetAutoCheckUpdates(_)
+        | UiRequest::SetKeybindings(_)
+        | UiRequest::SetGlobalHotkeys(_)
+        | UiRequest::SetReleaseRadarNotifications(_)
+        | UiRequest::SetAudioOutputDevice(_)
+        | UiRequest::LoadLocalAudioDevices => RequestDomain::Settings,
 
         UiRequest::Play
         | UiRequest::PlayUri(_)

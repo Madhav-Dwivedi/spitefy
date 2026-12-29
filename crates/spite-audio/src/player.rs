@@ -5,9 +5,24 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::Duration;
 
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 use thiserror::Error;
 use tokio::sync::{oneshot, watch};
+
+/// Returns friendly names of active OS audio output devices (WASAPI on Windows).
+pub fn list_output_devices() -> Vec<String> {
+    let host = rodio::cpal::default_host();
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = devices
+        .filter_map(|d| d.description().ok().map(|desc| desc.name().to_owned()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
 
 use crate::dsp::{DspSource, EqConfig, SharedDspParams};
 use crate::metadata::path_from_local_uri;

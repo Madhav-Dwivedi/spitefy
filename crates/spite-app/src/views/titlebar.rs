@@ -971,6 +971,14 @@ mod frame {
             if let Some(res) = crate::win_tray::handle_window_message(hwnd, msg, wparam, lparam) {
                 return res;
             }
+            if let Some(res) = crate::win_hotkeys::handle_window_message(hwnd, msg, wparam, lparam)
+            {
+                return res;
+            }
+            if let Some(res) = crate::win_taskbar::handle_window_message(hwnd, msg, wparam, lparam)
+            {
+                return res;
+            }
             const WM_APPCOMMAND: u32 = 0x0319;
             if msg == WM_APPCOMMAND {
                 let cmd = ((lparam.0 as usize) >> 16) & 0x0FFF;

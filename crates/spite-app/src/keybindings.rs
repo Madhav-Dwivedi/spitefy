@@ -2,6 +2,26 @@
 
 use std::collections::BTreeMap;
 
+/// Canonical shortcut action descriptors `(id, label, default_in_app, default_global)`.
+pub const SHORTCUT_ACTIONS: &[(&str, &str, &str, &str)] = &[
+    ("play_pause", "Play / Pause", "Space", "Ctrl+Alt+P"),
+    ("next_track", "Next Track", "Ctrl+Right", "Ctrl+Alt+Right"),
+    ("prev_track", "Previous Track", "Ctrl+Left", "Ctrl+Alt+Left"),
+    ("focus_search", "Focus Search", "Ctrl+L", ""),
+    ("command_palette", "Command Palette", "Ctrl+K", ""),
+    ("toggle_lyrics", "Toggle Lyrics Drawer", "Ctrl+Shift+L", ""),
+    ("toggle_queue", "Toggle Queue Drawer", "Ctrl+Shift+Q", ""),
+    ("toggle_mini_player", "Toggle Mini Player", "Ctrl+M", ""),
+    ("like_current", "Like / Unlike Current Track", "Ctrl+Shift+H", ""),
+];
+
+pub fn effective_binding(overrides: &BTreeMap<String, String>, action_id: &str, default: &str) -> String {
+    overrides
+        .get(action_id)
+        .cloned()
+        .unwrap_or_else(|| default.to_owned())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShortcutChord {
     pub ctrl: bool,
@@ -51,6 +71,55 @@ impl ShortcutChord {
         }
         parts.push(format!("{:?}", self.key));
         parts.join("+")
+    }
+
+    /// Maps this chord to Win32 `(MOD_* bitmask, VK_* virtual-key code)` for `RegisterHotKey`.
+    pub fn to_win32_vk(self) -> Option<(u32, u32)> {
+        let mut mods = 0x4000u32; // MOD_NOREPEAT
+        if self.alt {
+            mods |= 0x0001; // MOD_ALT
+        }
+        if self.ctrl {
+            mods |= 0x0002; // MOD_CONTROL
+        }
+        if self.shift {
+            mods |= 0x0004; // MOD_SHIFT
+        }
+        let vk = match self.key {
+            egui::Key::Space => 0x20,
+            egui::Key::ArrowLeft => 0x25,
+            egui::Key::ArrowUp => 0x26,
+            egui::Key::ArrowRight => 0x27,
+            egui::Key::ArrowDown => 0x28,
+            egui::Key::A => 0x41,
+            egui::Key::B => 0x42,
+            egui::Key::C => 0x43,
+            egui::Key::D => 0x44,
+            egui::Key::E => 0x45,
+            egui::Key::F => 0x46,
+            egui::Key::G => 0x47,
+            egui::Key::H => 0x48,
+            egui::Key::I => 0x49,
+            egui::Key::J => 0x4A,
+            egui::Key::K => 0x4B,
+            egui::Key::L => 0x4C,
+            egui::Key::M => 0x4D,
+            egui::Key::N => 0x4E,
+            egui::Key::O => 0x4F,
+            egui::Key::P => 0x50,
+            egui::Key::Q => 0x51,
+            egui::Key::R => 0x52,
+            egui::Key::S => 0x53,
+            egui::Key::T => 0x54,
+            egui::Key::U => 0x55,
+            egui::Key::V => 0x56,
+            egui::Key::W => 0x57,
+            egui::Key::X => 0x58,
+            egui::Key::Y => 0x59,
+            egui::Key::Z => 0x5A,
+            _ => return None,
+        };
+        Some((mods, vk))
     }
 }
 
@@ -121,6 +190,7 @@ mod tests {
         assert!(chord.ctrl && chord.shift && !chord.alt);
         assert_eq!(chord.key, egui::Key::L);
         assert_eq!(chord.format(), "Ctrl+Shift+L");
+        assert_eq!(chord.to_win32_vk(), Some((0x4000 | 0x0002 | 0x0004, 0x4C)));
         assert!(ShortcutChord::parse("ctrl+").is_none());
 
         let mut map = BTreeMap::new();

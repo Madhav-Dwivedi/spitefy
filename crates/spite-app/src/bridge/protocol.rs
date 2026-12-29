@@ -217,6 +217,11 @@ pub enum UiRequest {
     DownloadAndApplyUpdate(ReleaseInfo),
     DismissUpdateTag(String),
     SetAutoCheckUpdates(bool),
+    SetKeybindings(std::collections::BTreeMap<String, String>),
+    SetGlobalHotkeys(std::collections::BTreeMap<String, String>),
+    SetReleaseRadarNotifications(bool),
+    SetAudioOutputDevice(Option<String>),
+    LoadLocalAudioDevices,
 
     LoadListeningStats(StatsRange),
     LoadSmartPlaylists,
@@ -311,6 +316,7 @@ pub enum UiResponse {
         id: String,
         tracks: Vec<TrackRef>,
     },
+    LocalAudioDevicesLoaded(Vec<String>),
     Toast(String),
     Error(String),
 }

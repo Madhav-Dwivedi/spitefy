@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::mpsc;
 
-use spite_core::{AppEngine, TrackRef};
+use spite_core::{AppEngine, TrackRef, is_local_uri};
 use tokio::sync::Mutex as TokioMutex;
 
 use super::{UiRequest, UiResponse};
@@ -69,6 +69,14 @@ pub(super) async fn handle(
         UiRequest::LoadLibrary => match engine.load_library().await {
             Ok(lib) => {
                 let _ = tx.send(UiResponse::LibraryLoaded(lib));
+            }
+            Err(err) => {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
+            }
+        },
+        UiRequest::RefreshPlaylists => match engine.load_my_playlists().await {
+            Ok(playlists) => {
+                let _ = tx.send(UiResponse::PlaylistsRefreshed(playlists));
             }
             Err(err) => {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
@@ -316,6 +324,7 @@ pub(super) async fn handle(
                     let _ = tx.send(UiResponse::PlaylistMutated {
                         playlist_id: created.id,
                         msg: format!("Created playlist \"{}\".", created.name),
+                        snapshot_id: None,
                     });
                 }
                 Err(err) => {
@@ -338,6 +347,7 @@ pub(super) async fn handle(
                     let _ = tx.send(UiResponse::PlaylistMutated {
                         playlist_id: id,
                         msg: "Updated playlist details.".to_owned(),
+                        snapshot_id: None,
                     });
                 }
                 Err(err) => {
@@ -347,17 +357,19 @@ pub(super) async fn handle(
         }
         UiRequest::AddToPlaylist {
             playlist_id,
-            track_uri,
+            track_uris,
         } => {
             let _guard = mutation_lock.lock().await;
-            match engine
-                .add_to_playlist(&playlist_id, &[track_uri.as_str()])
-                .await
-            {
+            let refs: Vec<&str> = track_uris.iter().map(String::as_str).collect();
+            match engine.add_to_playlist(&playlist_id, &refs).await {
                 Ok(_) => {
                     let _ = tx.send(UiResponse::PlaylistMutated {
                         playlist_id,
-                        msg: "Added track to playlist.".to_owned(),
+                        msg: match refs.len() {
+                            1 => "Added track to playlist.".to_owned(),
+                            n => format!("Added {n} tracks to playlist."),
+                        },
+                        snapshot_id: None,
                     });
                 }
                 Err(err) => {
@@ -367,22 +379,33 @@ pub(super) async fn handle(
         }
         UiRequest::RemoveFromPlaylist {
             playlist_id,
-            track_uri,
+            entries,
+            keep_other_copies,
             snapshot_id,
         } => {
             let _guard = mutation_lock.lock().await;
             match engine
-                .remove_from_playlist(&playlist_id, &[track_uri.as_str()], snapshot_id.as_deref())
+                .remove_playlist_entries(
+                    &playlist_id,
+                    &entries,
+                    keep_other_copies,
+                    snapshot_id.as_deref(),
+                )
                 .await
             {
-                Ok(_) => {
+                Ok(snapshot_id) => {
                     let _ = tx.send(UiResponse::PlaylistMutated {
                         playlist_id,
-                        msg: "Removed track from playlist.".to_owned(),
+                        msg: match entries.len() {
+                            1 => "Removed track from playlist.".to_owned(),
+                            n => format!("Removed {n} tracks from playlist."),
+                        },
+                        snapshot_id: Some(snapshot_id),
                     });
                 }
                 Err(err) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
+                    reload_playlist(engine, &playlist_id, tx).await;
                 }
             }
         }
@@ -404,24 +427,16 @@ pub(super) async fn handle(
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(snapshot_id) => {
                     let _ = tx.send(UiResponse::PlaylistMutated {
                         playlist_id,
                         msg: "Reordered playlist tracks.".to_owned(),
+                        snapshot_id: Some(snapshot_id),
                     });
                 }
                 Err(err) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
-                    if let Ok(pl) = engine.load_playlist(&playlist_id).await {
-                        let following = engine
-                            .check_following_playlist(&playlist_id)
-                            .await
-                            .unwrap_or(false);
-                        let _ = tx.send(UiResponse::PlaylistLoaded {
-                            playlist: Box::new(pl),
-                            following,
-                        });
-                    }
+                    reload_playlist(engine, &playlist_id, tx).await;
                 }
             }
         }
@@ -516,10 +531,20 @@ pub(super) async fn handle(
             }
         },
         UiRequest::ExportPlaylistFile {
+            load_from,
             name,
             format,
-            tracks,
+            mut tracks,
         } => {
+            if let Some(id) = load_from {
+                match engine.load_all_playlist_tracks(&id).await {
+                    Ok(all) => tracks = all,
+                    Err(err) => {
+                        let _ = tx.send(UiResponse::Error(format!("Export failed: {err}")));
+                        return None;
+                    }
+                }
+            }
             let (ext, content) = match format.to_ascii_lowercase().as_str() {
                 "m3u8" | "m3u" => ("m3u8", spite_core::export_playlist_m3u8(&name, &tracks)),
                 "xspf" => ("xspf", spite_core::export_playlist_xspf(&name, &tracks)),
@@ -555,6 +580,17 @@ pub(super) async fn handle(
     None
 }
 
+/// Shows what Spotify has after a change that was already on screen failed.
+async fn reload_playlist(engine: &AppEngine, id: &str, tx: &mpsc::Sender<UiResponse>) {
+    if let Ok(playlist) = engine.load_playlist(id).await {
+        let following = engine.check_following_playlist(id).await.unwrap_or(false);
+        let _ = tx.send(UiResponse::PlaylistLoaded {
+            playlist: Box::new(playlist),
+            following,
+        });
+    }
+}
+
 pub(super) async fn check_saved_batch(
     engine: &AppEngine,
     tracks: &[TrackRef],
@@ -564,8 +600,7 @@ pub(super) async fn check_saved_batch(
     let ids: Vec<String> = tracks
         .iter()
         .map(|t| t.id.trim().to_owned())
-        .filter(|id| !id.is_empty() && seen.insert(id.clone()))
-        .take(40)
+        .filter(|id| !id.is_empty() && !is_local_uri(id) && seen.insert(id.clone()))
         .collect();
     if ids.is_empty() {
         return;

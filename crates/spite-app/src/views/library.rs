@@ -1,13 +1,16 @@
 //! Library view with responsive card grids, Liked Songs table, and playlist pinning.
 
+use std::sync::Arc;
+
 use egui::{Color32, Ui, vec2};
 use spite_core::PlaybackStatus;
 
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
 use crate::fonts;
-use crate::state::{ContextMenuTarget, LibraryTab, Route, TrackDrag, TrackSort, UiState};
+use crate::state::{ContextMenuTarget, LibraryTab, Route, UiState};
 use crate::theme;
+use crate::views::track_table::{self, GroupBy, TableQuery, TrackList};
 use crate::views::{arrive, home, widgets};
 
 pub fn draw(
@@ -109,6 +112,7 @@ pub fn draw(
     match state.library_tab {
         LibraryTab::Playlists => {
             if !state.smart_playlists_loaded {
+                state.smart_playlists_loaded = true;
                 reqs.push(UiRequest::LoadSmartPlaylists);
             }
             if !state.smart_playlists.is_empty() {
@@ -202,86 +206,38 @@ pub fn draw(
             }
         }
         LibraryTab::SavedTracks => {
-            if state.library.saved_tracks.is_empty() {
+            if state.saved_tracks.is_empty() {
                 home::empty_panel(ui, "No liked songs found.");
-                return;
-            }
-            let mut tracks: Vec<_> = state
-                .library
-                .saved_tracks
-                .iter()
-                .filter(|t| {
-                    widgets::matches_filter(&filter, &[&t.name, &t.artist_line(), &t.album_name])
-                })
-                .cloned()
-                .collect();
-            if tracks.is_empty() {
-                home::empty_panel(ui, &format!("No liked songs match \"{filter}\"."));
                 return;
             }
             widgets::track_sort_chips(ui, &mut state.liked_sort, accent);
             ui.add_space(6.0);
-            if state.liked_sort != TrackSort::Default {
-                widgets::sort_tracks(&mut tracks, state.liked_sort, |t| {
-                    (
-                        &t.name,
-                        t.artists.first().map(String::as_str).unwrap_or(""),
-                        &t.album_name,
-                        t.duration_ms,
-                    )
-                });
+            let table = state.track_table(TableQuery {
+                list: TrackList::Tracks(Arc::clone(&state.saved_tracks)),
+                filter: filter.clone(),
+                sort: state.liked_sort,
+                group: None,
+            });
+            if table.rows.is_empty() {
+                home::empty_panel(ui, &format!("No liked songs match \"{filter}\"."));
+                return;
             }
-            let uris: Vec<String> = tracks.iter().map(|t| t.uri.clone()).collect();
-            let width = ui.available_width();
-            if !ui.ctx().egui_wants_keyboard_input() {
-                if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
-                    state.track_selection.select_all(tracks.len());
-                } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
-                    && !state.track_selection.is_empty()
-                {
-                    state.track_selection.clear();
-                }
-            }
-            if state.track_selection.len() >= 2 {
-                let choice =
-                    widgets::bulk_action_bar(ui, state.track_selection.len(), accent, false);
-                let selected_tracks: Vec<spite_core::TrackRef> = state
-                    .track_selection
-                    .selected
-                    .iter()
-                    .filter_map(|&i| tracks.get(i).cloned())
-                    .collect();
-                if choice.play_next {
-                    for tr in selected_tracks.iter().rev() {
-                        reqs.push(UiRequest::PlayNext(tr.clone()));
-                    }
-                    state.set_toast(format!(
-                        "Added {} track(s) to Up Next.",
-                        selected_tracks.len()
-                    ));
-                    state.track_selection.clear();
-                } else if choice.add_to_queue {
-                    for tr in &selected_tracks {
-                        reqs.push(UiRequest::AddToQueue(tr.uri.clone()));
-                    }
-                    state.set_toast(format!("Queued {} track(s).", selected_tracks.len()));
-                    state.track_selection.clear();
-                } else if choice.clear {
-                    state.track_selection.clear();
-                }
-                ui.add_space(6.0);
-            }
-            for (idx, tr) in tracks.iter().enumerate() {
+            track_table::selection_controls(ui, state, &table, accent, false, reqs);
+            let (mod_ctrl, mod_shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+            let total = table.rows.len();
+            track_table::visible_rows(ui, total, widgets::track_row_height(), |ui, idx| {
+                let entry = &table.rows[idx];
+                let tr = &entry.track;
                 let is_cur = tr.uri == current_uri;
                 let row = widgets::track_row(
                     ui,
                     covers,
                     ("lib_tr", idx, &tr.uri),
-                    width,
+                    ui.available_width(),
                     Some(idx),
                     &tr.cover_url,
                     &tr.name,
-                    &tr.artist_line(),
+                    &entry.artist_line,
                     (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
                     tr.duration_ms,
                     is_cur,
@@ -297,36 +253,20 @@ pub fn draw(
                     accent,
                 );
                 if row.drag_started {
-                    let dragged = if state.track_selection.contains(idx)
-                        && state.track_selection.len() > 1
-                    {
-                        state
-                            .track_selection
-                            .selected
-                            .iter()
-                            .filter_map(|&i| tracks.get(i).cloned())
-                            .collect()
-                    } else {
-                        vec![tr.clone()]
-                    };
-                    state.track_drag = Some(TrackDrag {
-                        label: tr.name.clone(),
-                        tracks: dragged,
-                    });
+                    state.start_track_drag(&table, idx);
                 }
-                let (mod_ctrl, mod_shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
                 if row.play {
                     if mod_ctrl || mod_shift {
                         state.track_selection.handle_click(idx, mod_ctrl, mod_shift);
                     } else if is_cur {
-                        if is_playing {
-                            reqs.push(UiRequest::Pause);
+                        reqs.push(if is_playing {
+                            UiRequest::Pause
                         } else {
-                            reqs.push(UiRequest::Play);
-                        }
+                            UiRequest::Play
+                        });
                     } else {
                         reqs.push(UiRequest::PlayTrackList {
-                            uris: uris.clone(),
+                            uris: table.rows.iter().map(|r| r.track.uri.clone()).collect(),
                             start_index: idx,
                         });
                     }
@@ -356,22 +296,22 @@ pub fn draw(
                         },
                     );
                 }
-            }
-            if state.library.saved_tracks.len() < state.library.saved_tracks_total as usize {
+            });
+            if state.saved_tracks.len() < state.library.saved_tracks_total as usize {
                 ui.add_space(10.0);
                 let lbl = if state.loading_more {
                     "Loading more liked songs…".to_owned()
                 } else {
                     format!(
                         "Load more ({} / {})",
-                        state.library.saved_tracks.len(),
+                        state.saved_tracks.len(),
                         state.library.saved_tracks_total
                     )
                 };
                 if widgets::secondary_btn(ui, &lbl).clicked() && !state.loading_more {
                     state.loading_more = true;
                     reqs.push(UiRequest::LoadSavedTracksMore {
-                        offset: state.library.saved_tracks.len() as u32,
+                        offset: state.saved_tracks.len() as u32,
                     });
                 }
             }
@@ -544,22 +484,13 @@ fn draw_local_files(
         String::new()
     };
 
-    let mut tracks: Vec<_> = state
-        .local_tracks
-        .iter()
-        .filter(|t| widgets::matches_filter(&filter, &[&t.name, &t.artist_line(), &t.album_name]))
-        .cloned()
-        .collect();
-    if state.local_sort != TrackSort::Default {
-        widgets::sort_tracks(&mut tracks, state.local_sort, |t| {
-            (
-                &t.name,
-                t.artists.first().map(String::as_str).unwrap_or(""),
-                &t.album_name,
-                t.duration_ms,
-            )
-        });
-    }
+    let group_by = GroupBy::from_sub_tab(state.local_sub_tab);
+    let table = state.track_table(TableQuery {
+        list: TrackList::Tracks(Arc::clone(&state.local_tracks)),
+        filter: filter.clone(),
+        sort: state.local_sort,
+        group: group_by.zip(state.local_group_filter.clone()),
+    });
 
     egui::Frame::NONE
         .fill(theme::glass(0.05))
@@ -595,9 +526,9 @@ fn draw_local_files(
                     state.local_scan_loading = true;
                     reqs.push(UiRequest::ScanLocalFiles);
                 }
-                if !tracks.is_empty() && widgets::primary_btn(ui, "Play All", accent).clicked() {
+                if !table.rows.is_empty() && widgets::primary_btn(ui, "Play All", accent).clicked() {
                     reqs.push(UiRequest::PlayLocalTracks {
-                        tracks: tracks.clone(),
+                        tracks: table.tracks(),
                         start_index: 0,
                     });
                 }
@@ -640,7 +571,7 @@ fn draw_local_files(
             ui.add_space(8.0);
             ui.label(fonts::rich_regular(
                 format!(
-                    "{} track(s) indexed · Supports FLAC, MP3, OGG, WAV, M4A, AAC · Embedded cover art & Gapless local audio engine",
+                    "{} track(s) indexed · Supports FLAC, MP3, OGG, WAV, M4A, AAC · Embedded cover art",
                     state.local_tracks.len()
                 ),
                 12.0,
@@ -672,7 +603,7 @@ fn draw_local_files(
         return;
     }
 
-    if tracks.is_empty() {
+    if table.rows.is_empty() && state.local_group_filter.is_none() {
         home::empty_panel(ui, &format!("No local tracks match \"{filter}\"."));
         return;
     }
@@ -699,35 +630,21 @@ fn draw_local_files(
     });
     ui.add_space(8.0);
 
-    if state.local_sub_tab != 0 && state.local_group_filter.is_none() {
-        let mut groups: std::collections::BTreeMap<String, Vec<spite_core::TrackRef>> =
-            std::collections::BTreeMap::new();
-        for tr in &tracks {
-            let key = match state.local_sub_tab {
-                1 => {
-                    if tr.album_name.trim().is_empty() {
-                        "Unknown Album".to_owned()
-                    } else {
-                        tr.album_name.clone()
-                    }
-                }
-                2 => tr
-                    .artists
-                    .first()
-                    .filter(|a| !a.trim().is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| "Unknown Artist".to_owned()),
-                _ => match &tr.source {
-                    spite_core::TrackSource::Local(p) => p
-                        .parent()
-                        .map(|d| d.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "Local".to_owned()),
-                    spite_core::TrackSource::Spotify => "Spotify".to_owned(),
-                },
-            };
-            groups.entry(key).or_default().push(tr.clone());
-        }
-        for (name, group_tracks) in groups {
+    if let Some(by) = group_by
+        && state.local_group_filter.is_none()
+    {
+        let groups = match &state.local_groups {
+            Some((of, cached_by, groups)) if Arc::ptr_eq(of, &table) && *cached_by == by => {
+                Arc::clone(groups)
+            }
+            _ => {
+                let groups = Arc::new(table.groups(by));
+                state.local_groups = Some((Arc::clone(&table), by, Arc::clone(&groups)));
+                groups
+            }
+        };
+        track_table::visible_rows(ui, groups.len(), 54.0, |ui, index| {
+            let (name, group_tracks) = &groups[index];
             egui::Frame::NONE
                 .fill(theme::glass(0.05))
                 .stroke(egui::Stroke::new(1.0, theme::glass(0.09)))
@@ -735,7 +652,7 @@ fn draw_local_files(
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     widgets::row_centered(ui, 30.0, |ui| {
-                        ui.label(fonts::rich_semibold(&name, 13.5, theme::text()));
+                        ui.label(fonts::rich_semibold(name, 13.5, theme::text()));
                         ui.label(fonts::rich_regular(
                             format!("· {} track(s)", group_tracks.len()),
                             12.0,
@@ -755,92 +672,36 @@ fn draw_local_files(
                         });
                     });
                 });
-            ui.add_space(6.0);
-        }
+        });
         return;
     }
 
-    let tracks: Vec<spite_core::TrackRef> = if let Some(ref group) = state.local_group_filter {
-        tracks
-            .into_iter()
-            .filter(|tr| match state.local_sub_tab {
-                1 => {
-                    let a = if tr.album_name.trim().is_empty() {
-                        "Unknown Album"
-                    } else {
-                        tr.album_name.as_str()
-                    };
-                    a == group.as_str()
-                }
-                2 => tr
-                    .artists
-                    .first()
-                    .map(String::as_str)
-                    .unwrap_or("Unknown Artist")
-                    == group.as_str(),
-                3 => match &tr.source {
-                    spite_core::TrackSource::Local(p) => {
-                        p.parent()
-                            .map(|d| d.to_string_lossy() == group.as_str())
-                            .unwrap_or(false)
-                    }
-                    _ => false,
-                },
-                _ => true,
-            })
-            .collect()
-    } else {
-        tracks
-    };
-
     widgets::track_sort_chips(ui, &mut state.local_sort, accent);
     ui.add_space(6.0);
+    track_table::selection_controls(ui, state, &table, accent, false, reqs);
 
-    let width = ui.available_width();
-    if state.track_selection.len() >= 2 {
-        let choice = widgets::bulk_action_bar(ui, state.track_selection.len(), accent, false);
-        let selected_tracks: Vec<spite_core::TrackRef> = state
-            .track_selection
-            .selected
-            .iter()
-            .filter_map(|&i| tracks.get(i).cloned())
-            .collect();
-        if choice.play_next {
-            for tr in selected_tracks.iter().rev() {
-                reqs.push(UiRequest::PlayNext(tr.clone()));
-            }
-            state.set_toast(format!("Added {} track(s) to Up Next.", selected_tracks.len()));
-            state.track_selection.clear();
-        } else if choice.add_to_queue {
-            for tr in &selected_tracks {
-                reqs.push(UiRequest::AddToQueue(tr.uri.clone()));
-            }
-            state.set_toast(format!("Queued {} track(s).", selected_tracks.len()));
-            state.track_selection.clear();
-        } else if choice.clear {
-            state.track_selection.clear();
-        }
-        ui.add_space(6.0);
-    }
     let (mod_ctrl, mod_shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
-    for (idx, tr) in tracks.iter().enumerate() {
+    let total = table.rows.len();
+    track_table::visible_rows(ui, total, widgets::track_row_height(), |ui, idx| {
+        let entry = &table.rows[idx];
+        let tr = &entry.track;
         let is_cur = tr.uri == current_uri;
         let row = widgets::track_row(
             ui,
             covers,
             ("lib_local", idx, &tr.uri),
-            width,
+            ui.available_width(),
             Some(idx),
             &tr.cover_url,
             &tr.name,
-            &tr.artist_line(),
+            &entry.artist_line,
             (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
             tr.duration_ms,
             is_cur,
             is_playing,
             false,
             accent,
-            true,
+            false,
         );
         widgets::paint_row_selection(
             ui,
@@ -849,34 +710,20 @@ fn draw_local_files(
             accent,
         );
         if row.drag_started {
-            let dragged = if state.track_selection.contains(idx) && state.track_selection.len() > 1
-            {
-                state
-                    .track_selection
-                    .selected
-                    .iter()
-                    .filter_map(|&i| tracks.get(i).cloned())
-                    .collect()
-            } else {
-                vec![tr.clone()]
-            };
-            state.track_drag = Some(TrackDrag {
-                label: tr.name.clone(),
-                tracks: dragged,
-            });
+            state.start_track_drag(&table, idx);
         }
         if row.play {
             if mod_ctrl || mod_shift {
                 state.track_selection.handle_click(idx, mod_ctrl, mod_shift);
             } else if is_cur {
-                if is_playing {
-                    reqs.push(UiRequest::Pause);
+                reqs.push(if is_playing {
+                    UiRequest::Pause
                 } else {
-                    reqs.push(UiRequest::Play);
-                }
+                    UiRequest::Play
+                });
             } else {
                 reqs.push(UiRequest::PlayLocalTracks {
-                    tracks: tracks.clone(),
+                    tracks: table.tracks(),
                     start_index: idx,
                 });
             }
@@ -894,7 +741,7 @@ fn draw_local_files(
                 },
             );
         }
-    }
+    });
 }
 
 fn draw_smart_playlists_section(
@@ -927,7 +774,7 @@ fn draw_smart_playlists_section(
                 } else {
                     state.active_smart_playlist_id = Some(spec.id.clone());
                     state.active_smart_tracks.clear();
-                    let mut extra = state.library.saved_tracks.clone();
+                    let mut extra = state.saved_tracks.to_vec();
                     extra.extend(state.local_tracks.iter().cloned());
                     reqs.push(UiRequest::EvaluateSmartPlaylist {
                         spec: spec.clone(),

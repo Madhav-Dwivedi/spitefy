@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Deserialize;
 use spite_api::{
@@ -240,7 +242,8 @@ impl AppEngine {
             .unwrap_or_default();
 
         let top_artists_page = propagate_critical_api_err(top_artists_res)?;
-        if let Some(ref p) = top_artists_page
+        if top_range == TimeRange::ShortTerm
+            && let Some(ref p) = top_artists_page
             && let Ok(json) = serde_json::to_string(&p.items)
         {
             let _ = self
@@ -312,14 +315,59 @@ impl AppEngine {
         })
     }
 
+    /// Every playlist of the user. The sidebar, folders, pins and "Add to Playlist" need the
+    /// complete list and have no way to load more.
+    async fn all_my_playlists(&self) -> Result<Vec<spite_api::SimplePlaylist>, ApiError> {
+        const PAGE: u32 = 50;
+        const MAX_PLAYLISTS: usize = 2_000;
+        let mut all = Vec::new();
+        loop {
+            let page = self.api.my_playlists(PAGE, all.len() as u32).await?;
+            let received = page.items.len();
+            all.extend(page.items);
+            if received == 0 || all.len() >= page.total as usize || all.len() >= MAX_PLAYLISTS {
+                return Ok(all);
+            }
+        }
+    }
+
+    /// Only the playlists, for refreshing the sidebar after a playlist was changed.
+    pub async fn load_my_playlists(&self) -> Result<Vec<PlaylistSummary>, AppError> {
+        let playlists = self.all_my_playlists().await?;
+        Ok(playlists.iter().map(PlaylistSummary::from).collect())
+    }
+
+    /// All tracks of a playlist, for exports.
+    pub async fn load_all_playlist_tracks(
+        &self,
+        playlist_id: &str,
+    ) -> Result<Vec<TrackRef>, AppError> {
+        let mut tracks = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = self.api.playlist_items(playlist_id, 50, offset).await?;
+            let received = page.items.len() as u32;
+            offset += received;
+            tracks.extend(
+                page.items
+                    .iter()
+                    .filter_map(|entry| entry.track())
+                    .map(TrackRef::from_api_track),
+            );
+            if received == 0 || offset >= page.total {
+                return Ok(tracks);
+            }
+        }
+    }
+
     pub async fn load_library(&self) -> Result<LibraryOverview, AppError> {
         let (playlists, albums, tracks, artists) = tokio::try_join!(
-            self.api.my_playlists(30, 0),
+            self.all_my_playlists(),
             self.api.saved_albums(30, 0),
             self.api.saved_tracks(30, 0),
             self.api.followed_artists(None, 30),
         )?;
-        let playlists_total = playlists.total;
+        let playlists_total = playlists.len() as u32;
         let saved_albums_total = albums.total;
         let saved_tracks_total = tracks.total;
         let artists_next_after = artists
@@ -329,7 +377,7 @@ impl AppEngine {
             .filter(|s| !s.is_empty());
 
         Ok(LibraryOverview {
-            playlists: playlists.items.iter().map(PlaylistSummary::from).collect(),
+            playlists: playlists.iter().map(PlaylistSummary::from).collect(),
             saved_albums: albums
                 .items
                 .iter()
@@ -611,7 +659,18 @@ impl AppEngine {
     }
 
     pub async fn load_album(&self, album_id: &str) -> Result<spite_api::Album, AppError> {
-        let album = self.api.album(album_id).await?;
+        let mut album = self.api.album(album_id).await?;
+        // The album itself carries only the first 50 tracks.
+        while let Some(tracks) = album.tracks.as_mut()
+            && (tracks.items.len() as u32) < tracks.total
+        {
+            let offset = tracks.items.len() as u32;
+            let page = self.api.album_tracks(album_id, 50, offset).await?;
+            if page.items.is_empty() {
+                break;
+            }
+            tracks.items.extend(page.items);
+        }
         if let Some(ref tracks) = album.tracks {
             let refs: Vec<TrackRef> = tracks
                 .items
@@ -708,41 +767,10 @@ impl AppEngine {
         Ok(crate::model::PersonalMix::from(&mix))
     }
 
-    /// Plays a single track chosen from Search and, when Autoplay is enabled,
-    /// seamlessly queues a handful of similar radio tracks behind it.
-    pub async fn play_search_track(&self, track: TrackRef) -> Result<(), AppError> {
+    /// Plays a single track chosen from Search. Autoplay continues from it when enabled.
+    pub async fn play_search_track(self: &Arc<Self>, track: TrackRef) -> Result<(), AppError> {
+        self.on_manual_play_reset();
         self.playback.play_uri(&track.uri).await?;
-        if self.settings.lock().autoplay_enabled
-            && track.uri.starts_with("spotify:track:")
-            && !self.state().jam.is_active()
-        {
-            let engine = self.discovery.clone();
-            let playback = self.playback.clone();
-            let lastfm_key = self.settings.lock().lastfm_api_key.clone();
-            let seed_name = track.name.clone();
-            let seed_artist = track.artists.first().cloned().unwrap_or_default();
-            let seed_uri = track.uri.clone();
-            tokio::spawn(async move {
-                let opts = spite_discovery::RadioOptions {
-                    seed: spite_discovery::RadioSeed::Track {
-                        name: seed_name,
-                        artist: seed_artist,
-                    },
-                    popularity: spite_discovery::DiscoveryPopularity::Balanced,
-                    limit: 10,
-                    exclude_uris: vec![seed_uri.clone()],
-                    lastfm_api_key: (!lastfm_key.trim().is_empty()).then_some(lastfm_key),
-                    max_spotify_searches: 8,
-                    allow_network_resolve: true,
-                    include_seed_track: false,
-                };
-                if let Ok(radio) = engine.build_radio(opts).await {
-                    for t in radio.tracks.into_iter().filter(|t| t.uri != seed_uri).take(5) {
-                        playback.queue_virtual_append(TrackRef::from_api_track(&t));
-                    }
-                }
-            });
-        }
         Ok(())
     }
 
@@ -814,6 +842,128 @@ impl AppEngine {
             .remove_playlist_items(playlist_id, track_uris, snapshot_id)
             .await?;
         Ok(resp.snapshot_id)
+    }
+
+    /// Removes single playlist entries. Each pick is a URI and which occurrence of it to remove
+    /// (0 = first).
+    ///
+    /// Spotify can only remove *all* copies of a URI, so when `keep_other_copies` is set the
+    /// copies that were not picked are added back at their position.
+    pub async fn remove_playlist_entries(
+        &self,
+        playlist_id: &str,
+        picks: &[(String, usize)],
+        keep_other_copies: bool,
+        snapshot_id: Option<&str>,
+    ) -> Result<String, AppError> {
+        let mut seen = HashSet::new();
+        let uris: Vec<&str> = picks
+            .iter()
+            .map(|(uri, _)| uri.as_str())
+            .filter(|uri| !uri.is_empty() && seen.insert(*uri))
+            .collect();
+        if uris.is_empty() {
+            return Ok(snapshot_id.unwrap_or_default().to_owned());
+        }
+        if !keep_other_copies {
+            let removed = self
+                .api
+                .remove_playlist_items(playlist_id, &uris, snapshot_id)
+                .await?;
+            return Ok(removed.snapshot_id);
+        }
+
+        let current = self.playlist_uris(playlist_id).await?;
+        let restore = plan_playlist_restore(&current, picks);
+        if restore
+            .iter()
+            .flat_map(|(_, group)| group)
+            .any(|uri| uri.starts_with("spotify:local:"))
+        {
+            return Err(AppError::Message(
+                "Nothing was removed: Spotify's API cannot put back the other copies of a local \
+                 file. Remove this one in the Spotify app."
+                    .to_owned(),
+            ));
+        }
+        let mut snapshot = self
+            .api
+            .remove_playlist_items(playlist_id, &uris, None)
+            .await?
+            .snapshot_id;
+        for (done, (position, group)) in restore.iter().enumerate() {
+            let restored = self
+                .restore_playlist_group(playlist_id, *position, group)
+                .await;
+            snapshot = match restored {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    let missing: Vec<&str> = restore[done..]
+                        .iter()
+                        .flat_map(|(_, group)| group)
+                        .map(String::as_str)
+                        .collect();
+                    log::error!("playlist {playlist_id}: could not restore {missing:?}: {err}");
+                    return Err(AppError::Message(format!(
+                        "The tracks were removed, but {} copies that should stay could not be put \
+                         back ({err}). Add them again: {}",
+                        missing.len(),
+                        missing.join(", ")
+                    )));
+                }
+            };
+        }
+        Ok(snapshot)
+    }
+
+    async fn restore_playlist_group(
+        &self,
+        playlist_id: &str,
+        position: u32,
+        uris: &[String],
+    ) -> Result<String, ApiError> {
+        let refs: Vec<&str> = uris.iter().map(String::as_str).collect();
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self
+                .api
+                .add_playlist_items(playlist_id, &refs, Some(position))
+                .await
+            {
+                Ok(added) => return Ok(added.snapshot_id),
+                Err(err) if attempt >= 4 || matches!(err, ApiError::QuotaExceeded { .. }) => {
+                    return Err(err);
+                }
+                Err(_) => tokio::time::sleep(Duration::from_secs(attempt)).await,
+            }
+        }
+    }
+
+    /// URIs of all playlist entries in order; unavailable entries are empty strings.
+    async fn playlist_uris(&self, playlist_id: &str) -> Result<Vec<String>, AppError> {
+        let mut uris: Vec<String> = Vec::new();
+        loop {
+            let page = self
+                .api
+                .playlist_items(playlist_id, 50, uris.len() as u32)
+                .await?;
+            let received = page.items.len();
+            uris.extend(
+                page.items
+                    .into_iter()
+                    .map(|entry| entry.item.map(|t| t.uri).unwrap_or_default()),
+            );
+            if uris.len() >= page.total as usize {
+                return Ok(uris);
+            }
+            if received == 0 {
+                // Without the full list, copies further down would be lost.
+                return Err(AppError::Message(
+                    "Spotify returned an incomplete playlist; nothing was removed.".to_owned(),
+                ));
+            }
+        }
     }
 
     pub async fn reorder_playlist_items(
@@ -952,6 +1102,37 @@ pub(super) fn collect_recent_playlist_ids(
     ids
 }
 
+/// Which entries have to be added back after Spotify removed every copy of the picked URIs.
+/// Returns runs of neighbouring entries in ascending order, at their final positions.
+fn plan_playlist_restore(current: &[String], picks: &[(String, usize)]) -> Vec<(u32, Vec<String>)> {
+    let removed_uris: HashSet<&str> = picks.iter().map(|(uri, _)| uri.as_str()).collect();
+    let picked: HashSet<(&str, usize)> = picks.iter().map(|(u, n)| (u.as_str(), *n)).collect();
+    let mut occurrences: HashMap<&str, usize> = HashMap::new();
+    let mut runs: Vec<(u32, Vec<String>)> = Vec::new();
+    let mut position = 0_u32;
+    for uri in current {
+        let uri = uri.as_str();
+        if removed_uris.contains(uri) {
+            let nth = occurrences.entry(uri).or_insert(0);
+            let is_picked = picked.contains(&(uri, *nth));
+            *nth += 1;
+            if is_picked {
+                continue;
+            }
+            match runs.last_mut() {
+                Some((start, group))
+                    if *start + group.len() as u32 == position && group.len() < 100 =>
+                {
+                    group.push(uri.to_owned());
+                }
+                _ => runs.push((position, vec![uri.to_owned()])),
+            }
+        }
+        position += 1;
+    }
+    runs
+}
+
 pub(super) fn propagate_critical_api_err<T>(res: Result<T, ApiError>) -> Result<Option<T>, AppError> {
     match res {
         Ok(v) => Ok(Some(v)),
@@ -985,6 +1166,33 @@ pub(super) fn paging_next_offset(
 mod tests {
     use super::*;
     use spite_api::{CursorPaging, PlayHistoryContext, PlayHistoryItem, Track};
+
+    /// Replays the API calls: remove all copies of the URIs, then insert the planned runs.
+    fn apply_removal(current: &[&str], picks: &[(&str, usize)]) -> Vec<String> {
+        let current: Vec<String> = current.iter().map(|s| (*s).to_owned()).collect();
+        let picks: Vec<(String, usize)> = picks.iter().map(|(u, n)| ((*u).to_owned(), *n)).collect();
+        let plan = plan_playlist_restore(&current, &picks);
+        let mut list: Vec<String> = current
+            .into_iter()
+            .filter(|uri| !picks.iter().any(|(p, _)| p == uri))
+            .collect();
+        for (position, group) in plan {
+            let at = position as usize;
+            list.splice(at..at, group);
+        }
+        list
+    }
+
+    #[test]
+    fn removing_a_duplicate_keeps_the_other_copies_in_place() {
+        assert_eq!(apply_removal(&["a", "x", "b", "x", "c"], &[("x", 1)]), ["a", "x", "b", "c"]);
+        assert_eq!(apply_removal(&["a", "x", "b", "x", "c"], &[("x", 0)]), ["a", "b", "x", "c"]);
+        assert_eq!(
+            apply_removal(&["x", "y", "x", "", "y", "x", "z"], &[("x", 1), ("y", 1)]),
+            ["x", "y", "", "x", "z"]
+        );
+        assert_eq!(apply_removal(&["x", "x", "x"], &[("x", 0), ("x", 1), ("x", 2)]).len(), 0);
+    }
 
     #[test]
     fn paging_next_offset_handles_empty_partial_and_final_pages() {

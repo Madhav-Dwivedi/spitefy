@@ -131,6 +131,17 @@ impl PlaybackController {
             if let Some(ref cur) = current_uri {
                 seen.insert(cur.clone());
             }
+            if self.is_inside_local_list() {
+                let (list, idx) = self.local_queue.lock().clone();
+                for t in list.into_iter().skip(idx + 1) {
+                    if out.len() >= MAX_QUEUE_DEPTH {
+                        break;
+                    }
+                    if !t.uri.is_empty() && seen.insert(t.uri.clone()) {
+                        out.push(t);
+                    }
+                }
+            }
             for t in base.into_iter().chain(tail) {
                 if out.len() >= MAX_QUEUE_DEPTH {
                     break;
@@ -314,6 +325,10 @@ impl PlaybackController {
     /// Updates internal playback and queue snapshots from one inbound Soloist
     /// WebSocket event, returning `Some(TrackRef)` when a new track starts.
     pub fn apply_soloist_event(&self, event: &SoloistEvent) -> Option<TrackRef> {
+        // Soloist keeps reporting its paused track while local files play.
+        if self.is_local_session() {
+            return None;
+        }
         let mut new_track: Option<TrackRef> = None;
         let is_remote_target = matches!(
             self.snapshot_tx.borrow().target,
@@ -338,6 +353,8 @@ impl PlaybackController {
                 if snap.is_active {
                     *self.explicit_remote_device.lock() = false;
                     self.clear_connect_meta();
+                    self.virtual_queue.lock().resume_local_control();
+                    self.set_own_volume(snap.volume);
                 }
                 self.snapshot_tx.send_modify(|cur| {
                     if snap.is_active {
@@ -404,6 +421,9 @@ impl PlaybackController {
                 if !soloist_currently_active && is_remote_target {
                     return None;
                 }
+                if soloist_currently_active {
+                    self.set_own_volume(*volume);
+                }
                 self.snapshot_tx.send_modify(|cur| {
                     cur.volume = *volume;
                 });
@@ -413,6 +433,7 @@ impl PlaybackController {
                     *self.explicit_remote_device.lock() = false;
                     *self.remote_base_queue.lock() = Vec::new();
                     self.clear_connect_meta();
+                    self.virtual_queue.lock().resume_local_control();
                 } else {
                     *self.soloist_base_queue.lock() = Vec::new();
                     *self.extended_connect_tail.lock() = Vec::new();
@@ -521,6 +542,7 @@ impl PlaybackController {
         }
 
         if let Some(ref track) = new_track {
+            *self.handed_to_soloist.lock() = false;
             let ctx = self.snapshot_tx.borrow().context_uri.clone();
             self.maybe_record_spotify_play(track, ctx.as_deref());
         }
@@ -528,10 +550,19 @@ impl PlaybackController {
     }
 
     pub async fn refresh_connect_state(&self) -> Result<(), PlaybackError> {
+        // `/me/player` reports the last Spotify device even when it is idle, so applying it
+        // here would point the controls at that device while the local file keeps playing.
+        if self.is_local_session() {
+            return Ok(());
+        }
         let Some(state) = self.api.player_state().await? else {
             self.clear_connect_meta();
             return Ok(());
         };
+        // A local file may have been started while the request was running.
+        if self.is_local_session() {
+            return Ok(());
+        }
         let soloist_status = self.soloist.status();
         let soloist_dev_id = self.soloist.device_id();
         let is_soloist_dev = soloist_dev_id

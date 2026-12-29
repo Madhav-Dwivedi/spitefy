@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use lofty::file::{AudioFile as _, TaggedFileExt as _};
 use lofty::probe::Probe;
-use lofty::tag::Accessor as _;
+use lofty::tag::{Accessor as _, ItemKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -134,6 +134,30 @@ pub fn read_metadata(path: &Path, cover_cache_dir: Option<&Path>) -> Option<Loca
     })
 }
 
+/// Reads the ReplayGain adjustment in dB from a file's tags, preferring track gain
+/// over album gain. Returns `None` when the file carries no usable tag.
+pub fn read_replaygain_db(path: &Path) -> Option<f32> {
+    let tagged = Probe::open(path).and_then(|p| p.read()).ok()?;
+    [ItemKey::ReplayGainTrackGain, ItemKey::ReplayGainAlbumGain]
+        .into_iter()
+        .find_map(|key| {
+            tagged
+                .tags()
+                .iter()
+                .find_map(|tag| tag.get_string(key).and_then(parse_gain_db))
+        })
+}
+
+/// Parses values such as `-7.35 dB`, `+2.1dB` or `-3.0`.
+fn parse_gain_db(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    let number = match trimmed.len().checked_sub(2).and_then(|at| trimmed.split_at_checked(at)) {
+        Some((head, unit)) if unit.eq_ignore_ascii_case("db") => head.trim_end(),
+        _ => trimmed,
+    };
+    number.parse::<f32>().ok().filter(|db| db.is_finite())
+}
+
 fn cache_cover_bytes(dir: &Path, bytes: &[u8]) -> Option<PathBuf> {
     if bytes.is_empty() {
         return None;
@@ -205,6 +229,17 @@ mod tests {
             path_from_local_uri(r"  D:\Audio\Song.mp3  "),
             Some(PathBuf::from(r"D:\Audio\Song.mp3"))
         );
+    }
+
+    #[test]
+    fn parse_gain_db_accepts_common_tag_formats() {
+        assert_eq!(parse_gain_db("-7.35 dB"), Some(-7.35));
+        assert_eq!(parse_gain_db(" +2.1dB "), Some(2.1));
+        assert_eq!(parse_gain_db("-3.0"), Some(-3.0));
+        assert_eq!(parse_gain_db("dB"), None);
+        assert_eq!(parse_gain_db(""), None);
+        assert_eq!(parse_gain_db("ß"), None);
+        assert_eq!(parse_gain_db("NaN dB"), None);
     }
 
     #[test]

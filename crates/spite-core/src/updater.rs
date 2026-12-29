@@ -322,39 +322,44 @@ pub async fn download_and_stage_windows(
         .await
         .map_err(|e| format!("failed writing update archive: {e}"))?;
 
-    // 2. Verify SHA-256 checksum if SHA256SUMS.txt is published.
+    // 2. Verify the SHA-256 checksum. Every release publishes one, so a missing file means the
+    //    release is incomplete or was tampered with.
     on_state(UpdateState::Verifying {
         tag: release.tag.clone(),
     });
-    if let Some(ref sums_url) = release.checksums_url {
-        let sums_resp = http
-            .get(sums_url)
-            .header("User-Agent", format!("spitefy/{}", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .map_err(|e| format!("failed to download SHA256SUMS.txt: {e}"))?;
-        if !sums_resp.status().is_success() {
-            return Err(format!(
-                "SHA256SUMS.txt download returned HTTP {}",
-                sums_resp.status().as_u16()
-            ));
-        }
-        let sums_text = sums_resp
-            .text()
-            .await
-            .map_err(|e| format!("failed to read SHA256SUMS.txt: {e}"))?;
-        let expected = parse_sha256sums(&sums_text, &release.zip_filename).ok_or_else(|| {
-            format!(
-                "SHA256SUMS.txt did not contain an entry for {}",
-                release.zip_filename
-            )
-        })?;
-        let zip_for_hash = zip_path.clone();
-        tokio::task::spawn_blocking(move || verify_file_sha256(&zip_for_hash, &expected))
-            .await
-            .map_err(|e| format!("checksum verification task failed: {e}"))??;
+    let sums_url = release.checksums_url.as_ref().ok_or_else(|| {
+        format!(
+            "{} has no SHA256SUMS.txt, so the download cannot be verified",
+            release.tag
+        )
+    })?;
+    let sums_resp = http
+        .get(sums_url)
+        .header("User-Agent", format!("spitefy/{}", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| format!("failed to download SHA256SUMS.txt: {e}"))?;
+    if !sums_resp.status().is_success() {
+        return Err(format!(
+            "SHA256SUMS.txt download returned HTTP {}",
+            sums_resp.status().as_u16()
+        ));
     }
+    let sums_text = sums_resp
+        .text()
+        .await
+        .map_err(|e| format!("failed to read SHA256SUMS.txt: {e}"))?;
+    let expected = parse_sha256sums(&sums_text, &release.zip_filename).ok_or_else(|| {
+        format!(
+            "SHA256SUMS.txt did not contain an entry for {}",
+            release.zip_filename
+        )
+    })?;
+    let zip_for_hash = zip_path.clone();
+    tokio::task::spawn_blocking(move || verify_file_sha256(&zip_for_hash, &expected))
+        .await
+        .map_err(|e| format!("checksum verification task failed: {e}"))??;
 
     // 3. Extract and atomically swap binary on blocking thread.
     let current_exe_owned = current_exe.to_path_buf();

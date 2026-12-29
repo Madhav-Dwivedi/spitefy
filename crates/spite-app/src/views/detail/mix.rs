@@ -101,7 +101,7 @@ fn draw_mix_header(
                 reqs.push(UiRequest::SetShuffle(true));
                 reqs.push(UiRequest::PlayTrackList {
                     uris: uris.to_vec(),
-                    start_index: 0,
+                    start_index: widgets::random_index(uris.len()),
                 });
             }
             if state.app.auth.connected

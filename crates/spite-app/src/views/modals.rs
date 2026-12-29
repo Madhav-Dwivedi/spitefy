@@ -429,7 +429,7 @@ impl SpiteApp {
                                             } else {
                                                 reqs.push(UiRequest::AddToPlaylist {
                                                     playlist_id: pl.id.clone(),
-                                                    track_uri: track_uri.clone(),
+                                                    track_uris: vec![track_uri.clone()],
                                                 });
                                                 close = true;
                                             }
@@ -941,6 +941,25 @@ impl SpiteApp {
         }
     }
 
+    /// Whether the playlist still has the tracks at the positions the cleaner found.
+    fn duplicates_still_match(&self) -> bool {
+        let state = &self.state;
+        state.playlist_detail.as_ref().is_some_and(|playlist| {
+            playlist.id == state.duplicate_playlist_id
+                && state
+                    .duplicate_positions
+                    .iter()
+                    .zip(&state.duplicate_tracks_ref)
+                    .all(|(&position, track)| {
+                        playlist
+                            .item_list()
+                            .get(position)
+                            .and_then(|item| item.track())
+                            .is_some_and(|t| t.uri == track.uri)
+                    })
+        })
+    }
+
     fn draw_duplicate_cleaner_modal(
         &mut self,
         ctx: &egui::Context,
@@ -1044,21 +1063,24 @@ impl SpiteApp {
                                     )
                                     .clicked()
                                 {
-                                    let mut seen_uris = std::collections::HashSet::new();
-                                    for &idx in &self.state.duplicate_selected {
-                                        if let Some(tr) = self.state.duplicate_tracks_ref.get(idx)
-                                            && !tr.uri.is_empty()
-                                            && seen_uris.insert(tr.uri.clone())
-                                        {
-                                            reqs.push(UiRequest::RemoveFromPlaylist {
-                                                playlist_id: self.state.duplicate_playlist_id.clone(),
-                                                track_uri: tr.uri.clone(),
-                                                snapshot_id: self
-                                                    .state
-                                                    .duplicate_playlist_snapshot
-                                                    .clone(),
-                                            });
-                                        }
+                                    let playlist_id = self.state.duplicate_playlist_id.clone();
+                                    let positions: Vec<usize> = self
+                                        .state
+                                        .duplicate_selected
+                                        .iter()
+                                        .filter_map(|&i| self.state.duplicate_positions.get(i))
+                                        .copied()
+                                        .collect();
+                                    if self.duplicates_still_match() {
+                                        self.state.remove_playlist_entries(
+                                            &playlist_id,
+                                            &positions,
+                                            reqs,
+                                        );
+                                    } else {
+                                        self.state.set_error(
+                                            "The playlist changed. Check for duplicates again.",
+                                        );
                                     }
                                     close = true;
                                 }

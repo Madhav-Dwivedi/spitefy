@@ -87,6 +87,7 @@ pub(super) async fn handle(
                 let _ = tx.send(UiResponse::PlaylistMutated {
                     playlist_id: pl.id,
                     msg: format!("Saved radio mix as \"{}\".", pl.name),
+                    snapshot_id: None,
                 });
             }
             Err(err) => {

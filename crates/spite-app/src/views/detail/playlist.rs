@@ -1,13 +1,16 @@
-use egui::{Color32, CornerRadius, Frame, Margin, Order, Rect, Stroke, Ui, pos2, vec2};
+use std::sync::Arc;
+
+use egui::{Color32, CornerRadius, Frame, Margin, Rect, Stroke, Ui, pos2, vec2};
 use spite_api::{PlayOffset, Playlist};
 use spite_core::{PlaybackStatus, TrackRef};
 
 use super::{hero_header, loading_row};
 use crate::bridge::UiRequest;
 use crate::covers::CoverCache;
-use crate::fonts::{self, icon};
-use crate::state::{ContextMenuTarget, PlaylistDrag, Route, TrackDrag, TrackSort, UiState};
+use crate::fonts;
+use crate::state::{ContextMenuTarget, PlaylistDrag, Route, TrackSort, UiState};
 use crate::theme;
+use crate::views::track_table::{self, TableQuery, TrackList};
 use crate::views::{home, widgets};
 
 pub fn draw_playlist(
@@ -119,18 +122,18 @@ fn draw_playlist_header(
                 reqs.push(UiRequest::LoadPlaylist(pl.id.clone()));
             }
             if widgets::secondary_btn(ui, "Duplicates").clicked() {
-                let tracks: Vec<TrackRef> = pl
+                let (positions, tracks): (Vec<usize>, Vec<TrackRef>) = pl
                     .item_list()
                     .iter()
-                    .filter_map(|i| i.track())
-                    .map(TrackRef::from_api_track)
-                    .collect();
+                    .enumerate()
+                    .filter_map(|(i, item)| Some((i, TrackRef::from_api_track(item.track()?))))
+                    .unzip();
                 let hits = spite_core::find_playlist_duplicates(&tracks);
                 state.duplicate_selected = hits.iter().map(|h| h.index).collect();
                 state.duplicate_hits = hits;
                 state.duplicate_tracks_ref = tracks;
                 state.duplicate_playlist_id = pl.id.clone();
-                state.duplicate_playlist_snapshot = Some(pl.snapshot_id.clone());
+                state.duplicate_positions = positions;
                 state.duplicate_playlist_owned = is_owner;
                 state.duplicate_modal_open = true;
             }
@@ -142,7 +145,9 @@ fn draw_playlist_header(
                         .filter_map(|i| i.track())
                         .map(TrackRef::from_api_track)
                         .collect();
+                    let complete = pl.item_list().len() >= pl.total_items() as usize;
                     reqs.push(UiRequest::ExportPlaylistFile {
+                        load_from: (!complete).then(|| pl.id.clone()),
                         name: pl.name.clone(),
                         format: fmt.to_owned(),
                         tracks,
@@ -239,7 +244,7 @@ fn draw_edit_playlist_panel(
 
 fn draw_playlist_tracks(
     ui: &mut Ui,
-    pl: &Playlist,
+    pl: &Arc<Playlist>,
     is_owner: bool,
     state: &mut UiState,
     covers: &mut CoverCache,
@@ -263,134 +268,48 @@ fn draw_playlist_tracks(
         .map(|t| t.uri.clone())
         .unwrap_or_default();
     let is_playing = state.app.playback.status == PlaybackStatus::Playing;
-    let width = ui.available_width();
     let snap = (!pl.snapshot_id.is_empty()).then_some(pl.snapshot_id.as_str());
-    let filter = if state.page_filter_open {
-        state.page_filter_query.trim().to_owned()
-    } else {
-        String::new()
-    };
-    let all_uris: Vec<String> = items
-        .iter()
-        .filter_map(|item| item.track().map(|t| t.uri.clone()))
-        .collect();
+    let filter = state.page_filter();
     let can_reorder = is_owner && filter.is_empty() && state.playlist_sort == TrackSort::Default;
     widgets::track_sort_chips(ui, &mut state.playlist_sort, accent);
     ui.add_space(6.0);
 
-    let mut entries: Vec<(usize, TrackRef)> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, item)| item.track().map(|t| (idx, TrackRef::from_api_track(t))))
-        .filter(|(_, tr)| {
-            widgets::matches_filter(&filter, &[&tr.name, &tr.artist_line(), &tr.album_name])
-        })
-        .collect();
-
-    if state.playlist_sort != TrackSort::Default {
-        widgets::sort_tracks(&mut entries, state.playlist_sort, |(_, tr)| {
-            (
-                &tr.name,
-                tr.artists.first().map(String::as_str).unwrap_or(""),
-                &tr.album_name,
-                tr.duration_ms,
-            )
-        });
-    }
-
-    let mut row_rects: Vec<(usize, Rect)> = Vec::with_capacity(entries.len());
-    let matched_any = !entries.is_empty();
-    let entry_tracks: Vec<TrackRef> = entries.iter().map(|(_, t)| t.clone()).collect();
-
-    if !ui.ctx().egui_wants_keyboard_input() {
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
-            state.track_selection.select_all(entry_tracks.len());
-        } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
-            && !state.track_selection.is_empty()
-        {
-            state.track_selection.clear();
-        }
-    }
-
-    if state.track_selection.len() >= 2 {
-        let choice = widgets::bulk_action_bar(ui, state.track_selection.len(), accent, is_owner);
-        let selected_tracks: Vec<TrackRef> = state
-            .track_selection
-            .selected
-            .iter()
-            .filter_map(|&i| entry_tracks.get(i).cloned())
-            .collect();
-        if choice.play_next {
-            for tr in selected_tracks.iter().rev() {
-                reqs.push(UiRequest::PlayNext(tr.clone()));
-            }
-            state.set_toast(format!("Added {} track(s) to Up Next.", selected_tracks.len()));
-            state.track_selection.clear();
-        } else if choice.add_to_queue {
-            for tr in &selected_tracks {
-                reqs.push(UiRequest::AddToQueue(tr.uri.clone()));
-            }
-            state.set_toast(format!("Queued {} track(s).", selected_tracks.len()));
-            state.track_selection.clear();
-        } else if choice.remove_from_playlist && is_owner {
-            for tr in &selected_tracks {
-                if !tr.uri.is_empty() {
-                    reqs.push(UiRequest::RemoveFromPlaylist {
-                        playlist_id: pl.id.clone(),
-                        track_uri: tr.uri.clone(),
-                        snapshot_id: snap.map(str::to_owned),
-                    });
-                }
-            }
-            state.track_selection.clear();
-        } else if choice.clear {
-            state.track_selection.clear();
-        }
-        ui.add_space(6.0);
+    let table = state.track_table(TableQuery {
+        list: TrackList::Playlist(Arc::clone(pl)),
+        filter: filter.clone(),
+        sort: state.playlist_sort,
+        group: None,
+    });
+    let removed = track_table::selection_controls(ui, state, &table, accent, is_owner, reqs);
+    if !removed.is_empty() {
+        state.remove_playlist_entries(&pl.id, &removed, reqs);
     }
 
     let (mod_ctrl, mod_shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
-
-    for (disp_idx, (idx, tr)) in entries.into_iter().enumerate() {
+    let mut row_rects: Vec<(usize, Rect)> = Vec::new();
+    let total = table.rows.len();
+    track_table::visible_rows(ui, total, widgets::track_row_height(), |ui, disp_idx| {
+        let entry = &table.rows[disp_idx];
+        let (idx, tr) = (entry.index, &entry.track);
         let is_cur = tr.uri == current_uri;
         let is_saved = !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id);
-        let row = if can_reorder {
-            widgets::track_row_reorderable(
-                ui,
-                covers,
-                ("pl_tr", &pl.id, idx, &tr.uri),
-                width,
-                Some(disp_idx),
-                &tr.cover_url,
-                &tr.name,
-                &tr.artist_line(),
-                (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
-                tr.duration_ms,
-                is_cur,
-                is_playing,
-                is_saved,
-                accent,
-                true,
-            )
-        } else {
-            widgets::track_row(
-                ui,
-                covers,
-                ("pl_tr", &pl.id, idx, &tr.uri),
-                width,
-                Some(disp_idx),
-                &tr.cover_url,
-                &tr.name,
-                &tr.artist_line(),
-                (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
-                tr.duration_ms,
-                is_cur,
-                is_playing,
-                is_saved,
-                accent,
-                true,
-            )
-        };
+        let row = widgets::track_row(
+            ui,
+            covers,
+            ("pl_tr", &pl.id, idx, &tr.uri),
+            ui.available_width(),
+            Some(disp_idx),
+            &tr.cover_url,
+            &tr.name,
+            &entry.artist_line,
+            (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
+            tr.duration_ms,
+            is_cur,
+            is_playing,
+            is_saved,
+            accent,
+            true,
+        );
         widgets::paint_row_selection(
             ui,
             row.rect,
@@ -400,31 +319,15 @@ fn draw_playlist_tracks(
         row_rects.push((idx, row.rect));
 
         if row.drag_started {
+            // Dropped inside the list it moves; dropped on a playlist or the queue it is added.
             if can_reorder && !state.track_selection.contains(disp_idx) {
                 state.playlist_drag = Some(PlaylistDrag {
                     playlist_id: pl.id.clone(),
                     from_idx: idx,
-                    track_name: tr.name.clone(),
                     snapshot_id: snap.map(str::to_owned),
                 });
-            } else {
-                let dragged = if state.track_selection.contains(disp_idx)
-                    && state.track_selection.len() > 1
-                {
-                    state
-                        .track_selection
-                        .selected
-                        .iter()
-                        .filter_map(|&i| entry_tracks.get(i).cloned())
-                        .collect()
-                } else {
-                    vec![tr.clone()]
-                };
-                state.track_drag = Some(TrackDrag {
-                    label: tr.name.clone(),
-                    tracks: dragged,
-                });
             }
+            state.start_track_drag(&table, disp_idx);
         }
 
         if row.play {
@@ -433,17 +336,22 @@ fn draw_playlist_tracks(
                     .track_selection
                     .handle_click(disp_idx, mod_ctrl, mod_shift);
             } else if is_cur {
-                if is_playing {
-                    reqs.push(UiRequest::Pause);
+                reqs.push(if is_playing {
+                    UiRequest::Pause
                 } else {
-                    reqs.push(UiRequest::Play);
-                }
+                    UiRequest::Play
+                });
             } else {
+                let all_uris: Vec<String> = pl
+                    .item_list()
+                    .iter()
+                    .filter_map(|item| item.track().map(|t| t.uri.clone()))
+                    .collect();
                 let fallback_index = all_uris.iter().position(|u| u == &tr.uri).unwrap_or(0);
                 reqs.push(UiRequest::PlayContextWithFallback {
                     context_uri: pl.uri.clone(),
                     offset: Some(PlayOffset::Uri(tr.uri.clone())),
-                    fallback_uris: all_uris.clone(),
+                    fallback_uris: all_uris,
                     start_index: fallback_index,
                 });
             }
@@ -468,14 +376,14 @@ fn draw_playlist_tracks(
                 ui.ctx(),
                 pos,
                 ContextMenuTarget::Track {
-                    track: tr,
-                    playlist_ctx: is_owner.then(|| (pl.id.clone(), snap.map(str::to_owned))),
+                    track: tr.clone(),
+                    playlist_ctx: is_owner.then(|| (pl.id.clone(), idx)),
                 },
             );
         }
-    }
+    });
 
-    if !matched_any && !filter.is_empty() {
+    if table.rows.is_empty() && !filter.is_empty() {
         home::empty_panel(ui, &format!("No playlist tracks match \"{filter}\"."));
     }
 
@@ -518,7 +426,10 @@ fn handle_playlist_drag_overlay(
         return;
     }
 
-    let ptr_pos = ui.input(|i| i.pointer.latest_pos());
+    // Outside the visible list the drag belongs to the sidebar or queue drop targets.
+    let ptr_pos = ui
+        .input(|i| i.pointer.latest_pos())
+        .filter(|p| ui.clip_rect().contains(*p));
     let mut drop_slot = row_rects.last().map_or(0, |(last_idx, _)| last_idx + 1);
     let mut indicator_y = row_rects
         .last()
@@ -533,7 +444,8 @@ fn handle_playlist_drag_overlay(
         }
     }
 
-    if drop_slot != drag.from_idx
+    if ptr_pos.is_some()
+        && drop_slot != drag.from_idx
         && drop_slot != drag.from_idx + 1
         && let Some((_, first_r)) = row_rects.first()
     {
@@ -547,37 +459,14 @@ fn handle_playlist_drag_overlay(
         p.circle_filled(pos2(first_r.right() - 4.0, indicator_y), 4.0, accent);
     }
 
-    if let Some(ptr) = ptr_pos {
-        egui::Area::new(egui::Id::unique("playlist_drag_pill"))
-            .order(Order::Tooltip)
-            .fixed_pos(ptr + vec2(14.0, 10.0))
-            .show(ui.ctx(), |ui| {
-                widgets::popover_frame(&ui.ctx().global_style())
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(icon::LIST_MUSIC.to_string())
-                                    .font(fonts::icon_font(13.5))
-                                    .color(accent),
-                            );
-                            ui.label(fonts::rich_semibold(
-                                widgets::ellipsis(&drag.track_name, 34),
-                                12.5,
-                                theme::text(),
-                            ));
-                        });
-                    });
-            });
-    }
-
     if !ui.input(|i| i.pointer.primary_down()) {
         state.playlist_drag = None;
-        if let Some(pl_mut) = state
+        if ptr_pos.is_some()
+            && let Some(pl_mut) = state
             .playlist_detail
             .as_mut()
             .filter(|p| p.id == drag.playlist_id)
-            && let Some(paging) = pl_mut.items.as_mut()
+            && let Some(paging) = Arc::make_mut(pl_mut).items.as_mut()
             && let Some((range_start, insert_before)) =
                 apply_playlist_reorder(&mut paging.items, drag.from_idx, drop_slot)
         {

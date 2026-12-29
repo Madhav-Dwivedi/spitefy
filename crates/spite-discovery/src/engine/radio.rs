@@ -591,7 +591,7 @@ impl DiscoveryEngine {
                 out.push(track);
             }
         };
-        for row in self.store.recent_history(120)? {
+        for row in self.store.recent_spotify_history(120)? {
             try_push(&row.track_json);
         }
         for raw in self.store.cached_playlist_tracks_sample(160)? {
@@ -650,7 +650,7 @@ impl DiscoveryEngine {
             pool.push((tier, track));
         };
 
-        for row in self.store.recent_history(120)? {
+        for row in self.store.recent_spotify_history(120)? {
             push_json(&row.track_json);
         }
         for raw in self.store.cached_playlist_tracks_sample(160)? {

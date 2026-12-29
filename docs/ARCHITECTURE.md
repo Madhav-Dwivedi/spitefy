@@ -66,10 +66,10 @@ Architectural rules:
 - On `429`: if `error.reason == "QUOTA_EXCEEDED"`, trip `quota_blocked_until` and halt retries immediately; otherwise honor `Retry-After` up to a small bounded attempt count.
 - Never embed Client Secrets or log access/refresh tokens.
 
-## 6. Visual QA Harness (`SPITE_QA_CMDS`)
+## 6. Visual QA Harness (`SPITE_QA_CMD_FILE`)
 
 `spite-app` includes an offline UI QA mode used on Windows for screenshot verification without live user interaction:
 
-- Set `SPITE_RENDERER=wgpu` (and optionally `SPITE_QA_SEED_DEMO=1` to populate deterministic mock playlists, folders, mixes, local files, lyrics, and queue state).
-- Point `SPITE_QA_CMD_FILE` at a script of newline-delimited commands (tokens such as `wait_frames:<n>`, `view:home|discover|library|search`, `route:stats|theme_studio|shortcuts`, `library_tab:local`, `settings_tab:integrations`, `drawer:queue|devices|history`, `scroll:<px>`, `preset:<id>`, `appearance:dark|light`, `capture:<path.png>`, `close`).
+- Set `SPITE_RENDERER=wgpu` (and send the `seed_demo` token to populate deterministic mock playlists, folders, mixes, local files, lyrics, and queue state).
+- Point `SPITE_QA_CMD_FILE` at a file holding `<seq>|<token>;<token>;…`. Increase `<seq>` to run the next batch. Tokens include `seed_demo`, `route:home|discover|library|search|settings|stats|theme_studio|shortcuts`, `library_tab:local`, `settings_tab:integrations`, `drawer:queue|devices|history`, `scroll:<px>`, `theme:<id>`, `appearance:dark|light` and `close` (see `views/qa.rs`).
 - `single_instance` and `win_tray` automatically bypass global mutexes and tray icon registration whenever `SPITE_QA_CMD_FILE` or `SPITE_QA_CMDS` is set.

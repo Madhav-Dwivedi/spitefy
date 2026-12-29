@@ -15,7 +15,7 @@ use crate::covers::CoverCache;
 use crate::fonts::{self, icon};
 use crate::preset::{self, BarLayout, PlayButton, PlayerBar, ProgressAt, TimeAt};
 use crate::shader;
-use crate::state::{DrawerTab, Route, UiState};
+use crate::state::{DrawerTab, NowPlayingTab, Route, UiState};
 use crate::theme;
 
 use super::widgets;
@@ -963,7 +963,7 @@ fn draw_right_actions(
     }
 
     // Devices / Soloist button
-    let dev_active = state.drawer_open && state.drawer_tab == DrawerTab::Devices;
+    let dev_active = is_panel_open(state, DrawerTab::Devices);
     let is_remote = matches!(
         state.app.playback.target,
         PlaybackTarget::RemoteConnect { .. }
@@ -1001,17 +1001,11 @@ fn draw_right_actions(
         ui.painter().circle_filled(dot_pos, 2.5, accent_fg);
     }
     if speaker_resp.clicked() {
-        if state.drawer_open && state.drawer_tab == DrawerTab::Devices {
-            state.drawer_open = false;
-        } else {
-            state.drawer_open = true;
-            state.drawer_tab = DrawerTab::Devices;
-            reqs.push(UiRequest::RefreshDevices);
-        }
+        toggle_panel(state, DrawerTab::Devices, reqs);
     }
 
     // Lyrics drawer button
-    let lyr_active = state.drawer_open && state.drawer_tab == DrawerTab::Lyrics;
+    let lyr_active = is_panel_open(state, DrawerTab::Lyrics);
     if widgets::ghost_icon_btn_colored(
         ui,
         icon::MIC_VOCAL,
@@ -1023,16 +1017,11 @@ fn draw_right_actions(
     )
     .clicked()
     {
-        if state.drawer_open && state.drawer_tab == DrawerTab::Lyrics {
-            state.drawer_open = false;
-        } else {
-            state.drawer_open = true;
-            state.drawer_tab = DrawerTab::Lyrics;
-        }
+        toggle_panel(state, DrawerTab::Lyrics, reqs);
     }
 
     // Queue drawer button
-    let q_active = state.drawer_open && state.drawer_tab == DrawerTab::Queue;
+    let q_active = is_panel_open(state, DrawerTab::Queue);
     if widgets::ghost_icon_btn_colored(
         ui,
         icon::LIST_MUSIC,
@@ -1044,14 +1033,7 @@ fn draw_right_actions(
     )
     .clicked()
     {
-        if state.drawer_open && state.drawer_tab == DrawerTab::Queue {
-            state.drawer_open = false;
-        } else {
-            state.drawer_open = true;
-            state.drawer_tab = DrawerTab::Queue;
-            state.loading_queue = true;
-            reqs.push(UiRequest::LoadQueue);
-        }
+        toggle_panel(state, DrawerTab::Queue, reqs);
     }
 
     // Local Audio 10-band EQ button + popover
@@ -1319,6 +1301,43 @@ fn paint_rotated_disc(ui: &Ui, rect: Rect, tex_id: egui::TextureId, angle: f32) 
         mesh.indices.push((i + 1) as u32);
     }
     ui.painter().add(mesh);
+}
+
+fn is_panel_open(state: &UiState, tab: DrawerTab) -> bool {
+    if state.now_playing_open {
+        return match tab {
+            DrawerTab::Lyrics => state.now_playing_tab == NowPlayingTab::Lyrics,
+            DrawerTab::Queue => state.now_playing_tab == NowPlayingTab::Queue,
+            DrawerTab::Devices | DrawerTab::History => false,
+        };
+    }
+    state.drawer_open && state.drawer_tab == tab
+}
+
+/// Shows or hides a side panel. The Now Playing stage covers the drawer, so there lyrics and queue
+/// switch its own tab, and the other panels leave the stage first.
+pub fn toggle_panel(state: &mut UiState, tab: DrawerTab, reqs: &mut Vec<UiRequest>) {
+    let open = !is_panel_open(state, tab);
+    let stage_tab = match tab {
+        DrawerTab::Lyrics => Some(NowPlayingTab::Lyrics),
+        DrawerTab::Queue => Some(NowPlayingTab::Queue),
+        DrawerTab::Devices | DrawerTab::History => None,
+    };
+    if let Some(stage_tab) = stage_tab.filter(|_| state.now_playing_open) {
+        state.now_playing_tab = if open { stage_tab } else { NowPlayingTab::Art };
+    } else {
+        state.now_playing_open = false;
+        state.drawer_open = open;
+        state.drawer_tab = tab;
+    }
+    match tab {
+        DrawerTab::Devices if open => reqs.push(UiRequest::RefreshDevices),
+        DrawerTab::Queue if open => {
+            state.loading_queue = true;
+            reqs.push(UiRequest::LoadQueue);
+        }
+        _ => {}
+    }
 }
 
 fn draw_eq_popover(

@@ -21,7 +21,8 @@ pub struct EqConfig {
     pub enabled: bool,
     pub bands_db: [f32; 10],
     pub preamp_db: f32,
-    pub replaygain_db: f32,
+    /// Applies the per-track gain read from the file's ReplayGain tags.
+    pub replaygain_enabled: bool,
 }
 
 impl Default for EqConfig {
@@ -36,7 +37,7 @@ impl EqConfig {
             enabled: false,
             bands_db: [0.0; 10],
             preamp_db: 0.0,
-            replaygain_db: 0.0,
+            replaygain_enabled: false,
         }
     }
 
@@ -45,7 +46,7 @@ impl EqConfig {
             enabled: true,
             bands_db: [5.5, 4.5, 3.0, 1.0, 0.0, 0.0, 0.5, 1.0, 1.0, 0.5],
             preamp_db: -2.0,
-            replaygain_db: 0.0,
+            replaygain_enabled: false,
         }
     }
 
@@ -54,7 +55,7 @@ impl EqConfig {
             enabled: true,
             bands_db: [-2.0, -1.0, 0.0, 1.5, 3.0, 3.5, 2.5, 1.0, 0.0, -1.0],
             preamp_db: -1.0,
-            replaygain_db: 0.0,
+            replaygain_enabled: false,
         }
     }
 
@@ -63,7 +64,7 @@ impl EqConfig {
             enabled: true,
             bands_db: [4.5, 3.5, 1.0, -1.0, -1.5, 0.5, 2.0, 3.0, 3.5, 4.0],
             preamp_db: -2.0,
-            replaygain_db: 0.0,
+            replaygain_enabled: false,
         }
     }
 
@@ -72,7 +73,6 @@ impl EqConfig {
             *b = b.clamp(-12.0, 12.0);
         }
         self.preamp_db = self.preamp_db.clamp(-12.0, 12.0);
-        self.replaygain_db = self.replaygain_db.clamp(-18.0, 18.0);
         self
     }
 }
@@ -178,13 +178,20 @@ fn db_to_linear(db: f32) -> f32 {
     10.0_f32.powf(db / 20.0)
 }
 
+/// Level above which boosted samples are compressed instead of clipped.
+const LIMIT_KNEE: f32 = 0.95;
+
+/// Soft limiter that is transparent below `LIMIT_KNEE` and approaches 1.0 above it.
+/// Value and slope are continuous at the knee, so loud passages do not crackle.
 #[inline]
 fn soft_limit(sample: f32) -> f32 {
-    if sample.abs() <= 0.98 {
-        sample
-    } else {
-        sample.tanh()
+    let level = sample.abs();
+    if level <= LIMIT_KNEE {
+        return sample;
     }
+    let headroom = 1.0 - LIMIT_KNEE;
+    let limited = LIMIT_KNEE + headroom * ((level - LIMIT_KNEE) / headroom).tanh();
+    limited.copysign(sample)
 }
 
 /// `rodio::Source` wrapper applying live 10-band EQ, ReplayGain, and soft limiting.
@@ -193,6 +200,8 @@ pub struct DspSource<S> {
     params: Arc<SharedDspParams>,
     applied_gen: u64,
     config: EqConfig,
+    track_gain_db: f32,
+    gain: f32,
     coeffs: [BiquadCoeffs; 10],
     states: Vec<[BiquadState; 10]>,
     channels: usize,
@@ -201,16 +210,21 @@ pub struct DspSource<S> {
 }
 
 impl<S: Source<Item = f32>> DspSource<S> {
-    pub fn new(inner: S, params: Arc<SharedDspParams>) -> Self {
+    /// `track_gain_db` is the ReplayGain of this file (0.0 when it has no tag).
+    pub fn new(inner: S, params: Arc<SharedDspParams>, track_gain_db: f32) -> Self {
         let channels = inner.channels().get().max(1) as usize;
         let sample_rate = inner.sample_rate().get().max(8000) as f32;
         let (applied_gen, config) = params.snapshot();
         let coeffs = compute_coeffs(sample_rate, &config);
+        let track_gain_db = track_gain_db.clamp(-18.0, 18.0);
+        let gain = compute_gain(track_gain_db, &config);
         Self {
             inner,
             params,
             applied_gen,
             config,
+            track_gain_db,
+            gain,
             coeffs,
             states: vec![[BiquadState::default(); 10]; channels],
             channels,
@@ -225,8 +239,21 @@ impl<S: Source<Item = f32>> DspSource<S> {
             self.applied_gen = rev;
             self.config = cfg;
             self.coeffs = compute_coeffs(self.sample_rate, &self.config);
+            self.gain = compute_gain(self.track_gain_db, &self.config);
         }
     }
+}
+
+/// Linear gain from ReplayGain plus EQ preamp, or exactly 1.0 when neither applies.
+fn compute_gain(track_gain_db: f32, cfg: &EqConfig) -> f32 {
+    let mut db = 0.0;
+    if cfg.replaygain_enabled {
+        db += track_gain_db;
+    }
+    if cfg.enabled {
+        db += cfg.preamp_db;
+    }
+    if db.abs() < 0.01 { 1.0 } else { db_to_linear(db) }
 }
 
 fn compute_coeffs(sample_rate: f32, cfg: &EqConfig) -> [BiquadCoeffs; 10] {
@@ -251,20 +278,14 @@ impl<S: Source<Item = f32>> Iterator for DspSource<S> {
             self.refresh_if_needed();
         }
 
-        let gain_db = self.config.replaygain_db
-            + if self.config.enabled {
-                self.config.preamp_db
-            } else {
-                0.0
-            };
-        if gain_db.abs() >= 0.01 {
-            sample *= db_to_linear(gain_db);
+        if !self.config.enabled && self.gain == 1.0 {
+            return Some(sample);
         }
+        sample *= self.gain;
 
         if self.config.enabled {
-            let st = &mut self.states[ch];
-            for band in 0..10 {
-                sample = st[band].process(sample, &self.coeffs[band]);
+            for (state, coeffs) in self.states[ch].iter_mut().zip(&self.coeffs) {
+                sample = state.process(sample, coeffs);
             }
         }
 
@@ -305,10 +326,10 @@ mod tests {
 
     #[test]
     fn flat_eq_passes_samples_unchanged() {
-        let samples: Vec<f32> = vec![0.1, -0.25, 0.5, -0.4, 0.2, 0.0];
+        let samples: Vec<f32> = vec![0.1, -0.25, 0.5, -0.4, 0.99, -1.0];
         let buf = SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(44_100).unwrap(), samples.clone());
         let params = Arc::new(SharedDspParams::new(EqConfig::flat()));
-        let out: Vec<f32> = DspSource::new(buf, params).collect();
+        let out: Vec<f32> = DspSource::new(buf, params, 6.0).collect();
         for (a, b) in samples.iter().zip(out.iter()) {
             assert!((a - b).abs() < 1e-5, "expected {a}, got {b}");
         }
@@ -319,10 +340,42 @@ mod tests {
         let samples = vec![0.8_f32; 64];
         let buf = SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(44_100).unwrap(), samples);
         let mut cfg = EqConfig::flat();
-        cfg.replaygain_db = 12.0; // ~4x gain -> pushes well past 1.0
+        cfg.replaygain_enabled = true;
         let params = Arc::new(SharedDspParams::new(cfg));
-        let out: Vec<f32> = DspSource::new(buf, params).collect();
+        // +12 dB is ~4x gain, which pushes well past 1.0.
+        let out: Vec<f32> = DspSource::new(buf, params, 12.0).collect();
         assert!(out.iter().all(|&s| s.abs() <= 1.0));
         assert!(out[0] > 0.95);
+    }
+    #[test]
+    fn soft_limiter_is_continuous_and_monotonic_through_the_knee() {
+        let mut prev = soft_limit(0.0);
+        for step in 1..=4_000 {
+            let cur = soft_limit(step as f32 / 1_000.0);
+            assert!(cur >= prev, "limiter dropped from {prev} to {cur}");
+            assert!(cur - prev < 0.002, "limiter jumped from {prev} to {cur}");
+            assert!(cur <= 1.0);
+            prev = cur;
+        }
+        assert_eq!(soft_limit(-2.0), -soft_limit(2.0));
+    }
+
+    #[test]
+    fn replaygain_uses_the_track_gain_only_when_enabled() {
+        let render = |enabled: bool, gain_db: f32| -> f32 {
+            let buf = SamplesBuffer::new(
+                NonZero::new(1).unwrap(),
+                NonZero::new(44_100).unwrap(),
+                vec![0.5_f32; 8],
+            );
+            let mut cfg = EqConfig::flat();
+            cfg.replaygain_enabled = enabled;
+            DspSource::new(buf, Arc::new(SharedDspParams::new(cfg)), gain_db)
+                .next()
+                .unwrap()
+        };
+        assert_eq!(render(false, -6.0), 0.5);
+        assert_eq!(render(true, 0.0), 0.5);
+        assert!((render(true, -6.0206) - 0.25).abs() < 1e-3);
     }
 }

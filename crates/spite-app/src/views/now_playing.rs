@@ -701,7 +701,7 @@ fn draw_stage_queue(
                             reqs.push(UiRequest::Play);
                         }
                     } else {
-                        reqs.push(UiRequest::PlayUri(track.uri.clone()));
+                        reqs.push(super::drawer::play_queue_item(&items, idx));
                     }
                 } else if row.toggle_save && !track.id.is_empty() {
                     reqs.push(UiRequest::ToggleSaveTrack(track.id.clone()));

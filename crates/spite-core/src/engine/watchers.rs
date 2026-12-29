@@ -74,6 +74,7 @@ impl AppEngine {
         handles.extend(self.spawn_state_forwarders());
         handles.push(self.spawn_scrobble_ticker());
         handles.push(self.spawn_connect_poller());
+        handles.push(self.spawn_up_next_ticker());
         *self.tasks.lock() = handles;
     }
 
@@ -84,6 +85,9 @@ impl AppEngine {
             loop {
                 match rx.recv().await {
                     Ok(session_ev) => {
+                        if engine.playback.is_soloist_takeover(&session_ev.event) {
+                            engine.playback.yield_local_to_soloist().await;
+                        }
                         if let Some(track) = engine.playback.apply_soloist_event(&session_ev.event) {
                             let _ = engine.events_tx.send(AppEvent::TrackChanged(track));
                         }
@@ -256,8 +260,24 @@ impl AppEngine {
                 if snap.status == PlaybackStatus::Playing {
                     engine.scrobble.on_playback_snapshot(&snap).await;
                 }
+                engine.persist_volume();
                 if tick_count.is_multiple_of(6) {
                     engine.scrobble.flush_retries().await;
+                }
+            }
+        })
+    }
+
+    /// Plays Up Next items when the current Soloist track is about to end.
+    fn spawn_up_next_ticker(self: &Arc<Self>) -> JoinHandle<()> {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let pending = engine.playback.has_pending_handoff();
+                let wait = if pending { 200 } else { 1_000 };
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                if pending {
+                    engine.playback.advance_up_next().await;
                 }
             }
         })
@@ -273,7 +293,7 @@ impl AppEngine {
             let mut state = ConnectPollerState::new(Instant::now());
             loop {
                 ticker.tick().await;
-                if !engine.auth.status().connected {
+                if !engine.auth.status().connected || engine.playback.is_local_session() {
                     continue;
                 }
                 let now = Instant::now();

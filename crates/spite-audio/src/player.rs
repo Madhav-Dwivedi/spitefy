@@ -1,11 +1,13 @@
 use std::fs::File;
 use std::io::BufReader;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
+use rodio::cpal::{self, ErrorKind};
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 use thiserror::Error;
 use tokio::sync::{oneshot, watch};
@@ -25,7 +27,7 @@ pub fn list_output_devices() -> Vec<String> {
 }
 
 use crate::dsp::{DspSource, EqConfig, SharedDspParams};
-use crate::metadata::path_from_local_uri;
+use crate::metadata::{path_from_local_uri, read_replaygain_db};
 
 #[derive(Debug, Error)]
 pub enum LocalAudioError {
@@ -71,6 +73,7 @@ enum AudioCmd {
         reply: oneshot::Sender<Result<(), String>>,
     },
     SetVolume(u8),
+    SetOutputDevice(Option<String>),
     Stop,
     Shutdown,
 }
@@ -184,6 +187,14 @@ impl LocalAudioEngine {
             .map_err(|_| "local audio worker stopped".to_owned())
     }
 
+    /// Selects the output device by the name reported from `list_output_devices`
+    /// (`None` for the system default). A loaded track moves over at its position.
+    pub fn set_output_device(&self, name: Option<String>) -> Result<(), String> {
+        self.cmd_tx
+            .send(AudioCmd::SetOutputDevice(name))
+            .map_err(|_| "local audio worker stopped".to_owned())
+    }
+
     pub fn stop(&self) -> Result<(), String> {
         self.cmd_tx
             .send(AudioCmd::Stop)
@@ -197,6 +208,78 @@ impl Drop for LocalAudioEngine {
     }
 }
 
+type FileSource = DspSource<Decoder<BufReader<File>>>;
+
+/// Opens and decodes a local file. `Decoder` needs the byte length from `File`
+/// to seek backwards, so the file must not be wrapped in a plain `BufReader`.
+fn open_source(path: &Path, dsp: &Arc<SharedDspParams>) -> Result<FileSource, String> {
+    let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let decoder = Decoder::try_from(file)
+        .map_err(|e| format!("failed to decode {}: {e}", path.display()))?;
+    let track_gain_db = read_replaygain_db(path).unwrap_or(0.0);
+    Ok(DspSource::new(decoder, Arc::clone(dsp), track_gain_db))
+}
+
+/// Opens the named output device, or the system default when it is unset or missing.
+/// `lost` is raised when the stream dies, for example after headphones are unplugged.
+fn open_sink(name: Option<&str>, lost: &Arc<AtomicBool>) -> Result<MixerDeviceSink, String> {
+    lost.store(false, Ordering::Release);
+    let flag = Arc::clone(lost);
+    let on_error = move |err: cpal::Error| {
+        log::warn!("local audio stream error: {err}");
+        if matches!(
+            err.kind(),
+            ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated
+        ) {
+            flag.store(true, Ordering::Release);
+        }
+    };
+
+    if let Some(name) = name {
+        let found = cpal::default_host()
+            .output_devices()
+            .ok()
+            .and_then(|mut devices| {
+                devices.find(|d| d.description().is_ok_and(|desc| desc.name() == name))
+            });
+        match found.map(|device| {
+            DeviceSinkBuilder::from_device(device)
+                .and_then(|b| b.with_error_callback(on_error.clone()).open_sink_or_fallback())
+        }) {
+            Some(Ok(sink)) => return Ok(sink),
+            Some(Err(err)) => log::warn!("could not open audio device {name}: {err}; using default"),
+            None => log::warn!("audio device {name} not found; using default"),
+        }
+    }
+
+    DeviceSinkBuilder::from_default_device()
+        .and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback())
+        .or_else(|_| DeviceSinkBuilder::open_default_sink())
+        .map_err(|e| format!("could not open default audio device: {e}"))
+}
+
+/// Rebuilds the player for an already loaded track on `sink`, keeping its position.
+fn reload_player(
+    sink: &MixerDeviceSink,
+    state: &LocalAudioState,
+    volume: u8,
+    dsp: &Arc<SharedDspParams>,
+) -> Result<Player, String> {
+    let path = state.path.as_deref().ok_or("no local track loaded")?;
+    let source = open_source(path, dsp)?;
+    let player = Player::connect_new(sink.mixer());
+    player.set_volume(f32::from(volume) / 100.0);
+    player.pause();
+    player.append(source);
+    player
+        .try_seek(Duration::from_millis(u64::from(state.position_ms)))
+        .map_err(|e| format!("could not restore playback position: {e:?}"))?;
+    if state.status == LocalPlaybackStatus::Playing {
+        player.play();
+    }
+    Ok(player)
+}
+
 fn audio_thread(
     cmd_rx: mpsc::Receiver<AudioCmd>,
     state_tx: watch::Sender<LocalAudioState>,
@@ -205,6 +288,9 @@ fn audio_thread(
     let mut sink: Option<MixerDeviceSink> = None;
     let mut player: Option<Player> = None;
     let mut state = LocalAudioState::default();
+    let mut volume: u8 = 85;
+    let mut device: Option<String> = None;
+    let device_lost = Arc::new(AtomicBool::new(false));
 
     loop {
         let timeout = if player.is_some() && state.status == LocalPlaybackStatus::Playing {
@@ -219,13 +305,20 @@ fn audio_thread(
             Err(RecvTimeoutError::Disconnected) => break,
         };
 
+        let mut reopen = sink.is_some() && device_lost.load(Ordering::Acquire);
         if let Some(cmd) = next_cmd {
             match cmd {
                 AudioCmd::Shutdown => break,
                 AudioCmd::SetVolume(vol) => {
-                    let volume = vol.min(100);
+                    volume = vol.min(100);
                     if let Some(ref p) = player {
                         p.set_volume(f32::from(volume) / 100.0);
+                    }
+                }
+                AudioCmd::SetOutputDevice(name) => {
+                    if device != name {
+                        device = name;
+                        reopen = sink.is_some();
                     }
                 }
                 AudioCmd::Stop => {
@@ -277,11 +370,8 @@ fn audio_thread(
                         };
                         let path = path_from_local_uri(&uri_or_path)
                             .ok_or_else(|| format!("invalid local audio URI: {uri_or_path}"))?;
-                        let file = File::open(&path)
-                            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-                        let source = Decoder::try_from(BufReader::new(file))
-                            .map_err(|e| format!("failed to decode {}: {e}", path.display()))?;
-                        active_player.append(DspSource::new(source, Arc::clone(&dsp)));
+                        let source = open_source(&path, &dsp)?;
+                        active_player.append(source);
                         Ok(())
                     })();
                     let _ = reply.send(res);
@@ -291,9 +381,13 @@ fn audio_thread(
                     volume: play_vol,
                     reply,
                 } => {
-                    let volume = play_vol.min(100);
+                    volume = play_vol.min(100);
                     if let Some(old) = player.take() {
                         old.stop();
+                    }
+                    if reopen {
+                        sink = None;
+                        reopen = false;
                     }
                     let res = (|| -> Result<(), String> {
                         let path = path_from_local_uri(&uri_or_path)
@@ -302,22 +396,16 @@ fn audio_thread(
                             return Err(format!("local file not found: {}", path.display()));
                         }
                         if sink.is_none() {
-                            let opened = DeviceSinkBuilder::open_default_sink()
-                                .map_err(|e| format!("could not open default audio device: {e}"))?;
-                            sink = Some(opened);
+                            sink = Some(open_sink(device.as_deref(), &device_lost)?);
                         }
-                        let file = File::open(&path)
-                            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-                        let source = Decoder::try_from(BufReader::new(file))
-                            .map_err(|e| format!("failed to decode {}: {e}", path.display()))?;
-                        let processed = DspSource::new(source, Arc::clone(&dsp));
+                        let source = open_source(&path, &dsp)?;
                         let new_player = Player::connect_new(
                             sink.as_ref()
                                 .expect("sink initialized above")
                                 .mixer(),
                         );
                         new_player.set_volume(f32::from(volume) / 100.0);
-                        new_player.append(processed);
+                        new_player.append(source);
                         new_player.play();
 
                         state.generation = state.generation.saturating_add(1);
@@ -328,8 +416,44 @@ fn audio_thread(
                         let _ = state_tx.send(state.clone());
                         Ok(())
                     })();
+                    if res.is_err() {
+                        // The previous track is already stopped, so do not keep reporting it.
+                        state.status = LocalPlaybackStatus::Idle;
+                        state.path = None;
+                        state.position_ms = 0;
+                        let _ = state_tx.send(state.clone());
+                    }
                     let _ = reply.send(res);
                 }
+            }
+        }
+
+        // The device was changed in Settings or disappeared: move playback over.
+        if reopen {
+            if let Some(old) = player.take() {
+                if state.status != LocalPlaybackStatus::Idle && !device_lost.load(Ordering::Acquire)
+                {
+                    state.position_ms = old.get_pos().as_millis().min(u128::from(u32::MAX)) as u32;
+                }
+                old.stop();
+            }
+            sink = None;
+            if state.path.is_some() && state.status != LocalPlaybackStatus::Idle {
+                let moved = open_sink(device.as_deref(), &device_lost).and_then(|opened| {
+                    let next = reload_player(&opened, &state, volume, &dsp)?;
+                    sink = Some(opened);
+                    Ok(next)
+                });
+                match moved {
+                    Ok(next) => player = Some(next),
+                    Err(err) => {
+                        log::warn!("local playback stopped after an audio device change: {err}");
+                        state.status = LocalPlaybackStatus::Idle;
+                        state.path = None;
+                        state.position_ms = 0;
+                    }
+                }
+                let _ = state_tx.send(state.clone());
             }
         }
 
@@ -359,6 +483,8 @@ fn audio_thread(
 
 #[cfg(test)]
 mod tests {
+    use rodio::Source;
+
     use super::*;
 
     #[tokio::test]
@@ -383,5 +509,42 @@ mod tests {
         assert!(engine.stop().is_ok());
         assert!(engine.pause().await.is_ok());
         assert_eq!(engine.state().status, LocalPlaybackStatus::Idle);
+    }
+    fn write_wav(path: &Path, seconds: u32) {
+        let rate: u32 = 8_000;
+        let data_len = rate * seconds * 2;
+        let mut buf = Vec::with_capacity(44 + data_len as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16_u32.to_le_bytes());
+        buf.extend_from_slice(&1_u16.to_le_bytes());
+        buf.extend_from_slice(&1_u16.to_le_bytes());
+        buf.extend_from_slice(&rate.to_le_bytes());
+        buf.extend_from_slice(&(rate * 2).to_le_bytes());
+        buf.extend_from_slice(&2_u16.to_le_bytes());
+        buf.extend_from_slice(&16_u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        for n in 0..rate * seconds {
+            // The sample value encodes the second it belongs to.
+            buf.extend_from_slice(&((n / rate + 1) as i16 * 1_000).to_le_bytes());
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn local_files_can_seek_backwards() {
+        let path = std::env::temp_dir().join(format!("spite_seek_{}.wav", std::process::id()));
+        write_wav(&path, 6);
+        let mut source = open_source(&path, &Arc::new(SharedDspParams::default())).unwrap();
+        let second_of = |sample: f32| (sample * 32_768.0 / 1_000.0).round() as i32;
+
+        source.try_seek(Duration::from_millis(4_500)).unwrap();
+        assert_eq!(second_of(source.next().unwrap()), 5);
+        source.try_seek(Duration::from_millis(1_500)).unwrap();
+        assert_eq!(second_of(source.next().unwrap()), 2);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

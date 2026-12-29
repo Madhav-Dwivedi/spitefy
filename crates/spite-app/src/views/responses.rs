@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use spite_api::SearchType;
 use spite_core::{AppEvent, PlaybackTarget};
 
@@ -44,6 +46,9 @@ impl SpiteApp {
                 if next_remote_id.is_some() {
                     self.state.last_remote_device_id = next_remote_id;
                 }
+                if was_connected && !self.state.app.auth.connected {
+                    self.state.forget_account();
+                }
                 if !was_connected && self.state.app.auth.connected {
                     self.state.set_toast("Signed in to Spotify.");
                     self.state.loading_home = true;
@@ -86,7 +91,7 @@ impl SpiteApp {
                 self.state.lyrics_cache.insert(track_key, result);
             }
             UiResponse::LocalFilesLoaded(tracks) => {
-                self.state.local_tracks = tracks;
+                self.state.local_tracks = Arc::new(tracks);
                 self.state.local_loaded = true;
                 self.state.local_scan_loading = false;
             }
@@ -261,12 +266,17 @@ impl SpiteApp {
                     }
                 }
             }
-            UiResponse::LibraryLoaded(lib) => {
+            UiResponse::PlaylistsRefreshed(playlists) => {
+                self.state.library.playlists_total = playlists.len() as u32;
+                self.state.library.playlists = playlists;
+            }
+            UiResponse::LibraryLoaded(mut lib) => {
                 for tr in &lib.saved_tracks {
                     if !tr.id.is_empty() {
                         self.state.saved_track_ids.insert(tr.id.clone());
                     }
                 }
+                self.state.saved_tracks = Arc::new(std::mem::take(&mut lib.saved_tracks));
                 self.state.library = lib;
                 self.state.library_loaded = true;
                 self.state.loading_library = false;
@@ -275,16 +285,20 @@ impl SpiteApp {
                 playlist,
                 following,
             } => {
-                self.state.playlist_detail = Some(*playlist);
+                // Another page was opened before this one arrived.
+                if matches!(&self.state.route, Route::Playlist(id) if *id != playlist.id) {
+                    return None;
+                }
+                self.state.playlist_detail = Some(Arc::new(*playlist));
                 self.state.playlist_following = Some(following);
                 self.state.loading_detail = false;
                 self.state.loading_more = false;
             }
             UiResponse::PlaylistMoreLoaded { id, page } => {
                 self.state.loading_more = false;
-                if let Some(ref mut pl) = self.state.playlist_detail
+                if let Some(pl) = self.state.playlist_detail.as_mut()
                     && pl.id == id
-                    && let Some(ref mut existing) = pl.items
+                    && let Some(existing) = Arc::make_mut(pl).items.as_mut()
                 {
                     existing.items.extend(page.items);
                     existing.total = page.total;
@@ -295,12 +309,13 @@ impl SpiteApp {
             }
             UiResponse::SavedTracksMoreLoaded(page) => {
                 self.state.loading_more = false;
+                let tracks = Arc::make_mut(&mut self.state.saved_tracks);
                 for tr in page.items {
                     if !tr.id.is_empty() {
                         self.state.saved_track_ids.insert(tr.id.clone());
                     }
-                    if !self.state.library.saved_tracks.iter().any(|t| t.uri == tr.uri) {
-                        self.state.library.saved_tracks.push(tr);
+                    if !tracks.iter().any(|t| t.uri == tr.uri) {
+                        tracks.push(tr);
                     }
                 }
                 self.state.library.saved_tracks_total = page.total;
@@ -339,12 +354,18 @@ impl SpiteApp {
                 self.state.library.artists_next_after = next_after;
             }
             UiResponse::AlbumLoaded { album, saved } => {
-                self.state.album_detail = Some(*album);
+                if matches!(&self.state.route, Route::Album(id) if *id != album.id) {
+                    return None;
+                }
+                self.state.album_detail = Some(Arc::new(*album));
                 self.state.album_saved = saved;
                 self.state.loading_detail = false;
             }
             UiResponse::ArtistLoaded(detail) => {
-                self.state.artist_detail = Some(*detail);
+                if matches!(&self.state.route, Route::Artist(id) if *id != detail.artist.id) {
+                    return None;
+                }
+                self.state.artist_detail = Some(Arc::new(*detail));
                 self.state.loading_detail = false;
             }
             UiResponse::QueueLoaded(q) => {
@@ -372,14 +393,23 @@ impl SpiteApp {
                     }
                 }
             }
-            UiResponse::PlaylistMutated { playlist_id, msg } => {
+            UiResponse::PlaylistMutated {
+                playlist_id,
+                msg,
+                snapshot_id,
+            } => {
                 self.state.set_toast(msg);
-                reqs.push(UiRequest::LoadLibrary);
-                if self
+                reqs.push(UiRequest::RefreshPlaylists);
+                let open = self
                     .state
                     .playlist_detail
-                    .as_ref()
-                    .is_some_and(|p| p.id == playlist_id)
+                    .as_mut()
+                    .filter(|p| p.id == playlist_id);
+                if let Some(snapshot_id) = snapshot_id {
+                    if let Some(playlist) = open {
+                        Arc::make_mut(playlist).snapshot_id = snapshot_id;
+                    }
+                } else if open.is_some()
                     || matches!(&self.state.route, Route::Playlist(id) if *id == playlist_id)
                 {
                     reqs.push(UiRequest::LoadPlaylist(playlist_id));
@@ -394,7 +424,7 @@ impl SpiteApp {
                 {
                     self.state.playlist_following = Some(following);
                 }
-                reqs.push(UiRequest::LoadLibrary);
+                reqs.push(UiRequest::RefreshPlaylists);
                 self.state.set_toast(if following {
                     "Followed playlist."
                 } else {
@@ -424,7 +454,7 @@ impl SpiteApp {
                 if let Some(ref mut det) = self.state.artist_detail
                     && det.artist.id == id
                 {
-                    det.following = following;
+                    Arc::make_mut(det).following = following;
                 }
                 self.state.set_toast(if following {
                     "Followed artist."

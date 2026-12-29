@@ -25,6 +25,7 @@ pub use model::{
 };
 pub use playback::{
     CoreLocalAudioBackend, LocalPlaybackBackend, PlaybackController, RouteTarget, choose_route,
+    is_local_uri,
 };
 pub use scrobble::ScrobbleStatus;
 pub use smart_playlist::{

@@ -25,6 +25,9 @@ use crate::model::{
 use crate::playback::{LocalPlaybackBackend, PlaybackController, PlaybackError};
 use crate::scrobble::ScrobbleManager;
 
+/// Enough raw plays for a full year of listening stats (about 10 MB).
+const PLAY_HISTORY_LIMIT: usize = 100_000;
+
 #[derive(Debug, Error)]
 pub enum AppError {
     #[error(transparent)]
@@ -148,7 +151,7 @@ impl AppEngine {
         }
         let store = Store::open(&paths.db_path)?;
         let _ = store.purge_expired_cache();
-        let _ = store.prune_play_history(5000);
+        let _ = store.prune_play_history(PLAY_HISTORY_LIMIT);
         let settings = AppSettings::load_or_default(&paths.settings_path);
         let auth = SpotifyAuth::new(settings.spotify_client_id.clone());
         let api = SpotifyApiClient::new(Arc::clone(&auth));
@@ -162,7 +165,6 @@ impl AppEngine {
         let mut soloist_cfg = SoloistConfig::new(paths.soloist_root.clone());
         soloist_cfg.cache_limit_mb = settings.soloist_cache_limit_mb;
         soloist_cfg.initial_volume = settings.volume;
-        soloist_cfg.audio_device_id = settings.audio_output_device_id.clone();
         let soloist = SoloistManager::new(soloist_cfg);
 
         let discovery = DiscoveryEngine::new(Arc::clone(&api), Arc::clone(&store));
@@ -176,8 +178,10 @@ impl AppEngine {
             enabled: settings.local_eq.enabled,
             bands_db: settings.local_eq.bands_db,
             preamp_db: settings.local_eq.preamp_db,
-            replaygain_db: if settings.local_eq.replaygain_enabled { -3.0 } else { 0.0 },
+            replaygain_enabled: settings.local_eq.replaygain_enabled,
         });
+        playback.set_local_output_device(settings.audio_output_device_id.clone());
+        playback.restore_volume(settings.volume);
         let initial_watch_dirs: Vec<std::path::PathBuf> = settings
             .local_music_dirs
             .iter()
@@ -304,6 +308,17 @@ impl AppEngine {
         Ok(updated)
     }
 
+    /// Remembers the volume for the next launch. Called periodically rather than per change,
+    /// because dragging the slider would rewrite the settings file many times a second.
+    pub(super) fn persist_volume(&self) {
+        let volume = self.playback.own_volume();
+        if self.settings.lock().volume != volume
+            && let Err(err) = self.save_settings(|s| s.volume = volume)
+        {
+            log::debug!("could not save volume: {err}");
+        }
+    }
+
     /// Restores keyring tokens & probes the Soloist binary/key asynchronously.
     pub async fn restore(&self) -> AppState {
         let _ = self.auth.restore_session().await;
@@ -354,6 +369,7 @@ impl AppEngine {
 
     pub async fn disconnect_auth(&self) -> Result<(), AppError> {
         self.auth.disconnect().await.map_err(AppError::Message)?;
+        self.store.clear_account_cache()?;
         Ok(())
     }
 
@@ -452,6 +468,7 @@ impl AppEngine {
 
     pub async fn shutdown(&self) {
         self.auth.cancel_authorization().await;
+        self.persist_volume();
         self.discord.trigger_shutdown();
         self.playback.stop_local_playback().await;
         tokio::time::sleep(Duration::from_millis(60)).await;

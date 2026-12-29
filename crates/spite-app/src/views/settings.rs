@@ -474,7 +474,9 @@ fn draw_shortcuts(
             state.shortcut_capture_target = None;
         } else if let Some(chord) = captured {
             let formatted = chord.format();
-            if is_global {
+            if is_global && let Some(problem) = chord.global_hotkey_problem() {
+                state.set_error(problem);
+            } else if is_global {
                 state
                     .app
                     .settings
@@ -493,8 +495,13 @@ fn draw_shortcuts(
         }
     }
 
-    let in_app_conflicts = crate::keybindings::detect_conflicts(&state.app.settings.keybindings);
-    let global_conflicts = crate::keybindings::detect_conflicts(&state.app.settings.global_hotkeys);
+    let conflicts = |overrides, global| {
+        crate::keybindings::detect_conflicts(&crate::keybindings::effective_bindings(
+            overrides, global,
+        ))
+    };
+    let in_app_conflicts = conflicts(&state.app.settings.keybindings, false);
+    let global_conflicts = conflicts(&state.app.settings.global_hotkeys, true);
 
     section_card(ui, |ui| {
         widgets::row_centered(ui, 30.0, |ui| {
@@ -1145,11 +1152,14 @@ fn draw_discovery(
             {
                 let key = state.lastfm_key_input.trim().to_owned();
                 state.app.settings.lastfm_api_key = key.clone();
+                // The scrobbling form below saves this field too and must not restore the old key.
+                state.lastfm_api_key_input = key.clone();
                 state.lastfm_key_input.clear();
                 reqs.push(UiRequest::SaveLastFmApiKey(key));
             }
             if has_key && widgets::secondary_btn(ui, "Clear Key").clicked() {
                 state.app.settings.lastfm_api_key.clear();
+                state.lastfm_api_key_input.clear();
                 state.lastfm_key_input.clear();
                 reqs.push(UiRequest::SaveLastFmApiKey(String::new()));
             }

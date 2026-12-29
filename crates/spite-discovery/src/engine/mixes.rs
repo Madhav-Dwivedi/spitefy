@@ -36,7 +36,7 @@ impl DiscoveryEngine {
 
         let blocklist = BlocklistFilter::load(&self.store)?;
         let now_secs = now_epoch_secs();
-        let history_rows = self.store.recent_history(400)?;
+        let history_rows = self.store.recent_spotify_history(400)?;
         let playlist_sample_raw = self.store.cached_playlist_tracks_sample(220)?;
         let playlist_sample: Vec<Track> = playlist_sample_raw
             .iter()

@@ -621,7 +621,6 @@ fn build_palette_entries(state: &UiState) -> Vec<PaletteEntry> {
     }
 
     for tr in state
-        .library
         .saved_tracks
         .iter()
         .filter(|t| widgets::matches_filter(&q, &[&t.name, &t.artist_line(), &t.album_name]))

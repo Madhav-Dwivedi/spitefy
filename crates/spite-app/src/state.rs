@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use egui::{Color32, Pos2, Vec2};
 use spite_api::{Album, ConnectQueue, Playlist, TimeRange};
@@ -11,6 +12,8 @@ use spite_discovery::{
     CreatedForPlaylist, DiscoveryPopularity, RadioMixResult, ResolvedLbPlaylist,
 };
 use spite_store::{BlocklistEntry, PlaylistFolder};
+
+use crate::views::track_table::{GroupBy, TrackGroups, TrackTable};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrackSelectionState {
@@ -75,8 +78,8 @@ impl TrackSelectionState {
 pub enum ContextMenuTarget {
     Track {
         track: TrackRef,
-        /// `(playlist_id, snapshot_id)` when opened from inside a playlist detail view.
-        playlist_ctx: Option<(String, Option<String>)>,
+        /// Playlist ID and position in it when opened from an owned playlist.
+        playlist_ctx: Option<(String, usize)>,
     },
     Playlist(PlaylistSummary),
     Album(AlbumSummary),
@@ -94,7 +97,6 @@ pub struct ContextMenuState {
 pub struct PlaylistDrag {
     pub playlist_id: String,
     pub from_idx: usize,
-    pub track_name: String,
     pub snapshot_id: Option<String>,
 }
 
@@ -293,7 +295,13 @@ pub struct UiState {
     pub library_loaded: bool,
     pub library_tab: LibraryTab,
     pub liked_sort: TrackSort,
-    pub local_tracks: Vec<TrackRef>,
+    pub local_tracks: Arc<Vec<TrackRef>>,
+    /// Liked Songs loaded so far.
+    pub saved_tracks: Arc<Vec<TrackRef>>,
+    /// The track table on screen, see `views::track_table`.
+    pub track_table: Option<Arc<TrackTable>>,
+    pub local_groups: Option<(Arc<TrackTable>, GroupBy, Arc<TrackGroups>)>,
+    pub local_search: Option<Arc<TrackTable>>,
     pub local_loaded: bool,
     pub local_scan_loading: bool,
     pub local_sort: TrackSort,
@@ -307,12 +315,12 @@ pub struct UiState {
     pub release_radar_notified: bool,
     pub theme_studio: crate::views::theme_studio::ThemeStudioDraft,
 
-    pub playlist_detail: Option<Playlist>,
+    pub playlist_detail: Option<Arc<Playlist>>,
     pub playlist_following: Option<bool>,
     pub playlist_sort: TrackSort,
-    pub album_detail: Option<Album>,
+    pub album_detail: Option<Arc<Album>>,
     pub album_saved: bool,
-    pub artist_detail: Option<ArtistDetail>,
+    pub artist_detail: Option<Arc<ArtistDetail>>,
 
     pub connect_queue: Option<ConnectQueue>,
     pub last_queue_track_uri: Option<String>,
@@ -434,7 +442,8 @@ pub struct UiState {
     pub smart_playlist_limit_input: String,
     pub duplicate_modal_open: bool,
     pub duplicate_playlist_id: String,
-    pub duplicate_playlist_snapshot: Option<String>,
+    /// Position in the playlist of each entry in `duplicate_tracks_ref`.
+    pub duplicate_positions: Vec<usize>,
     pub duplicate_playlist_owned: bool,
     pub duplicate_tracks_ref: Vec<TrackRef>,
     pub duplicate_hits: Vec<DuplicateHit>,
@@ -501,7 +510,11 @@ impl UiState {
             library_loaded: false,
             library_tab: LibraryTab::Playlists,
             liked_sort: TrackSort::Default,
-            local_tracks: Vec::new(),
+            local_tracks: Arc::default(),
+            saved_tracks: Arc::default(),
+            track_table: None,
+            local_groups: None,
+            local_search: None,
             local_loaded: false,
             local_scan_loading: false,
             local_sort: TrackSort::Default,
@@ -624,7 +637,7 @@ impl UiState {
             smart_playlist_limit_input: String::new(),
             duplicate_modal_open: false,
             duplicate_playlist_id: String::new(),
-            duplicate_playlist_snapshot: None,
+            duplicate_positions: Vec::new(),
             duplicate_playlist_owned: false,
             duplicate_tracks_ref: Vec::new(),
             duplicate_hits: Vec::new(),
@@ -698,6 +711,26 @@ impl UiState {
             target,
             opened_frame: ctx.cumulative_frame_nr(),
         });
+    }
+
+    /// Drops everything loaded from the Spotify account that was signed out.
+    pub fn forget_account(&mut self) {
+        self.library = LibraryOverview::default();
+        self.library_loaded = false;
+        self.saved_tracks = Arc::default();
+        self.saved_track_ids.clear();
+        self.home = HomeDashboard::default();
+        self.home_loaded = false;
+        self.discover = DiscoverFeed::default();
+        self.discover_loaded = false;
+        self.search = SearchBundle::default();
+        self.playlist_detail = None;
+        self.playlist_following = None;
+        self.album_detail = None;
+        self.artist_detail = None;
+        self.connect_queue = None;
+        self.active_mix = None;
+        self.track_table = None;
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {

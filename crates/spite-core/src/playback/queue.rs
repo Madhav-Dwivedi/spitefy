@@ -124,7 +124,7 @@ mod tests {
     fn local_track(name: &str) -> TrackRef {
         TrackRef {
             id: name.to_owned(),
-            uri: format!("spite:local:C:/Music/{name}.flac"),
+            uri: format!("local:file:C:/Music/{name}.flac"),
             name: name.to_owned(),
             artists: vec!["Local Artist".to_owned()],
             source: TrackSource::Local(PathBuf::from(format!("C:/Music/{name}.flac"))),

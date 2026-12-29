@@ -1,0 +1,385 @@
+use rusqlite::{OptionalExtension, params};
+
+use super::{AudioFeaturesRow, HistoryRecord, Store, StoreError, TrackFeedbackRow};
+use crate::time::now_epoch_secs;
+
+impl Store {
+    pub fn list_history_since(
+        &self,
+        since_epoch: i64,
+        limit: usize,
+    ) -> Result<Vec<HistoryRecord>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, uri, track_json, context_uri, played_at
+             FROM play_history
+             WHERE played_at >= ?1
+             ORDER BY played_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![since_epoch, limit as i64], |r| {
+                Ok(HistoryRecord {
+                    id: r.get(0)?,
+                    uri: r.get(1)?,
+                    track_json: r.get(2)?,
+                    context_uri: r.get(3)?,
+                    played_at: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+
+    // -----------------------------------------------------------------------
+    // Local Play History
+    // -----------------------------------------------------------------------
+
+    pub fn record_play(
+        &self,
+        uri: &str,
+        track_json: &str,
+        context_uri: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.record_play_at(uri, track_json, context_uri, now_epoch_secs())
+    }
+
+    pub fn record_play_at(
+        &self,
+        uri: &str,
+        track_json: &str,
+        context_uri: Option<&str>,
+        played_at: i64,
+    ) -> Result<(), StoreError> {
+        let guard = self.conn.lock();
+        // Avoid duplicate consecutive rows if the same track repeats within 30s.
+        let recent_uri: Option<(i64, String, i64)> = guard
+            .query_row(
+                "SELECT id, uri, played_at FROM play_history ORDER BY played_at DESC, id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((row_id, prev_uri, prev_ts)) = recent_uri
+            && prev_uri == uri
+            && played_at.saturating_sub(prev_ts) < 30
+        {
+            guard.execute(
+                "UPDATE play_history
+                 SET played_at = ?1,
+                     track_json = ?2,
+                     context_uri = COALESCE(NULLIF(?3, ''), context_uri)
+                 WHERE id = ?4",
+                params![played_at, track_json, context_uri, row_id],
+            )?;
+            return Ok(());
+        }
+        guard.execute(
+            "INSERT INTO play_history (uri, track_json, context_uri, played_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![uri, track_json, context_uri, played_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_play_history(&self, keep: usize) -> Result<usize, StoreError> {
+        let guard = self.conn.lock();
+        let removed = guard.execute(
+            "DELETE FROM play_history
+             WHERE id NOT IN (
+                 SELECT id FROM play_history
+                 ORDER BY played_at DESC, id DESC
+                 LIMIT ?1
+             )",
+            params![keep as i64],
+        )?;
+        Ok(removed)
+    }
+
+    /// Removes cached data that belongs to the signed-in Spotify account.
+    pub fn clear_account_cache(&self) -> Result<(), StoreError> {
+        let guard = self.conn.lock();
+        guard.execute(
+            "DELETE FROM api_cache
+             WHERE cache_key LIKE 'spotify:%' OR cache_key LIKE 'spite:made_for_you:%'",
+            [],
+        )?;
+        guard.execute("DELETE FROM artist_releases", [])?;
+        Ok(())
+    }
+
+    /// Latest metadata recorded in play history for one track.
+    pub fn cached_track_json(&self, uri: &str) -> Result<Option<String>, StoreError> {
+        let guard = self.conn.lock();
+        let found = guard
+            .query_row(
+                "SELECT track_json FROM play_history
+                 WHERE uri = ?1 ORDER BY played_at DESC, id DESC LIMIT 1",
+                params![uri],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    /// Like `recent_history`, without local files. Discovery and mixes need Spotify tracks.
+    pub fn recent_spotify_history(&self, limit: usize) -> Result<Vec<HistoryRecord>, StoreError> {
+        self.recent_history_matching("spotify:%", limit)
+    }
+
+    pub fn recent_history(&self, limit: usize) -> Result<Vec<HistoryRecord>, StoreError> {
+        self.recent_history_matching("%", limit)
+    }
+
+    fn recent_history_matching(
+        &self,
+        uri_pattern: &str,
+        limit: usize,
+    ) -> Result<Vec<HistoryRecord>, StoreError> {
+        let guard = self.conn.lock();
+        let mut stmt = guard.prepare(
+            "SELECT id, uri, track_json, context_uri, played_at
+             FROM play_history
+             WHERE uri LIKE ?1
+             ORDER BY played_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![uri_pattern, limit as i64], |r| {
+                Ok(HistoryRecord {
+                    id: r.get(0)?,
+                    uri: r.get(1)?,
+                    track_json: r.get(2)?,
+                    context_uri: r.get(3)?,
+                    played_at: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+
+    // -----------------------------------------------------------------------
+    // Audio features cache & track feedback (Discovery v2)
+    // -----------------------------------------------------------------------
+
+    pub fn get_audio_features_batch(
+        &self,
+        track_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, AudioFeaturesRow>, StoreError> {
+        let mut out = std::collections::HashMap::new();
+        if track_ids.is_empty() {
+            return Ok(out);
+        }
+        let guard = self.conn.lock();
+        let mut stmt = guard.prepare(
+            "SELECT track_id, bpm, energy, danceability, valence, acousticness,
+                    instrumentalness, speechiness, liveness, loudness, key_pc, mode,
+                    source, fetched_at
+             FROM audio_features_cache
+             WHERE track_id = ?1",
+        )?;
+        for id in track_ids {
+            if let Some(row) = stmt
+                .query_row(params![id], |r| {
+                    Ok(AudioFeaturesRow {
+                        track_id: r.get(0)?,
+                        bpm: r.get::<_, Option<f64>>(1)?.map(|v| v as f32),
+                        energy: r.get::<_, Option<f64>>(2)?.map(|v| v as f32),
+                        danceability: r.get::<_, Option<f64>>(3)?.map(|v| v as f32),
+                        valence: r.get::<_, Option<f64>>(4)?.map(|v| v as f32),
+                        acousticness: r.get::<_, Option<f64>>(5)?.map(|v| v as f32),
+                        instrumentalness: r.get::<_, Option<f64>>(6)?.map(|v| v as f32),
+                        speechiness: r.get::<_, Option<f64>>(7)?.map(|v| v as f32),
+                        liveness: r.get::<_, Option<f64>>(8)?.map(|v| v as f32),
+                        loudness: r.get::<_, Option<f64>>(9)?.map(|v| v as f32),
+                        key_pc: r.get(10)?,
+                        mode: r.get(11)?,
+                        source: r.get(12)?,
+                        fetched_at: r.get(13)?,
+                    })
+                })
+                .optional()?
+            {
+                out.insert(row.track_id.clone(), row);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_audio_features_batch(&self, rows: &[AudioFeaturesRow]) -> Result<(), StoreError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.conn.lock();
+        let tx = guard.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO audio_features_cache (
+                    track_id, bpm, energy, danceability, valence, acousticness,
+                    instrumentalness, speechiness, liveness, loudness, key_pc, mode,
+                    source, fetched_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(track_id) DO UPDATE SET
+                    bpm = excluded.bpm,
+                    energy = excluded.energy,
+                    danceability = excluded.danceability,
+                    valence = excluded.valence,
+                    acousticness = excluded.acousticness,
+                    instrumentalness = excluded.instrumentalness,
+                    speechiness = excluded.speechiness,
+                    liveness = excluded.liveness,
+                    loudness = excluded.loudness,
+                    key_pc = excluded.key_pc,
+                    mode = excluded.mode,
+                    source = excluded.source,
+                    fetched_at = excluded.fetched_at",
+            )?;
+            for row in rows {
+                stmt.execute(params![
+                    row.track_id,
+                    row.bpm.map(f64::from),
+                    row.energy.map(f64::from),
+                    row.danceability.map(f64::from),
+                    row.valence.map(f64::from),
+                    row.acousticness.map(f64::from),
+                    row.instrumentalness.map(f64::from),
+                    row.speechiness.map(f64::from),
+                    row.liveness.map(f64::from),
+                    row.loudness.map(f64::from),
+                    row.key_pc,
+                    row.mode,
+                    row.source,
+                    row.fetched_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_track_completion(&self, track_uri: &str, played_at: i64) -> Result<(), StoreError> {
+        self.upsert_track_feedback_counts(track_uri, 1, 0, played_at, 0)
+    }
+
+    pub fn record_track_skip(&self, track_uri: &str, skipped_at: i64) -> Result<(), StoreError> {
+        self.upsert_track_feedback_counts(track_uri, 0, 1, 0, skipped_at)
+    }
+
+    pub fn upsert_track_feedback_counts(
+        &self,
+        track_uri: &str,
+        add_completed: u32,
+        add_skips: u32,
+        last_played_at: i64,
+        last_skipped_at: i64,
+    ) -> Result<(), StoreError> {
+        let uri = track_uri.trim();
+        if uri.is_empty() {
+            return Ok(());
+        }
+        let guard = self.conn.lock();
+        guard.execute(
+            "INSERT INTO track_feedback (track_uri, completed_plays, skip_count, last_played_at, last_skipped_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(track_uri) DO UPDATE SET
+                 completed_plays = track_feedback.completed_plays + excluded.completed_plays,
+                 skip_count = track_feedback.skip_count + excluded.skip_count,
+                 last_played_at = MAX(track_feedback.last_played_at, excluded.last_played_at),
+                 last_skipped_at = MAX(track_feedback.last_skipped_at, excluded.last_skipped_at)",
+            params![uri, i64::from(add_completed), i64::from(add_skips), last_played_at, last_skipped_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_track_feedback(
+        &self,
+    ) -> Result<std::collections::HashMap<String, TrackFeedbackRow>, StoreError> {
+        let guard = self.conn.lock();
+        let mut stmt = guard.prepare(
+            "SELECT track_uri, completed_plays, skip_count, last_played_at, last_skipped_at
+             FROM track_feedback",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(TrackFeedbackRow {
+                    track_uri: r.get(0)?,
+                    completed_plays: r.get::<_, i64>(1)?.max(0) as u32,
+                    skip_count: r.get::<_, i64>(2)?.max(0) as u32,
+                    last_played_at: r.get(3)?,
+                    last_skipped_at: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.track_uri.clone(), row))
+            .collect())
+    }
+
+    pub fn recent_skipped_uris(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+        let guard = self.conn.lock();
+        let mut stmt = guard.prepare(
+            "SELECT track_uri
+             FROM track_feedback
+             WHERE skip_count > 0 AND last_skipped_at > 0
+             ORDER BY last_skipped_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Bulk-inserts history rows, skipping any `(uri, played_at)` already present.
+    /// Returns `(inserted_count, duplicate_count)`.
+    pub fn insert_history_batch_dedup(
+        &self,
+        rows: &[(String, String, Option<String>, i64)],
+    ) -> Result<(usize, usize), StoreError> {
+        let (newly_inserted, dupes) = self.insert_history_batch_returning_new(rows)?;
+        Ok((newly_inserted.len(), dupes))
+    }
+
+    /// Bulk-inserts history rows, skipping any `(uri, played_at)` already present.
+    /// Returns `(newly_inserted_uri_and_ts, duplicate_count)` so callers can update
+    /// derived feedback counters idempotently.
+    pub fn insert_history_batch_returning_new(
+        &self,
+        rows: &[(String, String, Option<String>, i64)],
+    ) -> Result<(Vec<(String, i64)>, usize), StoreError> {
+        if rows.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let mut guard = self.conn.lock();
+        let tx = guard.transaction()?;
+        let mut newly_inserted = Vec::new();
+        let mut duplicates = 0_usize;
+        {
+            let mut exists_stmt = tx.prepare(
+                "SELECT 1 FROM play_history WHERE uri = ?1 AND played_at = ?2 LIMIT 1",
+            )?;
+            let mut insert_stmt = tx.prepare(
+                "INSERT INTO play_history (uri, track_json, context_uri, played_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (uri, track_json, context_uri, played_at) in rows {
+                let exists = exists_stmt
+                    .query_row(params![uri, played_at], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if exists {
+                    duplicates += 1;
+                } else {
+                    insert_stmt.execute(params![uri, track_json, context_uri, played_at])?;
+                    newly_inserted.push((uri.clone(), *played_at));
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((newly_inserted, duplicates))
+    }
+
+}

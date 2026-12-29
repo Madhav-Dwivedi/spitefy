@@ -513,6 +513,9 @@ impl SpiteApp {
                 self.state.storage_usage = Some(usage);
                 self.state.storage_usage_loaded = true;
             }
+            UiResponse::CoverCacheCleared => {
+                self.covers.clear();
+            }
             UiResponse::Toast(msg) => self.state.set_toast(msg),
             UiResponse::Error(err) => {
                 self.state.loading_home = false;

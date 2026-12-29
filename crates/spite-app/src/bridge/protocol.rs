@@ -357,6 +357,7 @@ pub enum UiResponse {
     },
     LocalAudioDevicesLoaded(Vec<String>),
     StorageUsageLoaded(StorageUsageSummary),
+    CoverCacheCleared,
     Toast(String),
     Error(String),
 }

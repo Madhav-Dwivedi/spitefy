@@ -5,7 +5,7 @@ mod resolver;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ use crate::listenbrainz::{
 use crate::reccobeats::{
     ReccoBeatsClient, ReccoBeatsRecParams, extract_spotify_id_from_uri,
 };
+use crate::sequencing::{FlowMode, TrackAudioBadge, sequence_tracks};
 use crate::taste::RecencyWindow;
 
 pub use releases::merge_and_sort_releases;
@@ -221,6 +222,10 @@ pub struct RadioMixResult {
     pub similar_artists: Vec<SimilarArtist>,
     pub tracks: Vec<Track>,
     pub quota_limited: bool,
+    #[serde(default)]
+    pub flow_mode: FlowMode,
+    #[serde(default)]
+    pub audio_badges: HashMap<String, TrackAudioBadge>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,6 +446,129 @@ impl DiscoveryEngine {
             }
         }
         Ok(out)
+    }
+
+    /// Fetches/reads cached ReccoBeats audio features for a radio mix, applies `flow_mode`
+    /// sequencing, and populates per-track BPM/Camelot badges.
+    pub async fn sequence_radio_mix(
+        &self,
+        mut mix: RadioMixResult,
+        flow_mode: FlowMode,
+        fetch_audio_features: bool,
+    ) -> RadioMixResult {
+        let ids: Vec<String> = mix
+            .tracks
+            .iter()
+            .filter_map(|t| extract_spotify_id_from_uri(&t.id).or_else(|| extract_spotify_id_from_uri(&t.uri)))
+            .collect();
+        let features = if fetch_audio_features && !ids.is_empty() {
+            self.reccobeats.fetch_audio_features(&self.store, &ids).await
+        } else if !ids.is_empty() {
+            self.store
+                .get_audio_features_batch(&ids)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(_, row)| row.has_real_features())
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        mix.flow_mode = flow_mode;
+        mix.tracks = sequence_tracks(mix.tracks, &features, flow_mode);
+        mix.audio_badges = features
+            .iter()
+            .filter_map(|(id, row)| TrackAudioBadge::from_row(row).map(|b| (id.clone(), b)))
+            .collect();
+        mix
+    }
+
+    /// Blends acoustic-targeted ReccoBeats recommendations into an existing radio mix
+    /// when acoustic vibe dials (energy/valence/BPM) are requested.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enrich_radio_with_acoustic_dials(
+        &self,
+        mut mix: RadioMixResult,
+        target_energy: Option<f32>,
+        target_valence: Option<f32>,
+        target_bpm: Option<f32>,
+        popularity: DiscoveryPopularity,
+        limit: usize,
+    ) -> RadioMixResult {
+        if (target_energy.is_none() && target_valence.is_none() && target_bpm.is_none())
+            || !self.api.auth().status().connected
+        {
+            return mix;
+        }
+        let seed_ids: Vec<String> = mix
+            .tracks
+            .iter()
+            .filter_map(|t| extract_spotify_id_from_uri(&t.id).or_else(|| extract_spotify_id_from_uri(&t.uri)))
+            .take(5)
+            .collect();
+        if seed_ids.is_empty() {
+            return mix;
+        }
+        let pop_target = match popularity {
+            DiscoveryPopularity::Mainstream => Some(75),
+            DiscoveryPopularity::Balanced => None,
+            DiscoveryPopularity::DeepCuts => Some(35),
+        };
+        let recs = match self
+            .reccobeats
+            .recommend(&ReccoBeatsRecParams {
+                seeds: seed_ids,
+                negative_seeds: Vec::new(),
+                size: (limit * 2).clamp(12, 40),
+                popularity: pop_target,
+                target_bpm,
+                target_energy,
+                target_valence,
+                ..ReccoBeatsRecParams::default()
+            })
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => return mix,
+        };
+        let ids: Vec<String> = recs.into_iter().map(|r| r.spotify_id).take(limit.min(50)).collect();
+        if ids.is_empty() {
+            return mix;
+        }
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        if let Ok(hydrated) = self.api.tracks(&id_refs).await {
+            let blocklist = BlocklistFilter::load(&self.store).unwrap_or_default();
+            let mut merged = Vec::new();
+            let mut seen = HashSet::new();
+            // Keep seed track first if present.
+            if let Some(first) = mix.tracks.first().cloned()
+                && seen.insert(first.uri.clone())
+            {
+                merged.push(first);
+            }
+            for tr in hydrated.into_iter().flatten() {
+                if merged.len() >= limit {
+                    break;
+                }
+                if tr.uri.starts_with("spotify:track:")
+                    && !blocklist.blocks_track(&tr)
+                    && seen.insert(tr.uri.clone())
+                {
+                    merged.push(tr);
+                }
+            }
+            for tr in mix.tracks {
+                if merged.len() >= limit {
+                    break;
+                }
+                if seen.insert(tr.uri.clone()) {
+                    merged.push(tr);
+                }
+            }
+            mix.tracks = merged;
+            mix.source = RadioSource::Hybrid;
+        }
+        mix
     }
 
     pub fn curated_genres() -> Vec<GenreShelf> {

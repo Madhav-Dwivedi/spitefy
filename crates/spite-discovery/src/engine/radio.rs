@@ -251,6 +251,7 @@ impl DiscoveryEngine {
             similar_artists: gathered.similar_artists,
             tracks,
             quota_limited,
+            ..RadioMixResult::default()
         })
     }
 

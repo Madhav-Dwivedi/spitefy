@@ -19,7 +19,20 @@ async fn save_setting(
     }
 }
 
+
 pub(super) async fn handle(
+    engine: &Arc<AppEngine>,
+    mutation_lock: &TokioMutex<()>,
+    req: UiRequest,
+    tx: &mpsc::Sender<UiResponse>,
+) -> Option<UiRequest> {
+    let req = handle_auth_and_soloist(engine, mutation_lock, req, tx).await?;
+    let req = handle_discovery_and_history(engine, mutation_lock, req, tx).await?;
+    let req = handle_appearance_and_shell(engine, mutation_lock, req, tx).await?;
+    handle_integrations_and_updates(engine, mutation_lock, req, tx).await
+}
+
+async fn handle_auth_and_soloist(
     engine: &Arc<AppEngine>,
     mutation_lock: &TokioMutex<()>,
     req: UiRequest,
@@ -36,7 +49,7 @@ pub(super) async fn handle(
                         let _ = tx.send(UiResponse::AuthUrlOpened);
                     } else {
                         let _ = tx.send(UiResponse::Toast(
-                            "Could not open browser automatically — use Copy Sign-In Link."
+                            "Could not open browser automatically â€” use Copy Sign-In Link."
                                 .to_owned(),
                         ));
                     }
@@ -83,7 +96,7 @@ pub(super) async fn handle(
         UiRequest::ResetSoloistSession => match engine.reset_soloist_session().await {
             Ok(_) => {
                 let _ = tx.send(UiResponse::Toast(
-                    "Soloist session reset — select spitefy in Spotify Connect to re-pair."
+                    "Soloist session reset â€” select spitefy in Spotify Connect to re-pair."
                         .to_owned(),
                 ));
             }
@@ -115,6 +128,18 @@ pub(super) async fn handle(
                 }
             }
         }
+        other => return Some(other),
+    }
+    None
+}
+
+async fn handle_discovery_and_history(
+    engine: &Arc<AppEngine>,
+    mutation_lock: &TokioMutex<()>,
+    req: UiRequest,
+    tx: &mpsc::Sender<UiResponse>,
+) -> Option<UiRequest> {
+    match req {
         UiRequest::SaveListenBrainzUser(user) => {
             let _guard = mutation_lock.lock().await;
             match engine.save_settings(|s| s.listenbrainz_username = user.trim().to_owned()) {
@@ -201,6 +226,18 @@ pub(super) async fn handle(
                 }
             }
         }
+        other => return Some(other),
+    }
+    None
+}
+
+async fn handle_appearance_and_shell(
+    engine: &Arc<AppEngine>,
+    mutation_lock: &TokioMutex<()>,
+    req: UiRequest,
+    tx: &mpsc::Sender<UiResponse>,
+) -> Option<UiRequest> {
+    match req {
         UiRequest::SetTheme(theme_id) => {
             save_setting(engine, mutation_lock, tx, |s| s.theme_id = theme_id).await;
         }
@@ -275,6 +312,18 @@ pub(super) async fn handle(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
+        other => return Some(other),
+    }
+    None
+}
+
+async fn handle_integrations_and_updates(
+    engine: &Arc<AppEngine>,
+    mutation_lock: &TokioMutex<()>,
+    req: UiRequest,
+    tx: &mpsc::Sender<UiResponse>,
+) -> Option<UiRequest> {
+    match req {
         UiRequest::SetDiscordRpc { enabled, client_id } => {
             let _guard = mutation_lock.lock().await;
             if let Err(err) = engine.set_discord_client_id(&client_id) {
@@ -353,12 +402,12 @@ pub(super) async fn handle(
                     let _ = tx.send(UiResponse::LastFmAuthStarted);
                     if open_browser(&url).is_ok() {
                         let _ = tx.send(UiResponse::Toast(
-                            "Opened Last.fm authorization page in your browser — click Complete Authorization after approving."
+                            "Opened Last.fm authorization page in your browser â€” click Complete Authorization after approving."
                                 .to_owned(),
                         ));
                     } else {
                         let _ = tx.send(UiResponse::Toast(
-                            "Could not open browser automatically — use Copy Link under Last.fm."
+                            "Could not open browser automatically â€” use Copy Link under Last.fm."
                                 .to_owned(),
                         ));
                     }

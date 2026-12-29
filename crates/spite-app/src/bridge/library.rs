@@ -6,9 +6,20 @@ use tokio::sync::Mutex as TokioMutex;
 
 use super::{UiRequest, UiResponse};
 
+
 pub(super) async fn handle(
     engine: &Arc<AppEngine>,
     mutation_lock: &TokioMutex<()>,
+    req: UiRequest,
+    tx: &mpsc::Sender<UiResponse>,
+) -> Option<UiRequest> {
+    let req = handle_catalog(engine, req, tx).await?;
+    let req = handle_folders_and_playlists(engine, mutation_lock, req, tx).await?;
+    handle_saved_stats_and_smart(engine, req, tx).await
+}
+
+async fn handle_catalog(
+    engine: &Arc<AppEngine>,
     req: UiRequest,
     tx: &mpsc::Sender<UiResponse>,
 ) -> Option<UiRequest> {
@@ -198,6 +209,18 @@ pub(super) async fn handle(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
+        other => return Some(other),
+    }
+    None
+}
+
+async fn handle_folders_and_playlists(
+    engine: &Arc<AppEngine>,
+    mutation_lock: &TokioMutex<()>,
+    req: UiRequest,
+    tx: &mpsc::Sender<UiResponse>,
+) -> Option<UiRequest> {
+    match req {
         UiRequest::LoadPlaylistFolders => match engine.list_playlist_folders() {
             Ok(folders) => {
                 let _ = tx.send(UiResponse::PlaylistFoldersLoaded(folders));
@@ -440,6 +463,17 @@ pub(super) async fn handle(
                 }
             }
         }
+        other => return Some(other),
+    }
+    None
+}
+
+async fn handle_saved_stats_and_smart(
+    engine: &Arc<AppEngine>,
+    req: UiRequest,
+    tx: &mpsc::Sender<UiResponse>,
+) -> Option<UiRequest> {
+    match req {
         UiRequest::ToggleSaveTrack(id) => match engine.toggle_save_track(&id).await {
             Ok(saved) => {
                 let _ = tx.send(UiResponse::TrackSaveToggled { id, saved });

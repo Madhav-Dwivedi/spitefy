@@ -368,6 +368,7 @@ impl SpiteApp {
 
     fn process_system_events(&mut self, ctx: &egui::Context, now: f64, reqs: &mut Vec<UiRequest>) {
         if self.state.app.auth.connected
+            && self.state.app.settings.setup_completed
             && let Some(uri) = self.pending_open_uri.take()
         {
             self.handle_spotify_uri(&uri, reqs);
@@ -379,7 +380,7 @@ impl SpiteApp {
                 }
                 crate::single_instance::InstanceMessage::OpenUri(uri) => {
                     crate::win_tray::show_window();
-                    if self.state.app.auth.connected {
+                    if self.state.app.auth.connected && self.state.app.settings.setup_completed {
                         self.handle_spotify_uri(&uri, reqs);
                     } else {
                         self.pending_open_uri = Some(uri);
@@ -586,6 +587,7 @@ impl SpiteApp {
     /// Keeps running in the tray instead of closing, when that is enabled.
     fn handle_close_request(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested())
+            && self.state.app.settings.setup_completed
             && self.state.app.settings.close_to_tray
             && !self.force_quit
             && crate::win_tray::is_active()
@@ -641,6 +643,9 @@ impl SpiteApp {
         if ctx.input(|i| i.modifiers.command_only() && i.key_pressed(egui::Key::Q)) {
             self.force_quit = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.state.route == Route::Setup {
+            return;
         }
         let typing = ctx.egui_wants_keyboard_input();
         let dialog_open = self.is_dialog_open();
@@ -771,7 +776,61 @@ impl SpiteApp {
         accent: Color32,
         reqs: &mut Vec<UiRequest>,
     ) {
-        let show_shell = self.state.route != Route::Setup || self.state.app.auth.connected;
+        // Standalone pre-app onboarding stage: keep the main spitefy shell hidden until setup finishes.
+        if self.state.route == Route::Setup {
+            let screen = ctx.content_rect();
+            now_playing::paint_page_backdrop(
+                ui,
+                screen,
+                &self.state,
+                &mut self.covers,
+                &self.bg,
+                accent,
+            );
+            Panel::top("setup_top_drag")
+                .resizable(false)
+                .show_separator_line(false)
+                .exact_size(38.0)
+                .frame(Frame::NONE)
+                .show(ui, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    titlebar::drag_area_over_search(ui, rect, "setup_top_drag");
+                });
+            CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
+                let mut scroll_area = ScrollArea::vertical()
+                    .id_salt("setup_content_scroll")
+                    .auto_shrink([false, false]);
+                #[cfg(debug_assertions)]
+                if let Some(y) = self.qa.scroll_y {
+                    scroll_area = scroll_area.vertical_scroll_offset(y);
+                }
+                let scroll_out = scroll_area.show(ui, |ui| {
+                    Frame::NONE
+                        .inner_margin(Margin {
+                            left: 28,
+                            right: 28,
+                            top: 12,
+                            bottom: 28,
+                        })
+                        .show(ui, |ui| {
+                            setup::draw(
+                                ui,
+                                &mut self.state,
+                                self.bridge.themes_dir(),
+                                accent,
+                                reqs,
+                            );
+                        });
+                });
+                self.state.page_scrolled = scroll_out.state.clamped_offset().y;
+            });
+            chrome::draw_toast(ctx, &mut self.state, accent, 18.0);
+            titlebar::resize_edges(ctx);
+            titlebar::window_buttons(ctx);
+            return;
+        }
+
+        let show_shell = true;
         let floating_bar = player_bar::effective_floating(&self.state);
         let bar_h = player_bar::bar_height(floating_bar || self.state.now_playing_open);
 

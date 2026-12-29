@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use spite_api::SearchType;
 use spite_core::{AppEvent, PlaybackTarget};
+use spite_soloist::SoloistState;
 
 use super::SpiteApp;
 use crate::bridge::{UiRequest, UiResponse};
-use crate::state::Route;
+use crate::state::{Route, SetupStep};
 
 impl SpiteApp {
     pub(super) fn drain_responses(&mut self, reqs: &mut Vec<UiRequest>) {
@@ -27,6 +28,7 @@ impl SpiteApp {
         match resp {
             UiResponse::StateChanged(next) => {
                 let was_connected = self.state.app.auth.connected;
+                let prev_soloist_state = self.state.app.soloist.state;
                 let was_jam = self.state.app.jam.is_active();
                 let prev_remote_id = self.state.last_remote_device_id.clone();
                 let next_remote_id = match &next.playback.target {
@@ -80,11 +82,26 @@ impl SpiteApp {
                     reqs.push(UiRequest::LoadLibrary);
                     reqs.push(UiRequest::LoadPlaylistFolders);
                     reqs.push(UiRequest::RefreshDevices);
-                    if self.state.route == Route::Setup
-                        && self.state.app.settings.setup_completed
-                    {
-                        self.state.navigate(Route::Home);
+                    if self.state.route == Route::Setup {
+                        if self.state.app.settings.setup_completed {
+                            self.state.navigate(Route::Home);
+                        } else if self.state.setup_step == SetupStep::Spotify {
+                            self.state.setup_step = SetupStep::Soloist;
+                        }
                     }
+                }
+                if self.state.route == Route::Setup
+                    && self.state.setup_step == SetupStep::Soloist
+                    && matches!(
+                        self.state.app.soloist.state,
+                        SoloistState::NeedsPairing | SoloistState::Ready
+                    )
+                    && !matches!(
+                        prev_soloist_state,
+                        SoloistState::NeedsPairing | SoloistState::Ready
+                    )
+                {
+                    self.state.setup_step = SetupStep::Finish;
                 }
             }
             UiResponse::Event(ev) => match *ev {

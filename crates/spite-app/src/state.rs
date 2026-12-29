@@ -15,6 +15,28 @@ use spite_store::{BlocklistEntry, PlaylistFolder};
 
 use crate::views::track_table::{GroupBy, TrackGroups, TrackTable};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupStep {
+    Spotify,
+    Soloist,
+    Finish,
+}
+
+impl SetupStep {
+    pub fn default_for(app: &AppState) -> Self {
+        if !app.auth.connected {
+            Self::Spotify
+        } else if matches!(
+            app.soloist.state,
+            spite_soloist::SoloistState::NeedsPairing | spite_soloist::SoloistState::Ready
+        ) {
+            Self::Finish
+        } else {
+            Self::Soloist
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrackSelectionState {
     pub selected: std::collections::BTreeSet<usize>,
@@ -378,6 +400,7 @@ pub struct UiState {
     #[allow(dead_code)]
     pub page_insets: [f32; 2],
 
+    pub setup_step: SetupStep,
     pub setup_client_id_input: String,
     pub soloist_key_input: String,
     pub lb_user_input: String,
@@ -467,11 +490,12 @@ pub struct UiState {
 
 impl UiState {
     pub fn new(initial_app: AppState, dotenv_client_id: Option<String>) -> Self {
-        let initial_route = if initial_app.settings.setup_completed || initial_app.auth.connected {
+        let initial_route = if initial_app.settings.setup_completed {
             Route::Home
         } else {
             Route::Setup
         };
+        let setup_step = SetupStep::default_for(&initial_app);
         let client_id_prefill = if !initial_app.settings.spotify_client_id.is_empty() {
             initial_app.settings.spotify_client_id.clone()
         } else {
@@ -603,6 +627,7 @@ impl UiState {
             page_changed_secs: 0.0,
             page_scrolled: 0.0,
             page_insets: [72.0, 96.0],
+            setup_step,
             setup_client_id_input: client_id_prefill,
             soloist_key_input: String::new(),
             lb_user_input,
@@ -682,6 +707,9 @@ impl UiState {
     pub fn navigate(&mut self, next: Route) {
         if self.route == next {
             return;
+        }
+        if next == Route::Setup {
+            self.setup_step = SetupStep::default_for(&self.app);
         }
         let prev = std::mem::replace(&mut self.route, next);
         self.back_stack.push(prev);
@@ -868,5 +896,33 @@ mod tests {
         assert!(st.sidebar_drag_playlist_id.is_none());
         assert!(!st.page_filter_open);
         assert!(st.page_filter_query.is_empty());
+    }
+
+    #[test]
+    fn setup_step_defaults_to_relevant_stage() {
+        let mut app = AppState::default();
+        assert_eq!(SetupStep::default_for(&app), SetupStep::Spotify);
+
+        app.auth.connected = true;
+        assert_eq!(SetupStep::default_for(&app), SetupStep::Soloist);
+
+        app.soloist.state = spite_soloist::SoloistState::NeedsPairing;
+        assert_eq!(SetupStep::default_for(&app), SetupStep::Finish);
+
+        app.soloist.state = spite_soloist::SoloistState::Ready;
+        assert_eq!(SetupStep::default_for(&app), SetupStep::Finish);
+    }
+
+    #[test]
+    fn initial_route_requires_completed_setup_before_opening_home() {
+        let mut app = AppState::default();
+        app.auth.connected = true;
+        let st = UiState::new(app.clone(), None);
+        assert_eq!(st.route, Route::Setup);
+        assert_eq!(st.setup_step, SetupStep::Soloist);
+
+        app.settings.setup_completed = true;
+        let st_done = UiState::new(app, None);
+        assert_eq!(st_done.route, Route::Home);
     }
 }

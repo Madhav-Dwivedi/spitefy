@@ -27,34 +27,36 @@ Native Rust desktop Spotify client for Windows built on the Personal-tier Spotif
 
 ## Setup
 
-### 1. Create a Spotify Developer App (Personal tier)
+> **First time setting up `spitefy`?** Follow the illustrated step-by-step **[Setup Guide (`docs/SETUP.md`)](docs/SETUP.md)** (~3 minutes, with screenshots for both the Spotify Developer Dashboard and Spotify Soloist).
 
-1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) while signed in with your **Spotify Premium** account.
-2. Create an app and register this exact Redirect URI under **Redirect URIs**:
-   ```text
-   http://127.0.0.1:5589/callback
-   ```
-   Loopback `127.0.0.1` is required (`localhost` and wildcards are rejected by Spotify OAuth).
-3. Personal-tier apps allow the app owner plus up to 5 users listed on the app's **User Management** page; other accounts receive `403`.
-4. Copy the 32-character Client ID into `.env` (gitignored) or enter it in the **Setup Wizard** / **Settings -> Spotify & Soloist** in the app:
-   ```dotenv
-   SPOTIFY_CLIENT_ID=0123456789abcdef0123456789abcdef
-   ```
+### Quick Start
 
-### 2. Sign in and configure Spotify Soloist
+1. **Create a Spotify Developer App (Personal tier):**
+   - Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) with your **Spotify Premium** account and click **Create app**.
+   - Fill in **App name** and **App description**, paste this exact Redirect URI, click **Add**, agree to the terms, and click **Save**:
+     ```text
+     http://127.0.0.1:5589/callback
+     ```
+     *(Must use `127.0.0.1` — `localhost` and wildcards are rejected by Spotify OAuth.)*
+   - On the **Basic Information** tab, copy your 32-character **Client ID** (leave **Client secret** hidden — `spitefy` uses PKCE).
+2. **Sign in via the in-app Setup Wizard:**
+   - Launch `spitefy` (`cargo run -p spite-app`), paste your **Client ID** into Step 1, and click **Sign in with Spotify**.
+   - *(Optional for sharing: add up to 5 extra Spotify accounts under your app's **User Management** tab; you do not need to add yourself.)*
+3. **Enable Local Audio with Spotify Soloist *(optional, recommended)*:**
+   - Open **[Spotify Soloist API Key](https://developer.spotify.com/dashboard/soloist)** (or click **Spotify Soloist API Key** in the top-right of the Dashboard) and click **Copy**.
+   - Paste your key into Step 2 of the Setup Wizard — `spitefy` automatically downloads and starts the official Soloist binary inside a Windows Job Object.
+   - Open the official Spotify app once on the same network, open the **Connect** device picker, and select **`spitefy`** to finish the one-time pairing.
 
-Launch the GUI (`cargo run -p spite-app`) and complete the Setup Wizard, or configure both from the CLI:
+All OAuth refresh tokens and the Soloist API key are stored securely in **Windows Credential Manager** (`keyring`). Prefer the CLI or `.env`? See [docs/SETUP.md](docs/SETUP.md#alternative-env-and-headless-cli-setup):
 
 ```powershell
-cargo run -p spite-cli -- auth
+cargo run -p spite-cli -- auth <YOUR_CLIENT_ID>
 cargo run -p spite-cli -- soloist save-key <YOUR_SOLOIST_API_KEY>
 ```
 
-Both OAuth refresh tokens and the Soloist API key are stored in the Windows Credential Manager (`keyring`). When enabled, `spite-soloist` downloads and supervises the Soloist companion binary inside a Windows Job Object so no orphan background processes remain on exit.
+### Optional integrations
 
-### 3. Optional integrations
-
-- **Local Files:** Open **Library -> Local Files** to index local music directories (`FLAC`, `MP3`, `OGG`, `WAV`, `M4A`, `AAC`) without requiring an active Spotify sign-in.
+- **Local Files (Offline):** Click **Use Offline (Local Files only)** in the Setup Wizard or open **Library -> Local Files** to index `FLAC`, `MP3`, `OGG`, `WAV`, `M4A`, and `AAC` folders without signing in to Spotify.
 - **ListenBrainz / Last.fm / Discord:** Configure ListenBrainz username and user token, Last.fm API credentials and browser authorization, Discord Rich Presence Application ID, and Autoplay in **Settings -> Discovery & Autoplay** and **Settings -> Integrations & Scrobbling**.
 
 ## Building and testing

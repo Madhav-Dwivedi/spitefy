@@ -5,6 +5,7 @@ use crate::bridge::UiRequest;
 use crate::fonts;
 use crate::state::{Route, UiState};
 use crate::theme;
+use crate::views::setup::{DASHBOARD_URL, SETUP_GUIDE_URL, SOLOIST_KEY_URL};
 use crate::views::widgets;
 
 use super::section_card;
@@ -136,6 +137,22 @@ pub(super) fn draw_spotify_and_soloist(
                 state.settings_overlay_open = false;
                 state.navigate(Route::Setup);
             }
+            if widgets::link_label(
+                ui,
+                "Spotify Dashboard",
+                theme::accent_fg(accent),
+                12.5,
+            )
+            .clicked()
+                && let Err(err) = crate::bridge::open_browser(DASHBOARD_URL)
+            {
+                state.set_error(err);
+            }
+            if widgets::link_label(ui, "Setup Guide", theme::accent_fg(accent), 12.5).clicked()
+                && let Err(err) = crate::bridge::open_browser(SETUP_GUIDE_URL)
+            {
+                state.set_error(err);
+            }
         });
         if state.app.auth.authorization_pending {
             ui.add_space(6.0);
@@ -199,6 +216,17 @@ pub(super) fn draw_spotify_and_soloist(
             12.5,
             theme::text_dim(),
         ));
+        if state.app.soloist.state == SoloistState::NeedsPairing {
+            ui.add_space(6.0);
+            ui.label(fonts::rich_regular(
+                format!(
+                    "One-time pairing: open Spotify on your phone or PC (same network), open Connect, and select \"{}\".",
+                    state.app.soloist.device_name
+                ),
+                12.5,
+                Color32::from_rgb(240, 185, 65),
+            ));
+        }
         if !state.app.soloist.error.is_empty() {
             ui.add_space(6.0);
             ui.label(fonts::rich_regular(
@@ -267,6 +295,11 @@ pub(super) fn draw_spotify_and_soloist(
             {
                 reqs.push(UiRequest::SaveSoloistKey(state.soloist_key_input.clone()));
                 state.soloist_key_input.clear();
+            }
+            if widgets::secondary_btn(ui, "Get API Key").clicked()
+                && let Err(err) = crate::bridge::open_browser(SOLOIST_KEY_URL)
+            {
+                state.set_error(err);
             }
             if state.app.soloist.has_api_key && widgets::secondary_btn(ui, "Clear Key").clicked() {
                 reqs.push(UiRequest::ClearSoloistKey);

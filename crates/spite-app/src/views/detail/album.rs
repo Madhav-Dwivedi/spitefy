@@ -194,6 +194,7 @@ fn draw_album_tracks(
             cover_url: cover_url.to_owned(),
             duration_ms: st.duration_ms,
             explicit: st.explicit,
+            is_unavailable: st.is_playable == Some(false),
             source: if st.is_local {
                 TrackSource::Local(PathBuf::new())
             } else {

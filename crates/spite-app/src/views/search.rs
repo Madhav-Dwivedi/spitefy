@@ -131,6 +131,7 @@ pub fn draw(
                 filter: typed_q.clone(),
                 sort: TrackSort::Default,
                 group: None,
+                show_unavailable: true,
             },
         );
         let local_hits: Vec<_> = matches

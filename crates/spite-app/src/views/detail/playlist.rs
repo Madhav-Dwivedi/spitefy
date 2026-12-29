@@ -279,6 +279,7 @@ fn draw_playlist_tracks(
         filter: filter.clone(),
         sort: state.playlist_sort,
         group: None,
+        show_unavailable: state.app.settings.show_unavailable_tracks,
     });
     let removed = track_table::selection_controls(ui, state, &table, accent, is_owner, reqs);
     if !removed.is_empty() {

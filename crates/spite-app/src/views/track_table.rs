@@ -38,6 +38,7 @@ pub struct TableQuery {
     pub sort: TrackSort,
     /// Only tracks of this album, artist or folder.
     pub group: Option<(GroupBy, String)>,
+    pub show_unavailable: bool,
 }
 
 impl TableQuery {
@@ -46,6 +47,7 @@ impl TableQuery {
             && self.filter == other.filter
             && self.sort == other.sort
             && self.group == other.group
+            && self.show_unavailable == other.show_unavailable
     }
 }
 
@@ -105,6 +107,9 @@ impl TrackTable {
     fn build(query: TableQuery) -> Self {
         let mut rows = Vec::new();
         let mut add = |index: usize, track: TrackRef| {
+            if !query.show_unavailable && track.is_unavailable {
+                return;
+            }
             let artist_line = track.artist_line();
             if widgets::matches_filter(
                 &query.filter,
@@ -413,6 +418,7 @@ mod tests {
             filter: filter.to_owned(),
             sort,
             group: None,
+            show_unavailable: true,
         }
     }
 

@@ -141,12 +141,24 @@ pub struct SpotifyApiClient {
 
 impl SpotifyApiClient {
     pub fn new(auth: Arc<SpotifyAuth>) -> Arc<Self> {
-        let http = Client::builder()
-            .user_agent("spitefy/0.2.0")
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        Self::new_with_proxy(auth, "system", "")
+    }
+
+    pub fn new_with_proxy(
+        auth: Arc<SpotifyAuth>,
+        proxy_mode: &str,
+        proxy_url: &str,
+    ) -> Arc<Self> {
+        let http = crate::apply_proxy(
+            Client::builder()
+                .user_agent("spitefy/0.2.0")
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(20)),
+            proxy_mode,
+            proxy_url,
+        )
+        .build()
+        .unwrap_or_else(|_| Client::new());
         Arc::new(Self {
             http,
             auth,

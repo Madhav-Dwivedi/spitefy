@@ -319,7 +319,10 @@ pub struct UiState {
     pub local_audio_devices_loaded: bool,
     pub storage_usage: Option<StorageUsageSummary>,
     pub storage_usage_loaded: bool,
+    pub proxy_mode_input: String,
     pub proxy_url_input: String,
+    pub had_initial_playback: bool,
+    pub last_notified_track_uri: Option<String>,
     pub release_radar_notified: bool,
     pub theme_studio: crate::views::theme_studio::ThemeStudioDraft,
 
@@ -480,7 +483,13 @@ impl UiState {
         let radio_popularity =
             DiscoveryPopularity::from_key(&initial_app.settings.discovery_popularity);
         let cache_limit_input = initial_app.settings.soloist_cache_limit_mb.to_string();
+        let proxy_mode_input = initial_app.settings.proxy_mode.clone();
         let proxy_url_input = initial_app.settings.proxy_url.clone();
+        let last_notified_track_uri = initial_app
+            .playback
+            .current_track
+            .as_ref()
+            .map(|t| t.uri.clone());
         let sidebar_collapsed = initial_app.settings.sidebar_collapsed;
         let sidebar_width = initial_app.settings.sidebar_width.clamp(180.0, 360.0);
 
@@ -543,7 +552,10 @@ impl UiState {
             local_audio_devices_loaded: false,
             storage_usage: None,
             storage_usage_loaded: false,
+            proxy_mode_input,
             proxy_url_input,
+            had_initial_playback: false,
+            last_notified_track_uri,
             release_radar_notified: false,
             theme_studio: crate::views::theme_studio::ThemeStudioDraft::default(),
             playlist_detail: None,

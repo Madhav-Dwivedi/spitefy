@@ -336,11 +336,31 @@ impl ScrobbleManager {
         lastfm_enabled: bool,
         lastfm_api_key: String,
     ) -> Arc<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent("spitefy/0.2.0")
-            .timeout(Duration::from_secs(12))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        Self::new_with_proxy(
+            listenbrainz_enabled,
+            lastfm_enabled,
+            lastfm_api_key,
+            "system",
+            "",
+        )
+    }
+
+    pub fn new_with_proxy(
+        listenbrainz_enabled: bool,
+        lastfm_enabled: bool,
+        lastfm_api_key: String,
+        proxy_mode: &str,
+        proxy_url: &str,
+    ) -> Arc<Self> {
+        let http = spite_api::apply_proxy(
+            reqwest::Client::builder()
+                .user_agent("spitefy/0.2.0")
+                .timeout(Duration::from_secs(12)),
+            proxy_mode,
+            proxy_url,
+        )
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
 
         let config = ScrobbleConfig {
             listenbrainz_enabled,

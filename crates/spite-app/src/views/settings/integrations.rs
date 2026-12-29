@@ -582,9 +582,9 @@ pub(super) fn draw_data(
                 ("none", "No Proxy"),
                 ("manual", "Manual (HTTP / SOCKS5)"),
             ] {
-                let sel = state.app.settings.proxy_mode.eq_ignore_ascii_case(key);
+                let sel = state.proxy_mode_input.eq_ignore_ascii_case(key);
                 if widgets::chip(ui, label, sel, accent).clicked() {
-                    state.app.settings.proxy_mode = key.to_owned();
+                    state.proxy_mode_input = key.to_owned();
                     if key != "manual" {
                         reqs.push(UiRequest::SetProxyConfig {
                             mode: key.to_owned(),
@@ -594,7 +594,7 @@ pub(super) fn draw_data(
                 }
             }
         });
-        if state.app.settings.proxy_mode.eq_ignore_ascii_case("manual") {
+        if state.proxy_mode_input.eq_ignore_ascii_case("manual") {
             ui.add_space(8.0);
             widgets::row_wrapped_centered(ui, 34.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);

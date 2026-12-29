@@ -145,8 +145,13 @@ impl SpiteApp {
         initial_uri: Option<String>,
     ) -> Result<Self, String> {
         let bridge = Bridge::new(cc.egui_ctx.clone())?;
-        let covers = CoverCache::new(bridge.runtime_handle());
         let initial_app = bridge.initial_state();
+        let covers = CoverCache::new_with_proxy(
+            bridge.runtime_handle(),
+            &initial_app.settings.proxy_mode,
+            &initial_app.settings.proxy_url,
+        );
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let dotenv_id = read_dotenv_client_id();
         let mut state = UiState::new(initial_app, dotenv_id);
 
@@ -921,6 +926,7 @@ impl SpiteApp {
                 if show_shell && self.state.route != Route::Setup {
                     chrome::draw_jam_connect_banner(ui, &mut self.state, accent, reqs);
                 }
+                #[allow(unused_mut)]
                 let mut scroll_area = ScrollArea::vertical()
                     .id_salt("main_content_scroll")
                     .auto_shrink([false, false]);

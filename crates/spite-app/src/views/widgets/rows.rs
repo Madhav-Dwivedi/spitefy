@@ -212,7 +212,8 @@ fn track_row_inner(
     let app = &preset::active().app;
     let look = &app.row_look;
     let h_px = track_row_height();
-    let thumb_px = look.thumb_px.clamp(32.0, h_px - 8.0);
+    let max_thumb = (h_px - 8.0).max(20.0);
+    let thumb_px = look.thumb_px.clamp(20.0, max_thumb);
     let id = ui.make_persistent_id(&id_salt);
     let sense = Sense::click_and_drag();
     let (alloc_rect, resp) = ui.allocate_exact_size(vec2(width, h_px), sense);

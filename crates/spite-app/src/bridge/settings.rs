@@ -536,6 +536,7 @@ async fn handle_integrations_and_updates(
                     ));
                 }
                 Err(err) => {
+                    let _ = tx.send(UiResponse::StateChanged(Box::new(engine.state())));
                     let _ = tx.send(UiResponse::Error(err));
                 }
             }

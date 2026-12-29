@@ -378,6 +378,7 @@ impl SpiteApp {
             cover_url: String::new(),
             duration_ms: dur_ms,
             explicit: false,
+            is_unavailable: false,
             source: TrackSource::Spotify,
         };
 
@@ -537,6 +538,7 @@ impl SpiteApp {
             cover_url: String::new(),
             duration_ms: dur_ms,
             explicit: false,
+            is_unavailable: false,
             source: TrackSource::Spotify,
         };
 
@@ -560,6 +562,7 @@ impl SpiteApp {
                 cover_url: String::new(),
                 duration_ms: 198_000,
                 explicit: false,
+                is_unavailable: false,
                 source: TrackSource::Spotify,
             });
             self.state.app.playback.position.position_ms = 128_000;
@@ -777,6 +780,7 @@ impl SpiteApp {
                         uri: "spotify:artist:qa-art-1".into(),
                         name: "Twenty One Pilots".into(),
                     }],
+                    is_playable: None,
                 }
             };
             let album_tracks = vec![
@@ -1042,6 +1046,7 @@ impl SpiteApp {
                     cover_url: String::new(),
                     duration_ms: dur_ms,
                     explicit: false,
+                    is_unavailable: false,
                     source: TrackSource::Local(p),
                 }
             };

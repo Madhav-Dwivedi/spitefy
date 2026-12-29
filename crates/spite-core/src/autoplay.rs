@@ -552,6 +552,10 @@ impl AutoplayCoordinator {
             }
         }
 
+        if !allow_explicit {
+            candidate_tracks.retain(|t| !t.explicit);
+        }
+
         if candidate_tracks.len() < needed {
             let mut fallback_excludes = exclude_uris;
             for t in &candidate_tracks {

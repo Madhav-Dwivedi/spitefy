@@ -26,6 +26,21 @@ fn is_audio_ext(path: &std::path::Path) -> bool {
     )
 }
 
+fn event_affects_library(ev: &Event) -> bool {
+    if matches!(ev.kind, EventKind::Access(_)) {
+        return false;
+    }
+    let is_remove_or_rename = matches!(
+        ev.kind,
+        EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+    );
+    ev.paths.iter().any(|p| {
+        is_audio_ext(p)
+            || p.is_dir()
+            || (is_remove_or_rename && p.extension().is_none())
+    })
+}
+
 /// Watches configured local music directories and sets a dirty flag
 /// whenever audio files are created, modified, renamed, or removed.
 pub struct LocalFolderWatcher {
@@ -43,8 +58,7 @@ impl LocalFolderWatcher {
 
         let watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             if let Ok(ev) = res
-                && !matches!(ev.kind, EventKind::Access(_))
-                && ev.paths.iter().any(|p| is_audio_ext(p) || p.is_dir())
+                && event_affects_library(&ev)
             {
                 last_cb.store(now_ms(), Ordering::Release);
                 dirty_cb.store(true, Ordering::Release);

@@ -399,6 +399,9 @@ impl<S: Source<Item = f32>> Iterator for DspSource<S> {
 
         self.channel_idx = (self.channel_idx + 1) % self.channels;
 
+        if !sample.is_finite() {
+            sample = 0.0;
+        }
         if !self.config.enabled && self.gain == 1.0 {
             return Some(sample);
         }
@@ -432,11 +435,28 @@ impl<S: Source<Item = f32>> Source for DspSource<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        let prev_ch = self.channel_idx;
+        let prev_mono = self.mono_frame_valid;
+        // SymphoniaDecoder::try_seek preserves `active_channel` so downstream rodio stays
+        // frame-aligned on odd PeriodicAccess strides (e.g. 44.1 kHz stereo = 441 samples/5ms).
+        // Only reset biquad state after the seek actually succeeds, and preserve channel_idx.
+        self.inner.try_seek(pos)?;
         for ch_states in &mut self.states {
             *ch_states = [BiquadState::default(); 10];
         }
-        self.channel_idx = 0;
-        self.inner.try_seek(pos)
+        if self.config.mono_downmix && self.channels >= 2 && prev_ch > 0 && prev_mono {
+            // In mono downmix mode, `self.inner` was already read through to ch == 0
+            // during the preceding `ch == 0` call, so `self.inner.try_seek` keeps it at ch == 0.
+            // Finish the remaining slots of the interrupted frame cleanly before reading
+            // the post-seek frame at the next `ch == 0` call.
+            self.mono_frame_sample = 0.0;
+            self.mono_frame_valid = true;
+            self.channel_idx = prev_ch;
+        } else {
+            self.mono_frame_valid = false;
+            self.channel_idx = prev_ch;
+        }
+        Ok(())
     }
 }
 

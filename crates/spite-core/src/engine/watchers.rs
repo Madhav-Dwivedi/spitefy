@@ -15,7 +15,7 @@ const QUOTA_PAUSE_SECS: u64 = 600;
 const HYDRATION_TTL_SECS: u64 = 300;
 const HYDRATION_MAX_ENTRIES: usize = 200;
 const PAUSED_CONNECT_POLL_SECS: u64 = 30;
-const SPLIT_BRAIN_PROBE_SECS: u64 = 45;
+const SPLIT_BRAIN_PROBE_SECS: u64 = 15;
 
 #[derive(Debug)]
 struct ConnectPollerState {
@@ -92,6 +92,19 @@ impl AppEngine {
                         if let Some(track) = engine.playback.apply_soloist_event(&session_ev.event)
                         {
                             let _ = engine.events_tx.send(AppEvent::TrackChanged(track));
+                        }
+                        if matches!(
+                            session_ev.event,
+                            SoloistEvent::DeviceChanged { is_active: false, .. }
+                        ) && engine.auth.status().connected
+                            && !engine.playback.is_local_session()
+                            && engine.api.quota_blocked_remaining_secs().is_none()
+                        {
+                            let eng = Arc::clone(&engine);
+                            tokio::spawn(async move {
+                                let _ = eng.playback.refresh_connect_state().await;
+                                eng.sync_state();
+                            });
                         }
                         if let SoloistEvent::Error { message } = &session_ev.event {
                             let _ = engine.events_tx.send(AppEvent::Error(message.clone()));

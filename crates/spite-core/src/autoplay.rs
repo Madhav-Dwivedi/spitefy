@@ -616,6 +616,7 @@ impl AutoplayCoordinator {
             let current_snap = playback.snapshot();
             if current_snap.status != PlaybackStatus::Playing
                 || current_snap.repeat != RepeatMode::Off
+                || !matches!(current_snap.target, PlaybackTarget::Soloist)
                 || current_snap.current_track.as_ref().map(|t| t.uri.as_str())
                     != Some(seed_track.uri.as_str())
             {

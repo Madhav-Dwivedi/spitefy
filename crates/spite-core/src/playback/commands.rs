@@ -60,6 +60,30 @@ impl PlaybackController {
                     self.ensure_soloist_active().await?;
                 }
                 *self.last_local_play_at.lock() = Some(Instant::now());
+                // Prefer Web API `PUT /me/player/play?device_id=<verified_soloist>` so Spotify Connect
+                // owns the session and transferring to another device from official Spotify works cleanly
+                // without picking a new track. Fall back to Soloist WS PlayUri if Web API is unavailable.
+                let is_track_uri = uri.starts_with("spotify:track:");
+                if let Some(dev_id) = self.verified_soloist_device_id().await {
+                    let api_res = if is_track_uri {
+                        let list = [uri];
+                        self.api
+                            .remote_play(Some(&dev_id), None, Some(&list), None)
+                            .await
+                    } else {
+                        self.api
+                            .remote_play(Some(&dev_id), Some(uri), None, None)
+                            .await
+                    };
+                    match api_res {
+                        Ok(()) => return Ok(()),
+                        Err(err) => {
+                            log::warn!(
+                                "Web API play_uri failed ({err}); falling back to Soloist PlayUri"
+                            );
+                        }
+                    }
+                }
                 self.soloist
                     .send_command(SoloistCommand::PlayUri(uri.to_owned()))
                     .await?;
@@ -361,6 +385,27 @@ impl PlaybackController {
         self.wait_if_soloist_starting().await;
         match self.resolve_route(None, false) {
             RouteTarget::Soloist { needs_activate } => {
+                if self.is_inside_local_list() {
+                    let snap = self.snapshot_tx.borrow().clone();
+                    let dur = snap.current_track.as_ref().map_or(0, |t| t.duration_ms);
+                    let projected = snap
+                        .position
+                        .projected_clamped(snap.status == PlaybackStatus::Playing, dur);
+                    if projected > 3_000 {
+                        if needs_activate {
+                            self.ensure_soloist_active().await?;
+                        }
+                        self.soloist.send_command(SoloistCommand::Seek(0)).await?;
+                        return Ok(());
+                    }
+                    *self.local_list_bridge.lock() = None;
+                    *self.pending_local_list_bridge.lock() = None;
+                    self.step_local_unlocked(false, false).await?;
+                    if self.left_soloist_after_step() && self.soloist.status().is_active {
+                        let _ = self.soloist.send_command(SoloistCommand::Pause).await;
+                    }
+                    return Ok(());
+                }
                 if needs_activate {
                     self.ensure_soloist_active().await?;
                 }
@@ -565,6 +610,11 @@ impl PlaybackController {
         let res = match self.resolve_route(Some(uri), false) {
             RouteTarget::Soloist { needs_activate } => {
                 if needs_activate {
+                    if is_autoplay {
+                        return Err(PlaybackError::Unavailable(
+                            "Soloist is not active; skipping autoplay queue write.".to_owned(),
+                        ));
+                    }
                     self.ensure_soloist_active().await?;
                 }
                 self.soloist

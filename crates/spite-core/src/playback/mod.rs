@@ -49,6 +49,13 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Extension seam for Local Files audio engine (`spite-audio`).
 pub trait LocalPlaybackBackend: Send + Sync {
     fn play_local(&self, uri_or_path: &str) -> BoxFuture<'_, Result<(), String>>;
+    fn play_local_with_crossfade(
+        &self,
+        uri_or_path: &str,
+        _crossfade_ms: Option<u32>,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        self.play_local(uri_or_path)
+    }
     fn pause(&self) -> BoxFuture<'_, Result<(), String>>;
     fn resume(&self) -> BoxFuture<'_, Result<(), String>>;
     fn seek(&self, position_ms: u32) -> BoxFuture<'_, Result<(), String>>;
@@ -88,10 +95,18 @@ impl CoreLocalAudioBackend {
 
 impl LocalPlaybackBackend for CoreLocalAudioBackend {
     fn play_local(&self, uri_or_path: &str) -> BoxFuture<'_, Result<(), String>> {
+        self.play_local_with_crossfade(uri_or_path, None)
+    }
+
+    fn play_local_with_crossfade(
+        &self,
+        uri_or_path: &str,
+        crossfade_ms: Option<u32>,
+    ) -> BoxFuture<'_, Result<(), String>> {
         let engine = Arc::clone(&self.engine);
         let uri = uri_or_path.to_owned();
         let vol = self.volume.load(Ordering::Relaxed);
-        Box::pin(async move { engine.play(&uri, vol).await })
+        Box::pin(async move { engine.play_with_crossfade(&uri, vol, crossfade_ms).await })
     }
 
     fn pause(&self) -> BoxFuture<'_, Result<(), String>> {
@@ -210,6 +225,8 @@ pub struct PlaybackController {
     resume_soloist_after_local: Mutex<bool>,
     /// Spotify track that interrupts the local list in `local_queue`; the list goes on after it.
     local_list_bridge: Mutex<Option<String>>,
+    /// Next Spotify track already placed in Soloist's queue for the current track's end.
+    pending_local_list_bridge: Mutex<Option<String>>,
     local_started_at: Mutex<Option<Instant>>,
     listen: Mutex<Option<listening::Listen>>,
     /// Volume of spitefy's own output (Soloist and local files, not remote speakers).
@@ -255,6 +272,7 @@ impl PlaybackController {
             handed_to_soloist: Mutex::new(false),
             resume_soloist_after_local: Mutex::new(false),
             local_list_bridge: Mutex::new(None),
+            pending_local_list_bridge: Mutex::new(None),
             local_started_at: Mutex::new(None),
             listen: Mutex::new(None),
             own_volume: AtomicU8::new(85),

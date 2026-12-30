@@ -204,25 +204,10 @@ pub(super) fn configure_and_migrate(conn: &mut Connection) -> Result<(), StoreEr
     }
     if current_version < 10 {
         let tx = conn.transaction()?;
-        // Remove pre-existing exact (uri, played_at) duplicates before creating the unique index,
-        // keeping the row with the largest listened_ms (or highest id).
+        // Non-unique index so rapid live plays/repeats within the same second are never dropped;
+        // history imports deduplicate in O(1) using this index.
         tx.execute_batch(
-            "DELETE FROM play_history
-             WHERE id NOT IN (
-                 SELECT id FROM (
-                     SELECT id,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY uri, played_at
-                                ORDER BY COALESCE(listened_ms, -1) DESC, id DESC
-                            ) AS rn
-                     FROM play_history
-                 )
-                 WHERE rn = 1
-             );
-             DROP INDEX IF EXISTS idx_play_history_uri_played;
-             CREATE UNIQUE INDEX IF NOT EXISTS idx_play_history_uri_played_at
-                 ON play_history (uri, played_at);
-             CREATE INDEX IF NOT EXISTS idx_api_cache_expiry
+            "CREATE INDEX IF NOT EXISTS idx_api_cache_expiry
                  ON api_cache (updated_at + ttl_secs);
              CREATE INDEX IF NOT EXISTS idx_discovery_uri_map_resolved
                  ON discovery_uri_map (resolved_at);

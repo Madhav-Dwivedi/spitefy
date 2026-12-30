@@ -63,7 +63,8 @@ pub fn choose_route(
             };
         }
         if !prefer_soloist_takeover
-            && matches!(current_target, PlaybackTarget::RemoteConnect { .. })
+            && (matches!(current_target, PlaybackTarget::RemoteConnect { .. })
+                || preferred_remote_device_id.is_some())
         {
             let dev = remote_device_fallback(current_target, preferred_remote_device_id);
             return RouteTarget::RemoteConnect { device_id: dev };

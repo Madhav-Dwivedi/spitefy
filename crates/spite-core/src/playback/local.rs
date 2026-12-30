@@ -17,6 +17,7 @@ impl PlaybackController {
         *self.local_queue.lock() = (Vec::new(), 0);
         *self.resume_soloist_after_local.lock() = false;
         *self.local_list_bridge.lock() = None;
+        *self.pending_local_list_bridge.lock() = None;
         *self.gapless_queued.lock() = None;
         if was_local {
             let _ = self.local_backend.stop().await;
@@ -80,12 +81,20 @@ impl PlaybackController {
         &self,
         track: TrackRef,
     ) -> Result<(), PlaybackError> {
+        self.start_local_track_with_crossfade(track, None).await
+    }
+
+    pub(super) async fn start_local_track_with_crossfade(
+        &self,
+        track: TrackRef,
+        crossfade_ms: Option<u32>,
+    ) -> Result<(), PlaybackError> {
         // Keep the volume the user already hears; a remote speaker's level must not carry over.
         let volume = self.own_volume();
         *self.gapless_queued.lock() = None;
         let _ = self.local_backend.set_volume(volume).await;
         self.local_backend
-            .play_local(&track.uri)
+            .play_local_with_crossfade(&track.uri, crossfade_ms)
             .await
             .map_err(PlaybackError::Unavailable)?;
         *self.local_started_at.lock() = Some(Instant::now());
@@ -155,18 +164,27 @@ impl PlaybackController {
     /// Plays a Spotify track on Soloist while `local_queue` waits to continue after it.
     async fn play_spotify_between_local(&self, track: TrackRef) -> Result<(), PlaybackError> {
         self.ensure_soloist_active().await?;
-        let _ = self.local_backend.stop().await;
         *self.last_local_play_at.lock() = Some(Instant::now());
+        self.soloist
+            .send_command(SoloistCommand::PlayUri(track.uri.clone()))
+            .await?;
+        let _ = self.local_backend.stop().await;
         *self.local_list_bridge.lock() = Some(track.uri.clone());
+        *self.pending_local_list_bridge.lock() = None;
         *self.handed_to_soloist.lock() = false;
         self.snapshot_tx.send_modify(|cur| {
+            cur.generation = cur.generation.wrapping_add(1);
             cur.target = PlaybackTarget::Soloist;
+            cur.status = PlaybackStatus::Playing;
+            cur.current_track = Some(track);
             cur.context_uri = None;
             cur.context_name = None;
+            cur.position = SoloistPosition {
+                position_ms: 0,
+                timestamp_ms: 0,
+                speed: 1.0,
+            };
         });
-        self.soloist
-            .send_command(SoloistCommand::PlayUri(track.uri))
-            .await?;
         self.rebuild_upcoming_queue();
         Ok(())
     }
@@ -198,6 +216,16 @@ impl PlaybackController {
         advance: bool,
         is_auto_finish: bool,
     ) -> Result<(), PlaybackError> {
+        self.step_local_with_crossfade(advance, is_auto_finish, None)
+            .await
+    }
+
+    pub(super) async fn step_local_with_crossfade(
+        &self,
+        advance: bool,
+        is_auto_finish: bool,
+        crossfade_ms: Option<u32>,
+    ) -> Result<(), PlaybackError> {
         let repeat = *self.local_repeat.lock();
         let shuffle = *self.local_shuffle.lock();
 
@@ -205,7 +233,9 @@ impl PlaybackController {
             // The playing track may come from Up Next, so it is not always `local_queue[idx]`.
             let current = self.snapshot_tx.borrow().current_track.clone();
             if let Some(track) = current {
-                return self.start_local_track_unlocked(track).await;
+                return self
+                    .start_local_track_with_crossfade(track, crossfade_ms)
+                    .await;
             }
             return Ok(());
         }
@@ -214,7 +244,9 @@ impl PlaybackController {
             let vnext_opt = self.virtual_queue.lock().pop_next();
             if let Some(vnext) = vnext_opt {
                 if is_local_uri(&vnext.uri) {
-                    return self.start_local_track_unlocked(vnext).await;
+                    return self
+                        .start_local_track_with_crossfade(vnext, crossfade_ms)
+                        .await;
                 }
                 return self.play_spotify_between_local(vnext).await;
             }
@@ -243,7 +275,13 @@ impl PlaybackController {
             };
 
             if let Some(track) = next_track {
-                return self.start_list_track_unlocked(track).await;
+                if is_local_uri(&track.uri) {
+                    *self.local_list_bridge.lock() = None;
+                    return self
+                        .start_local_track_with_crossfade(track, crossfade_ms)
+                        .await;
+                }
+                return self.play_spotify_between_local(track).await;
             }
             let _ = self.local_backend.stop().await;
             if std::mem::take(&mut *self.resume_soloist_after_local.lock()) {
@@ -306,11 +344,14 @@ impl PlaybackController {
     }
 
     /// Moves on after a track ended, skipping files that were deleted or cannot be decoded.
-    async fn advance_after_finish(&self) {
+    async fn advance_after_finish(&self, crossfade_ms: Option<u32>) -> bool {
         const MAX_SKIPS: usize = 25;
         for _ in 0..MAX_SKIPS {
-            match self.step_local_unlocked(true, true).await {
-                Ok(()) => return,
+            match self
+                .step_local_with_crossfade(true, true, crossfade_ms)
+                .await
+            {
+                Ok(()) => return true,
                 Err(err) => log::warn!("skipping unplayable queue item: {err}"),
             }
             if *self.local_repeat.lock() == RepeatMode::Track {
@@ -323,6 +364,7 @@ impl PlaybackController {
                 cur.position = SoloistPosition::default();
             }
         });
+        false
     }
 
     fn record_local_play(&self, track: &TrackRef) {
@@ -420,7 +462,7 @@ impl PlaybackController {
                     .is_some_and(|rx| rx.borrow().generation != st.generation);
                 if !superseded && matches!(self.snapshot_tx.borrow().target, PlaybackTarget::Local)
                 {
-                    self.advance_after_finish().await;
+                    let _ = self.advance_after_finish(None).await;
                 }
             }
             return;
@@ -483,25 +525,45 @@ impl PlaybackController {
                         && remaining_ms > 200
                         && self.peek_next_local_for_gapless().is_some()
                     {
-                        let should_xfade = {
-                            let mut handled = self.local_generation_handled.lock();
-                            if *handled < st.generation {
-                                *handled = st.generation;
-                                true
+                        // Acquire cmd_lock FIRST so concurrent seek/pause/repeat/queue edits
+                        // are fully visible before checking or advancing local_generation_handled.
+                        let _cmd = self.cmd_lock.lock().await;
+                        let live_st = self
+                            .local_backend
+                            .subscribe_state()
+                            .map(|rx| rx.borrow().clone())
+                            .unwrap_or_else(|| st.clone());
+                        let live_dur = self
+                            .snapshot_tx
+                            .borrow()
+                            .current_track
+                            .as_ref()
+                            .map_or(0, |t| t.duration_ms);
+                        let live_remaining = live_dur.saturating_sub(live_st.position_ms);
+                        let live_lead = u32::from(xfade_secs)
+                            .saturating_mul(1_000)
+                            .min(live_dur / 3);
+                        let live_repeat = *self.local_repeat.lock();
+                        let still_valid = live_st.generation == st.generation
+                            && live_st.status == LocalPlaybackStatus::Playing
+                            && matches!(self.snapshot_tx.borrow().target, PlaybackTarget::Local)
+                            && live_repeat != RepeatMode::Track
+                            && live_dur > 5_000
+                            && live_remaining <= live_lead
+                            && live_remaining > 200
+                            && *self.local_generation_handled.lock() < live_st.generation;
+                        if still_valid
+                            && let Some((next_tr, _, _)) = self.peek_next_local_for_gapless()
+                        {
+                            let next_cap = if next_tr.duration_ms > 0 {
+                                (next_tr.duration_ms / 3).max(200)
                             } else {
-                                false
-                            }
-                        };
-                        if should_xfade {
-                            let _cmd = self.cmd_lock.lock().await;
-                            let superseded = self
-                                .local_backend
-                                .subscribe_state()
-                                .is_some_and(|rx| rx.borrow().generation != st.generation);
-                            if !superseded
-                                && matches!(self.snapshot_tx.borrow().target, PlaybackTarget::Local)
-                            {
-                                self.advance_after_finish().await;
+                                live_lead
+                            };
+                            let eff_xfade_ms = live_remaining.min(live_lead).min(next_cap);
+                            if self.advance_after_finish(Some(eff_xfade_ms)).await {
+                                let mut handled = self.local_generation_handled.lock();
+                                *handled = (*handled).max(live_st.generation);
                             }
                         }
                     }

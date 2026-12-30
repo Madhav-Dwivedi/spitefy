@@ -342,6 +342,13 @@ impl PlaybackController {
         );
         let soloist_currently_active = self.soloist.status().is_active;
 
+        let mut bridge_changed = false;
+        let prev_uri_before = self
+            .snapshot_tx
+            .borrow()
+            .current_track
+            .as_ref()
+            .map(|t| t.uri.clone());
         match event {
             SoloistEvent::PlaybackState(snap) => {
                 if !snap.is_active && is_remote_target {
@@ -355,6 +362,16 @@ impl PlaybackController {
                     && prev_uri != Some(t.uri.as_str())
                 {
                     new_track = Some(t.clone());
+                    bridge_changed = true;
+                }
+                if let Some(ref t) = maybe_track
+                    && self.pending_local_list_bridge.lock().as_deref() == Some(t.uri.as_str())
+                {
+                    let next_bridge = self.pending_local_list_bridge.lock().take();
+                    if next_bridge.is_some() {
+                        *self.local_list_bridge.lock() = next_bridge;
+                        bridge_changed = true;
+                    }
                 }
                 if snap.is_active {
                     *self.explicit_remote_device.lock() = false;
@@ -380,6 +397,10 @@ impl PlaybackController {
                     cur.shuffle = snap.shuffle;
                     cur.repeat = snap.repeat;
                 });
+                if bridge_changed || prev_uri_before != maybe_track.as_ref().map(|t| t.uri.clone())
+                {
+                    self.rebuild_upcoming_queue();
+                }
             }
             SoloistEvent::TrackChanged { item } => {
                 if !soloist_currently_active && is_remote_target {
@@ -388,11 +409,16 @@ impl PlaybackController {
                 let existing_cur = self.snapshot_tx.borrow().current_track.clone();
                 let maybe_track = TrackRef::from_soloist_entity(item)
                     .map(|t| merge_track_metadata(t, existing_cur.as_ref()));
-                let prev_uri = existing_cur.as_ref().map(|t| t.uri.as_str());
+                // Always treat TrackChanged as a new play instance (even for consecutive identical URIs)
+                // so play history, scrobbles, AppEvent::TrackChanged, and handed_to_soloist reset properly.
+                new_track = maybe_track.clone();
                 if let Some(ref t) = maybe_track
-                    && prev_uri != Some(t.uri.as_str())
+                    && self.pending_local_list_bridge.lock().as_deref() == Some(t.uri.as_str())
                 {
-                    new_track = Some(t.clone());
+                    let next_bridge = self.pending_local_list_bridge.lock().take();
+                    if next_bridge.is_some() {
+                        *self.local_list_bridge.lock() = next_bridge;
+                    }
                 }
                 self.snapshot_tx.send_modify(|cur| {
                     cur.generation = cur.generation.wrapping_add(1);
@@ -631,16 +657,17 @@ impl PlaybackController {
         let mut soloist_active = soloist_status.is_active;
 
         // Split-brain detection: if Spotify Connect says a *different* device is actively
-        // playing while local Soloist also thinks it is active, yield Soloist immediately
-        // unless we literally just triggered local playback in the last 4 seconds.
-        if soloist_active && !is_soloist_dev && state.is_playing {
+        // playing OR is now the active Connect device (e.g. transferred from official Spotify
+        // while paused or mid-handoff) while local Soloist still thinks it is active, yield
+        // Soloist immediately unless we literally just triggered local playback in the last 4s.
+        if soloist_active && !is_soloist_dev && (state.is_playing || state.device.is_active) {
             let just_started_local = self
                 .last_local_play_at
                 .lock()
                 .is_some_and(|ts| ts.elapsed() < Duration::from_secs(4));
             if !just_started_local {
                 log::warn!(
-                    "Connect reports active playback on {}; yielding local Soloist to prevent split-brain",
+                    "Connect reports active device {}; yielding local Soloist to prevent split-brain",
                     state.device.name
                 );
                 let _ = self.soloist.send_command(SoloistCommand::Pause).await;
@@ -765,10 +792,11 @@ fn restarted(cur: &crate::PlaybackSnapshot, next_ms: u32) -> bool {
         .as_ref()
         .map_or(0, |track| track.duration_ms);
     let window = (duration / 3).min(12000);
+    let projected = cur.position.projected_clamped(true, duration);
     cur.status == PlaybackStatus::Playing
         && window > 0
         && next_ms < window
-        && cur.position.position_ms >= duration - window
+        && projected >= duration - window
 }
 
 fn extract_extended_connect_tail(base: &[TrackRef], connect_queue: &[TrackRef]) -> Vec<TrackRef> {

@@ -139,6 +139,23 @@ fn choose_route_prefers_active_soloist_and_activates_on_ready_play() {
         ),
         RouteTarget::Unavailable(_)
     ));
+
+    // After Soloist deactivates (target == None, preferred remote device known),
+    // non-takeover commands (like background queue/autoplay) must NOT reclaim Soloist.
+    assert_eq!(
+        choose_route(
+            &PlaybackTarget::None,
+            &ready_inactive,
+            true,
+            false,
+            Some("phone-1"),
+            false,
+            false,
+        ),
+        RouteTarget::RemoteConnect {
+            device_id: Some("phone-1".into())
+        }
+    );
 }
 
 #[test]

@@ -147,7 +147,14 @@ impl PlaybackController {
             self.virtual_queue.lock().play_next(track);
             return Err(err.into());
         }
-        self.extend_local_list_bridge(&track.uri);
+        if via_queue {
+            // Keep `local_list_bridge` on the currently playing track until Soloist switches.
+            if self.is_inside_local_list() {
+                *self.pending_local_list_bridge.lock() = Some(track.uri);
+            }
+        } else {
+            self.extend_local_list_bridge(&track.uri);
+        }
         Ok(())
     }
 

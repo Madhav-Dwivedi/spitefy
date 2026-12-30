@@ -485,26 +485,50 @@ impl Store {
         tx: &rusqlite::Transaction<'_>,
         rows: &[(String, String, Option<String>, i64, Option<u64>)],
     ) -> Result<(Vec<(String, i64)>, usize), StoreError> {
+        if rows.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let mut min_ts = i64::MAX;
+        let mut max_ts = i64::MIN;
+        for (_, _, _, ts, _) in rows {
+            min_ts = min_ts.min(*ts);
+            max_ts = max_ts.max(*ts);
+        }
+        // Load existing (uri, played_at) keys in the batch time span once to avoid N+1 SELECTs
+        // while keeping live `begin_listen` free to record same-second replays.
+        let mut existing: std::collections::HashSet<(String, i64)> =
+            std::collections::HashSet::with_capacity(rows.len());
+        {
+            let mut stmt = tx.prepare(
+                "SELECT uri, played_at FROM play_history WHERE played_at BETWEEN ?1 AND ?2",
+            )?;
+            let iter = stmt.query_map(params![min_ts, max_ts], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for pair in iter {
+                existing.insert(pair?);
+            }
+        }
         let mut newly_inserted = Vec::new();
         let mut duplicates = 0_usize;
         {
             let mut insert_stmt = tx.prepare(
-                "INSERT OR IGNORE INTO play_history (uri, track_json, context_uri, played_at, listened_ms)
+                "INSERT INTO play_history (uri, track_json, context_uri, played_at, listened_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
             for (uri, track_json, context_uri, played_at, listened_ms) in rows {
-                let changed = insert_stmt.execute(params![
+                if !existing.insert((uri.clone(), *played_at)) {
+                    duplicates += 1;
+                    continue;
+                }
+                insert_stmt.execute(params![
                     uri,
                     track_json,
                     context_uri,
                     played_at,
                     listened_ms.map(|ms| ms.min(i64::MAX as u64) as i64)
                 ])?;
-                if changed == 0 {
-                    duplicates += 1;
-                } else {
-                    newly_inserted.push((uri.clone(), *played_at));
-                }
+                newly_inserted.push((uri.clone(), *played_at));
             }
         }
         Ok((newly_inserted, duplicates))

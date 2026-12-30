@@ -61,6 +61,15 @@ pub fn is_valid_discord_client_id(raw: &str) -> bool {
     (17..=22).contains(&len) && trimmed.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn pad_discord_field(raw: &str, max_chars: usize) -> String {
+    let mut s = truncate_discord_field(raw, max_chars);
+    if s.chars().count() == 1 {
+        // Discord requires details/state/large_text to be at least 2 characters.
+        s.push('\u{00A0}');
+    }
+    s
+}
+
 pub fn build_set_activity_payload(
     snap: &PlaybackSnapshot,
     pid: u32,
@@ -76,12 +85,15 @@ pub fn build_set_activity_payload(
             act.insert("type".to_owned(), serde_json::json!(2));
             act.insert(
                 "details".to_owned(),
-                serde_json::json!(truncate_discord_field(&track.name, 128)),
+                serde_json::json!(pad_discord_field(&track.name, 128)),
             );
-            act.insert(
-                "state".to_owned(),
-                serde_json::json!(truncate_discord_field(&track.artist_line(), 128)),
-            );
+            let artist_line = track.artist_line();
+            if !artist_line.trim().is_empty() {
+                act.insert(
+                    "state".to_owned(),
+                    serde_json::json!(pad_discord_field(&artist_line, 128)),
+                );
+            }
 
             let mut assets = serde_json::Map::new();
             if track.cover_url.starts_with("https://") || track.cover_url.starts_with("http://") {
@@ -92,7 +104,7 @@ pub fn build_set_activity_payload(
             if !track.album_name.trim().is_empty() {
                 assets.insert(
                     "large_text".to_owned(),
-                    serde_json::json!(truncate_discord_field(&track.album_name, 128)),
+                    serde_json::json!(pad_discord_field(&track.album_name, 128)),
                 );
             }
             assets.insert("small_image".to_owned(), serde_json::json!("spitefy_logo"));
@@ -283,6 +295,15 @@ impl DiscordRpcManager {
                     self.set_status(DiscordRpcStatus::NotRunning);
                     continue;
                 }
+                // Drain Discord's JSON reply frame so the OS pipe/socket buffer never fills up
+                // and deadlocks future writes.
+                if let Err(err) = drain_reply_frame(stream).await {
+                    log::debug!("Discord IPC reply read error: {err}");
+                    pipe = None;
+                    connected_client_id.clear();
+                    self.set_status(DiscordRpcStatus::NotRunning);
+                    continue;
+                }
             }
 
             tokio::select! {
@@ -308,14 +329,40 @@ type IpcStream = tokio::net::UnixStream;
 
 async fn send_frame(stream: &mut IpcStream, opcode: u32, payload_json: &str) -> Result<(), String> {
     let frame = encode_ipc_frame(opcode, payload_json);
-    stream
-        .write_all(&frame)
+    tokio::time::timeout(Duration::from_secs(3), async {
+        stream
+            .write_all(&frame)
+            .await
+            .map_err(|e| format!("IPC write failed: {e}"))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| format!("IPC flush failed: {e}"))
+    })
+    .await
+    .map_err(|_| "IPC write timed out".to_owned())?
+}
+
+async fn drain_reply_frame(stream: &mut IpcStream) -> Result<(), String> {
+    let mut header = [0u8; 8];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut header))
         .await
-        .map_err(|e| format!("IPC write failed: {e}"))?;
-    stream
-        .flush()
+        .map_err(|_| "Discord IPC reply timed out".to_owned())?
+        .map_err(|e| format!("Discord IPC reply header read failed: {e}"))?;
+    let opcode = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    if len > 65_536 {
+        return Err("Discord IPC reply payload too large".to_owned());
+    }
+    let mut body = vec![0u8; len];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut body))
         .await
-        .map_err(|e| format!("IPC flush failed: {e}"))
+        .map_err(|_| "Discord IPC reply body timed out".to_owned())?
+        .map_err(|e| format!("Discord IPC reply body read failed: {e}"))?;
+    if opcode == 2 {
+        return Err("Discord IPC closed connection".to_owned());
+    }
+    Ok(())
 }
 
 async fn read_handshake_reply(stream: &mut IpcStream) -> Result<(), String> {
@@ -324,6 +371,7 @@ async fn read_handshake_reply(stream: &mut IpcStream) -> Result<(), String> {
         .await
         .map_err(|_| "Discord IPC handshake timed out".to_owned())?
         .map_err(|e| format!("Discord IPC handshake header read failed: {e}"))?;
+    let opcode = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
     let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
     if len > 65_536 {
         return Err("Discord IPC handshake payload too large".to_owned());
@@ -333,6 +381,14 @@ async fn read_handshake_reply(stream: &mut IpcStream) -> Result<(), String> {
         .await
         .map_err(|_| "Discord IPC handshake body timed out".to_owned())?
         .map_err(|e| format!("Discord IPC handshake body read failed: {e}"))?;
+    if opcode != 1 {
+        return Err(format!("Discord IPC handshake rejected (opcode {opcode})"));
+    }
+    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body)
+        && json.get("evt").and_then(|v| v.as_str()) == Some("ERROR")
+    {
+        return Err("Discord IPC handshake returned ERROR".to_owned());
+    }
     Ok(())
 }
 
@@ -344,8 +400,14 @@ async fn connect_discord_ipc(client_id: &str) -> Result<IpcStream, String> {
         let pipe_name = format!(r"\\.\pipe\discord-ipc-{idx}");
         if let Ok(mut client) = ClientOptions::new().open(&pipe_name) {
             let handshake = serde_json::json!({ "v": 1, "client_id": client_id }).to_string();
-            send_frame(&mut client, 0, &handshake).await?;
-            read_handshake_reply(&mut client).await?;
+            if let Err(err) = send_frame(&mut client, 0, &handshake).await {
+                log::debug!("Discord pipe {pipe_name} handshake send failed: {err}");
+                continue;
+            }
+            if let Err(err) = read_handshake_reply(&mut client).await {
+                log::debug!("Discord pipe {pipe_name} handshake failed: {err}");
+                continue;
+            }
             return Ok(client);
         }
     }
@@ -367,8 +429,11 @@ async fn connect_discord_ipc(client_id: &str) -> Result<IpcStream, String> {
             let path = format!("{dir}/discord-ipc-{idx}");
             if let Ok(mut client) = tokio::net::UnixStream::connect(&path).await {
                 let handshake = serde_json::json!({ "v": 1, "client_id": client_id }).to_string();
-                send_frame(&mut client, 0, &handshake).await?;
-                read_handshake_reply(&mut client).await?;
+                if send_frame(&mut client, 0, &handshake).await.is_err()
+                    || read_handshake_reply(&mut client).await.is_err()
+                {
+                    continue;
+                }
                 return Ok(client);
             }
         }

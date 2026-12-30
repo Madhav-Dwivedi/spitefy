@@ -73,8 +73,29 @@ pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImpor
         return Err(format!("path does not exist: {}", path.display()));
     }
     let mut summary = HistoryImportSummary::default();
-    let mut history_rows: Vec<(String, String, Option<String>, i64)> = Vec::new();
+    let mut history_rows: Vec<(String, String, Option<String>, i64, Option<u64>)> = Vec::new();
     let mut skip_events: HashMap<String, Vec<i64>> = HashMap::new();
+    const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    const FLUSH_THRESHOLD: usize = 5_000;
+
+    let flush_batch =
+        |rows: &mut Vec<(String, String, Option<String>, i64, Option<u64>)>,
+         skips: &mut HashMap<String, Vec<i64>>,
+         sum: &mut HistoryImportSummary|
+         -> Result<(), String> {
+            if rows.is_empty() && skips.is_empty() {
+                return Ok(());
+            }
+            let (ins, dup, sk) = store
+                .import_history_with_listened(rows, skips)
+                .map_err(|e| format!("SQLite history import failed: {e}"))?;
+            sum.imported_plays += ins;
+            sum.duplicates_skipped += dup;
+            sum.skips_recorded += sk;
+            rows.clear();
+            skips.clear();
+            Ok(())
+        };
 
     if path.is_dir() {
         let entries = std::fs::read_dir(path)
@@ -95,7 +116,7 @@ pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImpor
                 continue;
             }
             let meta_len = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
-            if meta_len > 64 * 1024 * 1024 {
+            if meta_len > MAX_FILE_BYTES {
                 return Err(format!(
                     "history file {} exceeds 64 MB limit",
                     file.display()
@@ -104,6 +125,9 @@ pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImpor
             let raw = std::fs::read_to_string(&file)
                 .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
             ingest_json_array(&raw, &mut summary, &mut history_rows, &mut skip_events);
+            if history_rows.len() >= FLUSH_THRESHOLD {
+                flush_batch(&mut history_rows, &mut skip_events, &mut summary)?;
+            }
         }
     } else if path
         .extension()
@@ -114,7 +138,6 @@ pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImpor
             .map_err(|e| format!("failed opening zip {}: {e}", path.display()))?;
         let mut archive = zip::ZipArchive::new(file)
             .map_err(|e| format!("invalid zip archive {}: {e}", path.display()))?;
-        const MAX_ZIP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
         const MAX_ZIP_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
         let mut total_extracted: u64 = 0;
         for idx in 0..archive.len() {
@@ -129,41 +152,46 @@ pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImpor
                 continue;
             }
             let mut raw = String::new();
-            let mut capped = entry.take(MAX_ZIP_ENTRY_BYTES + 1);
-            if capped.read_to_string(&mut raw).is_ok() {
-                if raw.len() as u64 > MAX_ZIP_ENTRY_BYTES {
-                    return Err(format!("zip entry '{name}' exceeds 64 MB safety limit"));
-                }
-                total_extracted = total_extracted.saturating_add(raw.len() as u64);
-                if total_extracted > MAX_ZIP_TOTAL_BYTES {
-                    return Err("zip archive exceeds 256 MB total decompressed limit".to_owned());
-                }
-                ingest_json_array(&raw, &mut summary, &mut history_rows, &mut skip_events);
+            let mut capped = entry.take(MAX_FILE_BYTES + 1);
+            capped
+                .read_to_string(&mut raw)
+                .map_err(|e| format!("failed reading zip entry '{name}': {e}"))?;
+            if raw.len() as u64 > MAX_FILE_BYTES {
+                return Err(format!("zip entry '{name}' exceeds 64 MB safety limit"));
+            }
+            total_extracted = total_extracted.saturating_add(raw.len() as u64);
+            if total_extracted > MAX_ZIP_TOTAL_BYTES {
+                return Err("zip archive exceeds 256 MB total decompressed limit".to_owned());
+            }
+            ingest_json_array(&raw, &mut summary, &mut history_rows, &mut skip_events);
+            if history_rows.len() >= FLUSH_THRESHOLD {
+                flush_batch(&mut history_rows, &mut skip_events, &mut summary)?;
             }
         }
     } else {
         let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if !is_video_history_filename(fname) {
+            let meta_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            if meta_len > MAX_FILE_BYTES {
+                return Err(format!(
+                    "history file {} exceeds 64 MB limit",
+                    path.display()
+                ));
+            }
             let raw = std::fs::read_to_string(path)
                 .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
             ingest_json_array(&raw, &mut summary, &mut history_rows, &mut skip_events);
         }
     }
 
-    (
-        summary.imported_plays,
-        summary.duplicates_skipped,
-        summary.skips_recorded,
-    ) = store
-        .import_history(&history_rows, &skip_events)
-        .map_err(|e| format!("SQLite history import failed: {e}"))?;
+    flush_batch(&mut history_rows, &mut skip_events, &mut summary)?;
     Ok(summary)
 }
 
 fn ingest_json_array(
     raw: &str,
     summary: &mut HistoryImportSummary,
-    history_rows: &mut Vec<(String, String, Option<String>, i64)>,
+    history_rows: &mut Vec<(String, String, Option<String>, i64, Option<u64>)>,
     skip_events: &mut HashMap<String, Vec<i64>>,
 ) {
     let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
@@ -250,18 +278,19 @@ fn ingest_json_array(
         );
         summary.latest_epoch = Some(summary.latest_epoch.map_or(played_at, |l| l.max(played_at)));
 
+        // Store ms_played in play_history.listened_ms rather than corrupting TrackRef.duration_ms.
         let track_ref = TrackRef {
             uri: uri.clone(),
             id,
             name: track_name.to_owned(),
             artists: vec![artist_name.to_owned()],
             album_name,
-            duration_ms: ms_played.min(u64::from(u32::MAX)) as u32,
+            duration_ms: 0,
             source: TrackSource::Spotify,
             ..TrackRef::default()
         };
         if let Ok(json) = serde_json::to_string(&track_ref) {
-            history_rows.push((uri, json, None, played_at));
+            history_rows.push((uri, json, None, played_at, Some(ms_played)));
         }
     }
 }

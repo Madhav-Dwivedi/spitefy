@@ -183,8 +183,15 @@ impl AppEngine {
             let engine = Arc::clone(self);
             let mut rx = self.auth.subscribe_status();
             handles.push(tokio::spawn(async move {
+                let mut last_user_id: Option<String> = rx.borrow().user_id.clone();
                 while rx.changed().await.is_ok() {
                     let status = rx.borrow().clone();
+                    if last_user_id != status.user_id
+                        && (last_user_id.is_some() || !status.connected)
+                    {
+                        engine.reset_account_session_state();
+                    }
+                    last_user_id = status.user_id.clone();
                     let _ = engine.events_tx.send(AppEvent::AuthUpdated(status));
                     engine.sync_state();
                 }

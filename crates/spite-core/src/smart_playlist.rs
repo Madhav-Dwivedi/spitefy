@@ -40,16 +40,16 @@ impl SmartRule {
         match self {
             Self::IsLocal { value } => matches!(track.source, TrackSource::Local(_)) == *value,
             Self::ArtistContains { needle } => {
-                let n = needle.trim().to_ascii_lowercase();
-                !n.is_empty() && track.artist_line().to_ascii_lowercase().contains(&n)
+                let n = needle.trim().to_lowercase();
+                !n.is_empty() && track.artist_line().to_lowercase().contains(&n)
             }
             Self::TitleContains { needle } => {
-                let n = needle.trim().to_ascii_lowercase();
-                !n.is_empty() && track.name.to_ascii_lowercase().contains(&n)
+                let n = needle.trim().to_lowercase();
+                !n.is_empty() && track.name.to_lowercase().contains(&n)
             }
             Self::AlbumContains { needle } => {
-                let n = needle.trim().to_ascii_lowercase();
-                !n.is_empty() && track.album_name.to_ascii_lowercase().contains(&n)
+                let n = needle.trim().to_lowercase();
+                !n.is_empty() && track.album_name.to_lowercase().contains(&n)
             }
             Self::MinDurationMs { ms } => track.duration_ms >= *ms,
             Self::MaxDurationMs { ms } => track.duration_ms > 0 && track.duration_ms <= *ms,
@@ -63,6 +63,9 @@ pub fn evaluate_smart_playlist(
     candidates: &[TrackRef],
     play_counts: &HashMap<String, u64>,
 ) -> Vec<TrackRef> {
+    if spec.limit == Some(0) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for tr in candidates {
@@ -153,7 +156,7 @@ fn normalize_key(s: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_ascii_lowercase()
+        .to_lowercase()
 }
 
 pub fn export_playlist_csv(tracks: &[TrackRef]) -> String {
@@ -171,15 +174,19 @@ pub fn export_playlist_csv(tracks: &[TrackRef]) -> String {
     out
 }
 
+fn sanitize_m3u_field(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ")
+}
+
 pub fn export_playlist_m3u8(name: &str, tracks: &[TrackRef]) -> String {
-    let mut out = format!("#EXTM3U\n#PLAYLIST:{name}\n");
+    let mut out = format!("#EXTM3U\n#PLAYLIST:{}\n", sanitize_m3u_field(name));
     for tr in tracks {
         let secs = tr.duration_ms / 1000;
         out.push_str(&format!(
             "#EXTINF:{secs},{} - {}\n{}\n",
-            tr.artist_line(),
-            tr.name,
-            tr.uri
+            sanitize_m3u_field(&tr.artist_line()),
+            sanitize_m3u_field(&tr.name),
+            sanitize_m3u_field(&tr.uri)
         ));
     }
     out

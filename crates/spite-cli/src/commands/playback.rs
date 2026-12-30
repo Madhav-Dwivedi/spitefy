@@ -106,10 +106,16 @@ async fn wait_for_soloist_ready(engine: &AppEngine) -> Result<(), String> {
                 return Err(format!("timed out waiting for Soloist ready (state={:?}, err={})", s.state, s.error));
             }
             ev = rx.recv() => {
-                if let Ok(sev) = ev
-                    && matches!(sev.event, SoloistEvent::AuthState { logged_in: true, .. } | SoloistEvent::PlaybackState(_))
-                {
-                    return Ok(());
+                match ev {
+                    Ok(sev)
+                        if matches!(sev.event, SoloistEvent::AuthState { logged_in: true, .. } | SoloistEvent::PlaybackState(_)) =>
+                    {
+                        return Ok(());
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return Err("Soloist event stream closed before becoming ready.".to_owned());
+                    }
+                    _ => {}
                 }
             }
         }

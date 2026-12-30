@@ -424,7 +424,22 @@ impl AppEngine {
         limit: u32,
         offset: u32,
     ) -> Result<Paging<PlaylistTrackItem>, AppError> {
-        Ok(self.api.playlist_items(playlist_id, limit, offset).await?)
+        let page = self.api.playlist_items(playlist_id, limit, offset).await?;
+        let track_jsons: Vec<String> = page
+            .items
+            .iter()
+            .filter_map(|item| item.track())
+            .filter_map(|t| serde_json::to_string(&TrackRef::from_api_track(t)).ok())
+            .collect();
+        if !track_jsons.is_empty() {
+            let _ = self.store.upsert_playlist_tracks_page(
+                playlist_id,
+                offset as usize,
+                &track_jsons,
+            );
+            self.playback.refresh_context_lookahead_from_store();
+        }
+        Ok(page)
     }
 
     pub async fn load_saved_tracks_page(
@@ -712,7 +727,10 @@ impl AppEngine {
         let following = propagate_critical_api_err(follow_res)?
             .and_then(|v| v.into_iter().next())
             .unwrap_or(false);
-        let lastfm_key = self.settings.lock().lastfm_api_key.clone();
+        let (lastfm_key, allow_explicit) = {
+            let s = self.settings.lock();
+            (s.lastfm_api_key.clone(), s.allow_explicit)
+        };
         let (top_tracks_raw, similar_raw) = tokio::join!(
             self.discovery.artist_top_tracks(&artist.name, 10),
             self.discovery
@@ -721,6 +739,7 @@ impl AppEngine {
         let top_tracks = top_tracks_raw
             .unwrap_or_default()
             .iter()
+            .filter(|t| allow_explicit || !t.explicit)
             .map(TrackRef::from_api_track)
             .collect();
         let similar_artists = similar_raw
@@ -757,11 +776,17 @@ impl AppEngine {
         slug: &str,
         force_refresh: bool,
     ) -> Result<crate::model::PersonalMix, AppError> {
-        let lastfm_key = self.settings.lock().lastfm_api_key.clone();
-        let mix = self
+        let (lastfm_key, allow_explicit) = {
+            let s = self.settings.lock();
+            (s.lastfm_api_key.clone(), s.allow_explicit)
+        };
+        let mut mix = self
             .discovery
             .load_genre_mix(slug, &lastfm_key, force_refresh)
             .await?;
+        if !allow_explicit {
+            mix.tracks.retain(|t| !t.explicit);
+        }
         Ok(crate::model::PersonalMix::from(&mix))
     }
 
@@ -1020,10 +1045,10 @@ pub(super) fn collect_recent_playlist_ids(
     let mut seen = HashSet::new();
     let mut push_ctx = |uri: &str| {
         if let Some(id) = uri.strip_prefix("spotify:playlist:")
-            && !id.trim().is_empty()
-            && seen.insert(id.to_owned())
+            && spite_api::is_valid_spotify_id(id.trim())
+            && seen.insert(id.trim().to_owned())
         {
-            ids.push(id.to_owned());
+            ids.push(id.trim().to_owned());
         }
     };
     if let Some(cursor) = recent_api {
@@ -1143,11 +1168,11 @@ mod tests {
             .record_play(
                 "spotify:track:local1",
                 "{}",
-                Some("spotify:playlist:pl_local"),
+                Some("spotify:playlist:plLocal"),
             )
             .unwrap();
         store
-            .record_play("spotify:track:local2", "{}", Some("spotify:playlist:pl_1"))
+            .record_play("spotify:track:local2", "{}", Some("spotify:playlist:pl1"))
             .unwrap();
         store
             .record_play(
@@ -1167,10 +1192,11 @@ mod tests {
         };
         let cursor = CursorPaging {
             items: vec![
-                item(Some("spotify:playlist:pl_1")),
-                item(Some("spotify:album:alb_1")),
-                item(Some("spotify:playlist:pl_2")),
-                item(Some("spotify:playlist:pl_1")),
+                item(Some("spotify:playlist:pl1")),
+                item(Some("spotify:album:alb1")),
+                item(Some("spotify:playlist:pl2")),
+                item(Some("spotify:playlist:pl1")),
+                item(Some("spotify:playlist:pl_bad")),
                 item(Some("spotify:playlist:   ")),
                 item(None),
             ],
@@ -1181,7 +1207,7 @@ mod tests {
         };
 
         let ids = collect_recent_playlist_ids(Some(&cursor), &store);
-        assert_eq!(ids, vec!["pl_1", "pl_2", "pl_local"]);
+        assert_eq!(ids, vec!["pl1", "pl2", "plLocal"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

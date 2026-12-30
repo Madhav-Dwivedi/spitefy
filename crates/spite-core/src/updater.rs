@@ -327,8 +327,8 @@ pub async fn download_and_stage_windows(
 
     let zip_path = stage_dir.join(&release.zip_filename);
 
-    // 1. Download zip archive with progress updates.
-    let resp = http
+    // 1. Download zip archive incrementally with progress updates and strict byte cap.
+    let mut resp = http
         .get(&release.zip_url)
         .header(
             "User-Agent",
@@ -354,22 +354,34 @@ pub async fn download_and_stage_windows(
         total,
     });
 
-    let bytes = resp
-        .bytes()
+    let mut tmp_file = tokio::fs::File::create(&zip_path)
         .await
-        .map_err(|e| format!("failed reading update archive body: {e}"))?;
-    let received = bytes.len() as u64;
-    if received > MAX_UPDATE_ARCHIVE_BYTES {
-        return Err("update archive exceeds maximum allowed size (200 MB)".to_owned());
+        .map_err(|e| format!("failed creating update archive file: {e}"))?;
+    let mut received: u64 = 0;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed reading update archive body: {e}"))?
+    {
+        received = received.saturating_add(chunk.len() as u64);
+        if received > MAX_UPDATE_ARCHIVE_BYTES {
+            drop(tmp_file);
+            let _ = tokio::fs::remove_file(&zip_path).await;
+            return Err("update archive exceeds maximum allowed size (200 MB)".to_owned());
+        }
+        tokio::io::AsyncWriteExt::write_all(&mut tmp_file, &chunk)
+            .await
+            .map_err(|e| format!("failed writing update archive: {e}"))?;
+        on_state(UpdateState::Downloading {
+            tag: release.tag.clone(),
+            received,
+            total: total.or(Some(received)),
+        });
     }
-    on_state(UpdateState::Downloading {
-        tag: release.tag.clone(),
-        received,
-        total: total.or(Some(received)),
-    });
-    tokio::fs::write(&zip_path, &bytes)
+    tokio::io::AsyncWriteExt::flush(&mut tmp_file)
         .await
-        .map_err(|e| format!("failed writing update archive: {e}"))?;
+        .map_err(|e| format!("failed flushing update archive: {e}"))?;
+    drop(tmp_file);
 
     // 2. Verify the SHA-256 checksum. Every release publishes one, so a missing file means the
     //    release is incomplete or was tampered with.
@@ -455,7 +467,7 @@ pub fn apply_zip_to_exe_dir(
     let mut extracted_cli: Option<PathBuf> = None;
 
     for idx in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(idx)
             .map_err(|e| format!("failed reading zip entry {idx}: {e}"))?;
         if entry.is_dir() {
@@ -469,8 +481,12 @@ pub fn apply_zip_to_exe_dir(
             let dest = stage_dir.join("spitefy.exe.new");
             let mut out = std::fs::File::create(&dest)
                 .map_err(|e| format!("failed creating staged binary: {e}"))?;
-            std::io::copy(&mut entry, &mut out)
+            let copied = std::io::copy(&mut entry.take(MAX_UPDATE_ARCHIVE_BYTES + 1), &mut out)
                 .map_err(|e| format!("failed extracting spitefy.exe: {e}"))?;
+            if copied > MAX_UPDATE_ARCHIVE_BYTES {
+                let _ = std::fs::remove_file(&dest);
+                return Err("extracted spitefy.exe exceeds maximum allowed size".to_owned());
+            }
             out.sync_all()
                 .map_err(|e| format!("failed syncing extracted binary: {e}"))?;
             extracted_main = Some(dest);
@@ -478,8 +494,12 @@ pub fn apply_zip_to_exe_dir(
             let dest = stage_dir.join("spite-cli.exe.new");
             let mut out = std::fs::File::create(&dest)
                 .map_err(|e| format!("failed creating staged CLI binary: {e}"))?;
-            std::io::copy(&mut entry, &mut out)
+            let copied = std::io::copy(&mut entry.take(MAX_UPDATE_ARCHIVE_BYTES + 1), &mut out)
                 .map_err(|e| format!("failed extracting spite-cli.exe: {e}"))?;
+            if copied > MAX_UPDATE_ARCHIVE_BYTES {
+                let _ = std::fs::remove_file(&dest);
+                return Err("extracted spite-cli.exe exceeds maximum allowed size".to_owned());
+            }
             out.sync_all()
                 .map_err(|e| format!("failed syncing extracted binary: {e}"))?;
             extracted_cli = Some(dest);

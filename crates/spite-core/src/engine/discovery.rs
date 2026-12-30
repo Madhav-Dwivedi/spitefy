@@ -175,7 +175,7 @@ impl AppEngine {
                 None => Vec::new(),
             };
 
-        let (lb_user, lastfm_key, recency_window) = {
+        let (lb_user, lastfm_key, recency_window, allow_explicit) = {
             let s = self.settings.lock();
             let lb = s.listenbrainz_username.trim().to_owned();
             let lfm = s.lastfm_api_key.trim().to_owned();
@@ -184,6 +184,7 @@ impl AppEngine {
                 (!lb.is_empty()).then_some(lb),
                 (!lfm.is_empty()).then_some(lfm),
                 rw,
+                s.allow_explicit,
             )
         };
 
@@ -198,7 +199,7 @@ impl AppEngine {
             recency_window,
         };
 
-        let raw = self
+        let mut raw = self
             .discovery
             .build_made_for_you_mixes(
                 &profile,
@@ -208,6 +209,11 @@ impl AppEngine {
                 force_refresh,
             )
             .await?;
+        if !allow_explicit {
+            for mix in &mut raw {
+                mix.tracks.retain(|t| !t.explicit);
+            }
+        }
         Ok(raw.iter().map(PersonalMix::from).collect())
     }
 
@@ -286,7 +292,7 @@ impl AppEngine {
         let mut mix = self
             .discovery
             .build_radio(RadioOptions {
-                seed,
+                seed: seed.clone(),
                 popularity,
                 limit,
                 exclude_uris: Vec::new(),
@@ -299,15 +305,18 @@ impl AppEngine {
         if reccobeats_enabled
             && (target_energy.is_some() || target_valence.is_some() || target_bpm.is_some())
         {
+            let preserve_seed = matches!(seed, RadioSeed::Track { .. });
             mix = self
                 .discovery
-                .enrich_radio_with_acoustic_dials(
+                .enrich_radio_with_acoustic_dials_filtered(
                     mix,
                     target_energy,
                     target_valence,
                     target_bpm,
                     popularity,
                     limit,
+                    &[],
+                    preserve_seed,
                 )
                 .await;
         }
@@ -351,10 +360,15 @@ impl AppEngine {
         identifier_or_mbid: &str,
         limit: usize,
     ) -> Result<ResolvedLbPlaylist, AppError> {
-        Ok(self
+        let allow_explicit = self.settings.lock().allow_explicit;
+        let mut resolved = self
             .discovery
             .resolve_listenbrainz_playlist(identifier_or_mbid, limit, 15)
-            .await?)
+            .await?;
+        if !allow_explicit {
+            resolved.tracks.retain(|t| !t.explicit);
+        }
+        Ok(resolved)
     }
 
     pub async fn load_home_discovery_mix(
@@ -431,14 +445,14 @@ impl AppEngine {
             return Ok(None);
         };
 
-        let (popularity, lastfm_key) = {
+        let (popularity, lastfm_key, allow_explicit) = {
             let s = self.settings.lock();
             let pop = DiscoveryPopularity::from_key(&s.discovery_popularity);
             let k = s.lastfm_api_key.trim();
-            (pop, (!k.is_empty()).then(|| k.to_owned()))
+            (pop, (!k.is_empty()).then(|| k.to_owned()), s.allow_explicit)
         };
 
-        let mix = if allow_network {
+        let mut mix = if allow_network {
             self.discovery
                 .build_radio(RadioOptions {
                     seed: RadioSeed::Artist { name: seed.clone() },
@@ -456,6 +470,9 @@ impl AppEngine {
                 .cached_home_mix(&seed, popularity, 12, lastfm_key)
                 .await?
         };
+        if !allow_explicit {
+            mix.tracks.retain(|t| !t.explicit);
+        }
 
         Ok(Some(HomeDiscoveryMix {
             seed_artist: seed,
@@ -473,6 +490,7 @@ impl AppEngine {
     pub fn block_track(&self, uri_or_id: &str, display_name: &str) -> Result<(), AppError> {
         self.store
             .add_blocklist_entry("track", uri_or_id, display_name)?;
+        let _ = self.store.invalidate_discovery_caches();
         self.refresh_stats_now();
         self.sync_state();
         Ok(())
@@ -481,6 +499,7 @@ impl AppEngine {
     pub fn block_artist(&self, artist_name: &str) -> Result<(), AppError> {
         self.store
             .add_blocklist_entry("artist", artist_name, artist_name)?;
+        let _ = self.store.invalidate_discovery_caches();
         self.refresh_stats_now();
         self.sync_state();
         Ok(())
@@ -488,6 +507,7 @@ impl AppEngine {
 
     pub fn unblock_entry(&self, kind: &str, target_key: &str) -> Result<(), AppError> {
         let _ = self.store.remove_blocklist_entry(kind, target_key)?;
+        let _ = self.store.invalidate_discovery_caches();
         self.refresh_stats_now();
         self.sync_state();
         Ok(())
@@ -495,6 +515,7 @@ impl AppEngine {
 
     pub fn clear_blocklist(&self) -> Result<(), AppError> {
         self.store.clear_blocklist()?;
+        let _ = self.store.invalidate_discovery_caches();
         self.refresh_stats_now();
         self.sync_state();
         Ok(())
@@ -576,7 +597,7 @@ impl AppEngine {
 }
 
 #[cfg(windows)]
-fn local_hour_and_utc_offset() -> (u8, i64) {
+pub(super) fn local_hour_and_utc_offset() -> (u8, i64) {
     #[repr(C)]
     struct SystemTimeWin {
         w_year: u16,
@@ -622,10 +643,18 @@ fn local_hour_and_utc_offset() -> (u8, i64) {
 }
 
 #[cfg(not(windows))]
-fn local_hour_and_utc_offset() -> (u8, i64) {
+pub(super) fn local_hour_and_utc_offset() -> (u8, i64) {
     let now_utc = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    (((now_utc.rem_euclid(86_400)) / 3600) as u8, 0)
+    // Use TZ / libc localtime offset on Unix where available; otherwise UTC.
+    let offset_secs = unix_utc_offset_secs(now_utc);
+    let local_ts = now_utc.saturating_add(offset_secs);
+    (((local_ts.rem_euclid(86_400)) / 3600) as u8, offset_secs)
+}
+
+#[cfg(not(windows))]
+fn unix_utc_offset_secs(_now_utc: i64) -> i64 {
+    0
 }

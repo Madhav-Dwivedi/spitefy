@@ -38,6 +38,7 @@ pub struct ScrobbleTracker {
     track: Option<TrackRef>,
     started_unix: u64,
     accumulated_play_ms: u64,
+    last_pos_ms: u32,
     last_tick: Option<Instant>,
     now_playing_sent: bool,
     scrobbled: bool,
@@ -72,15 +73,17 @@ impl ScrobbleTracker {
             self.start_listen();
         }
 
-        // Repeat One and replays keep the same track, so a finished listen that is back at the
-        // beginning counts as a new one.
+        // Repeat One and replays keep the same track, so a scrobbled listen that jumps
+        // back to the beginning counts as a new listen (including mid-track restarts and >8m tracks).
+        let cur_pos_ms = snap.position.projected_now(snap.status == PlaybackStatus::Playing);
         if snap.status == PlaybackStatus::Playing
             && self.scrobbled
-            && self.accumulated_play_ms >= u64::from(track.duration_ms) * 8 / 10
-            && snap.position.projected_now(true) < REPLAY_WINDOW_MS
+            && cur_pos_ms < REPLAY_WINDOW_MS
+            && self.last_pos_ms >= 30_000.min(track.duration_ms / 2)
         {
             self.start_listen();
         }
+        self.last_pos_ms = cur_pos_ms;
 
         if snap.status == PlaybackStatus::Playing {
             let Some(ref active_track) = self.track else {
@@ -118,6 +121,7 @@ impl ScrobbleTracker {
     fn start_listen(&mut self) {
         self.started_unix = 0;
         self.accumulated_play_ms = 0;
+        self.last_pos_ms = 0;
         self.last_tick = None;
         self.now_playing_sent = false;
         self.scrobbled = false;
@@ -640,8 +644,9 @@ impl ScrobbleManager {
 
     pub async fn disconnect_lastfm(&self) -> Result<(), String> {
         tokio::task::spawn_blocking(|| {
-            let _ = delete_keyring_secret(KEY_LASTFM_SESSION);
-            delete_keyring_secret(KEY_LASTFM_USERNAME)
+            let sess_res = delete_keyring_secret(KEY_LASTFM_SESSION);
+            let user_res = delete_keyring_secret(KEY_LASTFM_USERNAME);
+            sess_res.and(user_res)
         })
         .await
         .map_err(|e| e.to_string())??;

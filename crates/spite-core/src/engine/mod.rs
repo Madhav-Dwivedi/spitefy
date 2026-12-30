@@ -120,6 +120,8 @@ pub struct AppEngine {
     paths: AppPaths,
     store: Arc<Store>,
     settings: Mutex<AppSettings>,
+    settings_io_lock: Mutex<()>,
+    update_lock: AsyncMutex<()>,
     auth: Arc<SpotifyAuth>,
     api: Arc<SpotifyApiClient>,
     soloist: Arc<SoloistManager>,
@@ -153,6 +155,7 @@ impl AppEngine {
         let _ = store.purge_expired_cache();
 
         let settings = AppSettings::load_or_default(&paths.settings_path);
+        spite_lyrics::cache::migrate_offsets_if_needed(&paths.cache_dir, &paths.data_dir);
         let auth = SpotifyAuth::new_with_proxy(
             settings.spotify_client_id.clone(),
             &settings.proxy_mode,
@@ -172,14 +175,28 @@ impl AppEngine {
             &settings.proxy_url,
         )
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .unwrap_or_else(|e| {
+            log::error!("lyrics_http client build failed ({e}); failing closed");
+            let mut fc = reqwest::Client::builder();
+            if let Ok(p) = reqwest::Proxy::all("http://127.0.0.1:0") {
+                fc = fc.proxy(p);
+            }
+            fc.build().expect("fail-closed reqwest client")
+        });
 
         let mut soloist_cfg = SoloistConfig::new(paths.soloist_root.clone());
         soloist_cfg.cache_limit_mb = settings.soloist_cache_limit_mb;
         soloist_cfg.initial_volume = settings.volume;
+        soloist_cfg.proxy_mode = settings.proxy_mode.clone();
+        soloist_cfg.proxy_url = settings.proxy_url.clone();
         let soloist = SoloistManager::new(soloist_cfg);
 
-        let discovery = DiscoveryEngine::new(Arc::clone(&api), Arc::clone(&store));
+        let discovery = DiscoveryEngine::new_with_proxy(
+            Arc::clone(&api),
+            Arc::clone(&store),
+            &settings.proxy_mode,
+            &settings.proxy_url,
+        );
         let playback = PlaybackController::new(
             Arc::clone(&soloist),
             Arc::clone(&api),
@@ -248,6 +265,8 @@ impl AppEngine {
             paths,
             store,
             settings: Mutex::new(settings),
+            settings_io_lock: Mutex::new(()),
+            update_lock: AsyncMutex::new(()),
             auth,
             api,
             soloist,
@@ -318,16 +337,18 @@ impl AppEngine {
         &self,
         mutate: impl FnOnce(&mut AppSettings),
     ) -> Result<AppSettings, AppError> {
-        let updated = {
-            let mut settings = self.settings.lock();
-            let mut candidate = settings.clone();
-            mutate(&mut candidate);
-            candidate.save_atomic(&self.paths.settings_path)?;
-            *settings = candidate.clone();
-            candidate
+        // Serialize disk writes with settings_io_lock rather than holding self.settings
+        // across fsync/rename retries so concurrent readers (settings(), sync_state()) never stall.
+        let _io_guard = self.settings_io_lock.lock();
+        let candidate = {
+            let mut c = self.settings.lock().clone();
+            mutate(&mut c);
+            c
         };
+        candidate.save_atomic(&self.paths.settings_path)?;
+        *self.settings.lock() = candidate.clone();
         self.sync_state();
-        Ok(updated)
+        Ok(candidate)
     }
 
     /// Remembers the volume for the next launch. Called periodically rather than per change,
@@ -351,11 +372,15 @@ impl AppEngine {
     }
 
     pub async fn configure_client_id(&self, client_id: &str) -> Result<(), AppError> {
+        let prev_id = self.auth.status().client_id;
         let status = self
             .auth
             .configure_client_id(client_id)
             .await
             .map_err(AppError::Message)?;
+        if prev_id != status.client_id {
+            self.reset_account_session_state();
+        }
         self.save_settings(|s| s.spotify_client_id = status.client_id)?;
         Ok(())
     }
@@ -386,8 +411,16 @@ impl AppEngine {
 
     pub async fn disconnect_auth(&self) -> Result<(), AppError> {
         self.auth.disconnect().await.map_err(AppError::Message)?;
-        self.store.clear_account_cache()?;
+        self.reset_account_session_state();
         Ok(())
+    }
+
+    pub(super) fn reset_account_session_state(&self) {
+        self.api.reset_account_state();
+        let _ = self.store.clear_account_cache();
+        self.state_tx.send_modify(|s| {
+            s.devices.clear();
+        });
     }
 
     pub async fn dispatch(self: &Arc<Self>, command: AppCommand) {
@@ -698,7 +731,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_lyrics_offset_persists_override_in_cache_dir() {
+    async fn save_lyrics_offset_persists_override_in_data_dir() {
         let dir = std::env::temp_dir().join(format!("spite_core_lyrics_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let paths = AppPaths::in_dir(dir.clone());
@@ -706,7 +739,7 @@ mod tests {
 
         engine.save_lyrics_offset("spotify:track:abc", -350);
         assert_eq!(
-            spite_lyrics::cache::load_offset_override(&paths.cache_dir, "spotify:track:abc"),
+            spite_lyrics::cache::load_offset_override(&paths.data_dir, "spotify:track:abc"),
             Some(-350)
         );
 

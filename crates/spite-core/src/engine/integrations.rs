@@ -51,11 +51,20 @@ impl AppEngine {
     }
 
     pub async fn fetch_lyrics(&self, query: &TrackQuery) -> Result<Option<Lyrics>, String> {
-        spite_lyrics::providers::fetch_lyrics(&self.lyrics_http, &self.paths.cache_dir, query).await
+        let mut res =
+            spite_lyrics::providers::fetch_lyrics(&self.lyrics_http, &self.paths.cache_dir, query)
+                .await;
+        if let Ok(Some(ref mut lyr)) = res
+            && let Some(override_ms) =
+                spite_lyrics::cache::load_offset_override(&self.paths.data_dir, &query.track_key)
+        {
+            lyr.offset_ms = override_ms;
+        }
+        res
     }
 
     pub fn save_lyrics_offset(&self, track_key: &str, offset_ms: i32) {
-        spite_lyrics::cache::save_offset(&self.paths.cache_dir, track_key, offset_ms);
+        spite_lyrics::cache::save_offset(&self.paths.data_dir, track_key, offset_ms);
     }
 
     pub async fn start_soloist(&self) -> SoloistStatus {
@@ -242,13 +251,16 @@ impl AppEngine {
 
     pub fn clear_cover_cache(&self) -> Result<u64, AppError> {
         let mut freed = 0_u64;
-        for dir in [
-            self.paths.cache_dir.join("local_covers"),
-            self.paths.cache_dir.join("covers"),
-            self.paths.cache_dir.join("lyrics"),
-        ] {
+        // Preserve `local_covers` so cached `local_tracks` rows keep valid artwork paths
+        // until the next local scan, and preserve any legacy `offsets.json` in `lyrics/`.
+        for dir in [self.paths.cache_dir.join("covers")] {
             freed = freed.saturating_add(clear_dir_contents(&dir));
         }
+        let lyrics_dir = self.paths.cache_dir.join("lyrics");
+        let before = dir_size_bytes(&lyrics_dir);
+        spite_lyrics::cache::clear_cached_lyrics(&self.paths.cache_dir);
+        let after = dir_size_bytes(&lyrics_dir);
+        freed = freed.saturating_add(before.saturating_sub(after));
         Ok(freed)
     }
 
@@ -306,35 +318,112 @@ impl AppEngine {
             return Ok(Vec::new());
         }
         let cover_dir = self.paths.cache_dir.join("local_covers");
-        let metas = tokio::task::spawn_blocking(move || {
-            spite_audio::scan_directories(&dirs, Some(&cover_dir))
+        let store = Arc::clone(&self.store);
+        let tracks = tokio::task::spawn_blocking(move || -> Vec<TrackRef> {
+            let existing: std::collections::HashMap<String, spite_store::LocalTrackRow> = store
+                .load_local_tracks()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| (r.path.clone(), r))
+                .collect();
+
+            // Enumerate candidate audio files first so unchanged files skip lofty probing
+            // and SHA-256 cover hashing completely.
+            let mut found_paths: Vec<(std::path::PathBuf, i64, i64)> = Vec::new();
+            let mut seen_lower = std::collections::HashSet::new();
+            for dir in &dirs {
+                if !dir.is_dir() {
+                    continue;
+                }
+                let mut stack = vec![dir.clone()];
+                while let Some(cur) = stack.pop() {
+                    let Ok(entries) = std::fs::read_dir(&cur) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if ft.is_symlink() {
+                            continue;
+                        }
+                        let path = entry.path();
+                        if ft.is_dir() {
+                            stack.push(path);
+                        } else if ft.is_file()
+                            && path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| {
+                                    spite_audio::SUPPORTED_EXTENSIONS
+                                        .iter()
+                                        .any(|ext| e.eq_ignore_ascii_case(ext))
+                                })
+                        {
+                            let key = path.to_string_lossy().to_lowercase();
+                            if !seen_lower.insert(key) {
+                                continue;
+                            }
+                            let md = entry.metadata().ok();
+                            let mtime_secs = md
+                                .as_ref()
+                                .and_then(|x| x.modified().ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            let size_bytes = md.as_ref().map(|x| x.len() as i64).unwrap_or(0);
+                            found_paths.push((path, mtime_secs, size_bytes));
+                        }
+                    }
+                }
+            }
+            found_paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let mut out_tracks = Vec::with_capacity(found_paths.len());
+            let mut rows = Vec::with_capacity(found_paths.len());
+            let mut dirty = existing.len() != found_paths.len();
+
+            for (path, mtime_secs, size_bytes) in found_paths {
+                let path_str = path.to_string_lossy().to_string();
+                if let Some(cached) = existing.get(&path_str)
+                    && cached.mtime_secs == mtime_secs
+                    && cached.size_bytes == size_bytes
+                    && let Ok(tr) = serde_json::from_str::<TrackRef>(&cached.track_json)
+                {
+                    let cover_ok = tr.cover_url.is_empty()
+                        || !tr.cover_url.starts_with("local_art:")
+                        || std::path::Path::new(
+                            tr.cover_url.trim_start_matches("local_art:"),
+                        )
+                        .is_file();
+                    if cover_ok {
+                        out_tracks.push(tr);
+                        rows.push(cached.clone());
+                        continue;
+                    }
+                }
+                dirty = true;
+                if let Some(meta) = spite_audio::read_metadata(&path, Some(&cover_dir)) {
+                    let tr = TrackRef::from_local_meta(&meta);
+                    if let Ok(track_json) = serde_json::to_string(&tr) {
+                        rows.push(spite_store::LocalTrackRow {
+                            path: path_str,
+                            mtime_secs,
+                            size_bytes,
+                            track_json,
+                        });
+                    }
+                    out_tracks.push(tr);
+                }
+            }
+            if dirty {
+                let _ = store.replace_local_tracks(&rows);
+            }
+            out_tracks
         })
         .await
         .map_err(|e| AppError::Message(format!("local scan task failed: {e}")))?;
 
-        let tracks: Vec<TrackRef> = metas.iter().map(TrackRef::from_local_meta).collect();
-        let rows: Vec<spite_store::LocalTrackRow> = metas
-            .iter()
-            .zip(tracks.iter())
-            .filter_map(|(m, tr)| {
-                let md = std::fs::metadata(&m.path).ok();
-                let mtime_secs = md
-                    .as_ref()
-                    .and_then(|x| x.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                let size_bytes = md.as_ref().map(|x| x.len() as i64).unwrap_or(0);
-                let track_json = serde_json::to_string(tr).ok()?;
-                Some(spite_store::LocalTrackRow {
-                    path: m.path.to_string_lossy().to_string(),
-                    mtime_secs,
-                    size_bytes,
-                    track_json,
-                })
-            })
-            .collect();
-        let _ = self.store.replace_local_tracks(&rows);
         Ok(tracks)
     }
 
@@ -479,8 +568,9 @@ impl AppEngine {
         self.playback.checkpoint_listen(true);
         const PAGE: usize = 2048;
         let since = range.since_epoch();
+        let (_, utc_offset_secs) = super::discovery::local_hour_and_utc_offset();
         let mut before = (i64::MAX, i64::MAX);
-        let mut totals = crate::stats::StatsAccumulator::default();
+        let mut totals = crate::stats::StatsAccumulator::with_utc_offset(utc_offset_secs);
         loop {
             let rows = self.store.history_page_before(since, before, PAGE)?;
             totals.add(&rows);
@@ -614,6 +704,7 @@ impl AppEngine {
         release: &crate::updater::ReleaseInfo,
         on_state: impl FnMut(crate::updater::UpdateState),
     ) -> Result<std::path::PathBuf, AppError> {
+        let _guard = self.update_lock.lock().await;
         let current_exe = std::env::current_exe()
             .map_err(|e| AppError::Message(format!("cannot locate current executable: {e}")))?;
         let updates_dir = self.paths.data_dir.join("updates");

@@ -77,15 +77,24 @@ pub fn compute_listening_stats(records: &[HistoryRecord], top_limit: usize) -> L
 #[derive(Default)]
 pub(crate) struct StatsAccumulator {
     stats: ListeningStats,
+    utc_offset_secs: i64,
     track_counts: HashMap<String, (TrackRef, u64)>,
     artist_counts: HashMap<String, u64>,
-    album_counts: HashMap<String, u64>,
+    album_counts: HashMap<(String, String), (String, u64)>,
 }
 
 impl StatsAccumulator {
+    pub(crate) fn with_utc_offset(utc_offset_secs: i64) -> Self {
+        Self {
+            utc_offset_secs,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn add(&mut self, records: &[HistoryRecord]) {
         let Self {
             stats,
+            utc_offset_secs,
             track_counts,
             artist_counts,
             album_counts,
@@ -100,9 +109,10 @@ impl StatsAccumulator {
                 TrackSource::Local(_) => stats.local_plays += 1,
                 TrackSource::Spotify => stats.spotify_plays += 1,
             }
-            let hour = ((rec.played_at.rem_euclid(86_400)) / 3600) as usize;
+            let local_ts = rec.played_at.saturating_add(*utc_offset_secs);
+            let hour = ((local_ts.rem_euclid(86_400)) / 3600) as usize;
             // 1970-01-01 was Thursday (index 3 in Mon=0..Sun=6).
-            let weekday = ((rec.played_at.div_euclid(86_400) + 3).rem_euclid(7)) as usize;
+            let weekday = ((local_ts.div_euclid(86_400) + 3).rem_euclid(7)) as usize;
             if hour < 24 {
                 stats.hourly_counts[hour] = stats.hourly_counts[hour].saturating_add(1);
                 if weekday < 7 {
@@ -123,10 +133,22 @@ impl StatsAccumulator {
                     *artist_counts.entry(trimmed.to_owned()).or_insert(0) += 1;
                 }
             }
-            if !track.album_name.trim().is_empty() {
-                *album_counts
-                    .entry(track.album_name.trim().to_owned())
-                    .or_insert(0) += 1;
+            let album_name = track.album_name.trim();
+            if !album_name.is_empty() {
+                let primary_artist = track
+                    .artists
+                    .first()
+                    .map(|a| a.trim().to_lowercase())
+                    .unwrap_or_default();
+                let key = if !track.album_id.is_empty() {
+                    (track.album_id.clone(), String::new())
+                } else {
+                    (album_name.to_lowercase(), primary_artist)
+                };
+                album_counts
+                    .entry(key)
+                    .and_modify(|e| e.1 += 1)
+                    .or_insert_with(|| (album_name.to_owned(), 1));
             }
         }
     }
@@ -134,6 +156,7 @@ impl StatsAccumulator {
     pub(crate) fn finish(self, top_limit: usize) -> ListeningStats {
         let Self {
             mut stats,
+            utc_offset_secs: _,
             track_counts,
             artist_counts,
             album_counts,
@@ -151,7 +174,7 @@ impl StatsAccumulator {
         artists_vec.truncate(top_limit);
         stats.top_artists = artists_vec;
 
-        let mut albums_vec: Vec<(String, u64)> = album_counts.into_iter().collect();
+        let mut albums_vec: Vec<(String, u64)> = album_counts.into_values().collect();
         albums_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         albums_vec.truncate(top_limit);
         stats.top_albums = albums_vec;

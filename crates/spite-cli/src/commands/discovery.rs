@@ -19,18 +19,17 @@ pub async fn cmd_search(engine: &AppEngine, query: &str) -> Result<(), String> {
     Ok(())
 }
 
-
 pub async fn cmd_discover(engine: &AppEngine, args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err("usage: spite-cli discover <fresh|radar|mixes|radio <artist>>".to_owned());
     };
     match sub {
         "fresh" => {
-            let feed = engine
-                .load_discover(14)
-                .await
-                .map_err(|e| e.to_string())?;
-            println!("Personalized Spotify Fresh Releases ({}):", feed.fresh_releases.len());
+            let feed = engine.load_discover(14).await.map_err(|e| e.to_string())?;
+            println!(
+                "Personalized Spotify Fresh Releases ({}):",
+                feed.fresh_releases.len()
+            );
             for item in feed.fresh_releases {
                 let spotify = item
                     .spotify_album
@@ -100,7 +99,16 @@ pub async fn cmd_discover(engine: &AppEngine, args: &[String]) -> Result<(), Str
             }
             println!("\nResolved Tracks:");
             for t in &radio.tracks {
-                println!("  - {} — {} ({})", t.name, t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "), t.uri);
+                println!(
+                    "  - {} — {} ({})",
+                    t.name,
+                    t.artists
+                        .iter()
+                        .map(|a| a.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    t.uri
+                );
             }
             Ok(())
         }
@@ -115,7 +123,8 @@ pub async fn cmd_radio(engine: &AppEngine, args: &[String]) -> Result<(), String
                 .to_owned(),
         );
     };
-    let mut popularity = DiscoveryPopularity::from_key(&engine.state().settings.discovery_popularity);
+    let mut popularity =
+        DiscoveryPopularity::from_key(&engine.state().settings.discovery_popularity);
     let mut flow_mode = FlowMode::Default;
     let mut rest: Vec<String> = Vec::new();
     let mut artist_flag: Option<String> = None;
@@ -154,7 +163,10 @@ pub async fn cmd_radio(engine: &AppEngine, args: &[String]) -> Result<(), String
         "artist" => {
             let name = rest.join(" ").trim().to_owned();
             if name.is_empty() {
-                return Err("usage: spite-cli radio artist <name> [--popularity mainstream|balanced|deep]".to_owned());
+                return Err(
+                    "usage: spite-cli radio artist <name> [--popularity mainstream|balanced|deep]"
+                        .to_owned(),
+                );
             }
             RadioSeed::Artist { name }
         }
@@ -230,10 +242,7 @@ pub fn cmd_blocklist(engine: &AppEngine, args: &[String]) -> Result<(), String> 
             } else {
                 println!("Discovery Blocklist ({}):", entries.len());
                 for e in entries {
-                    println!(
-                        "  - [{}] {} (key={})",
-                        e.kind, e.display_name, e.target_key
-                    );
+                    println!("  - [{}] {} (key={})", e.kind, e.display_name, e.target_key);
                 }
             }
             Ok(())
@@ -243,7 +252,9 @@ pub fn cmd_blocklist(engine: &AppEngine, args: &[String]) -> Result<(), String> 
                 .get(1)
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "usage: spite-cli blocklist add-track <uri_or_id> [display_name]".to_owned())?;
+                .ok_or_else(|| {
+                    "usage: spite-cli blocklist add-track <uri_or_id> [display_name]".to_owned()
+                })?;
             let display = if args.len() > 2 {
                 args[2..].join(" ")
             } else {
@@ -265,13 +276,14 @@ pub fn cmd_blocklist(engine: &AppEngine, args: &[String]) -> Result<(), String> 
             Ok(())
         }
         "remove" => {
-            let kind = args
-                .get(1)
-                .map(|s| s.as_str())
-                .ok_or_else(|| "usage: spite-cli blocklist remove <track|artist> <target_key>".to_owned())?;
+            let kind = args.get(1).map(|s| s.as_str()).ok_or_else(|| {
+                "usage: spite-cli blocklist remove <track|artist> <target_key>".to_owned()
+            })?;
             let key = args[2..].join(" ").trim().to_owned();
             if key.is_empty() {
-                return Err("usage: spite-cli blocklist remove <track|artist> <target_key>".to_owned());
+                return Err(
+                    "usage: spite-cli blocklist remove <track|artist> <target_key>".to_owned(),
+                );
             }
             engine
                 .unblock_entry(kind, &key)

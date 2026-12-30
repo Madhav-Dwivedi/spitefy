@@ -150,7 +150,10 @@ impl JamCoordinator {
             } else {
                 soloist.device_name.clone()
             }
-        } else if let PlaybackTarget::RemoteConnect { ref device_name, .. } = playback.target {
+        } else if let PlaybackTarget::RemoteConnect {
+            ref device_name, ..
+        } = playback.target
+        {
             if !device_name.trim().is_empty() {
                 device_name.clone()
             } else {
@@ -222,10 +225,14 @@ impl JamCoordinator {
 pub fn validate_jam_invite_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("Paste a Spotify Jam link (https://spotify.link/... or https://open.spotify.com/...).".to_owned());
+        return Err(
+            "Paste a Spotify Jam link (https://spotify.link/... or https://open.spotify.com/...)."
+                .to_owned(),
+        );
     }
-    let parsed = url::Url::parse(trimmed)
-        .map_err(|_| "Invalid URL. Expected https://spotify.link/... or https://open.spotify.com/...".to_owned())?;
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        "Invalid URL. Expected https://spotify.link/... or https://open.spotify.com/...".to_owned()
+    })?;
     if parsed.scheme() != "https" {
         return Err("Spotify Jam invite links must use https://.".to_owned());
     }
@@ -369,8 +376,15 @@ mod tests {
             &["spotify:track:auto1".to_owned()],
         );
 
-        let snap = jam.snapshot(&PlaybackSnapshot::default(), &soloist(true), &ConnectSessionMeta::default());
-        assert_eq!(snap.external_queued_uris, vec!["spotify:track:guest1".to_owned()]);
+        let snap = jam.snapshot(
+            &PlaybackSnapshot::default(),
+            &soloist(true),
+            &ConnectSessionMeta::default(),
+        );
+        assert_eq!(
+            snap.external_queued_uris,
+            vec!["spotify:track:guest1".to_owned()]
+        );
         assert_eq!(snap.local_queued_count, 1);
 
         // When guest1 starts playing, it is pruned from external_queued_uris
@@ -380,7 +394,11 @@ mod tests {
             &["spotify:track:local1".to_owned()],
             &[],
         );
-        let snap2 = jam.snapshot(&PlaybackSnapshot::default(), &soloist(true), &ConnectSessionMeta::default());
+        let snap2 = jam.snapshot(
+            &PlaybackSnapshot::default(),
+            &soloist(true),
+            &ConnectSessionMeta::default(),
+        );
         assert!(snap2.external_queued_uris.is_empty());
     }
 

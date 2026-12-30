@@ -33,14 +33,19 @@ pub async fn cmd_playlist(engine: &AppEngine, args: &[String]) -> Result<(), Str
     for (idx, item) in items.iter().take(15).enumerate() {
         if let Some(t) = item.track() {
             let artists: Vec<&str> = t.artists.iter().map(|a| a.name.as_str()).collect();
-            println!("  {:>2}. {} — {} ({})", idx + 1, t.name, artists.join(", "), t.uri);
+            println!(
+                "  {:>2}. {} — {} ({})",
+                idx + 1,
+                t.name,
+                artists.join(", "),
+                t.uri
+            );
         } else {
             println!("  {:>2}. <unavailable or non-track item>", idx + 1);
         }
     }
     Ok(())
 }
-
 
 pub async fn cmd_local(engine: &AppEngine, args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("scan");
@@ -73,10 +78,11 @@ pub async fn cmd_local(engine: &AppEngine, args: &[String]) -> Result<(), String
             }
             Ok(())
         }
-        other => Err(format!("unknown local subcommand '{other}' (expected scan [dir])")),
+        other => Err(format!(
+            "unknown local subcommand '{other}' (expected scan [dir])"
+        )),
     }
 }
-
 
 pub fn parse_lyrics_fetch_args(args: &[String]) -> Result<spite_core::TrackQuery, String> {
     let mut title_parts = Vec::new();
@@ -106,10 +112,9 @@ pub fn parse_lyrics_fetch_args(args: &[String]) -> Result<spite_core::TrackQuery
                 let raw = args
                     .get(i + 1)
                     .ok_or_else(|| "missing value for --duration-ms".to_owned())?;
-                duration_ms = raw
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|_| format!("invalid --duration-ms value '{raw}' (expected unsigned integer)"))?;
+                duration_ms = raw.trim().parse::<u32>().map_err(|_| {
+                    format!("invalid --duration-ms value '{raw}' (expected unsigned integer)")
+                })?;
                 i += 2;
             }
             "--key" => {
@@ -207,7 +212,6 @@ pub async fn cmd_lyrics(engine: &AppEngine, args: &[String]) -> Result<(), Strin
     }
 }
 
-
 pub fn cmd_stats(engine: &AppEngine, args: &[String]) -> Result<(), String> {
     let range = args
         .first()
@@ -229,7 +233,13 @@ pub fn cmd_stats(engine: &AppEngine, args: &[String]) -> Result<(), String> {
     if !stats.top_tracks.is_empty() {
         println!("\nTop Tracks:");
         for (i, (tr, cnt)) in stats.top_tracks.iter().take(5).enumerate() {
-            println!("  {}. {} — {} ({} plays)", i + 1, tr.name, tr.artist_line(), cnt);
+            println!(
+                "  {}. {} — {} ({} plays)",
+                i + 1,
+                tr.name,
+                tr.artist_line(),
+                cnt
+            );
         }
     }
     if !stats.top_artists.is_empty() {
@@ -240,7 +250,6 @@ pub fn cmd_stats(engine: &AppEngine, args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
-
 
 pub fn cmd_history(engine: &AppEngine, args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("");

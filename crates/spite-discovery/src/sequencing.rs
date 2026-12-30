@@ -153,13 +153,13 @@ fn track_energy(track: &Track, features: &HashMap<String, AudioFeaturesRow>) -> 
 }
 
 fn track_bpm(track: &Track, features: &HashMap<String, AudioFeaturesRow>) -> f32 {
-    features
-        .get(&track.id)
-        .and_then(|f| f.bpm)
-        .unwrap_or(120.0)
+    features.get(&track.id).and_then(|f| f.bpm).unwrap_or(120.0)
 }
 
-fn track_camelot(track: &Track, features: &HashMap<String, AudioFeaturesRow>) -> Option<(u8, char)> {
+fn track_camelot(
+    track: &Track,
+    features: &HashMap<String, AudioFeaturesRow>,
+) -> Option<(u8, char)> {
     let row = features.get(&track.id)?;
     spotify_key_to_camelot(row.key_pc?, row.mode?)
 }
@@ -340,7 +340,10 @@ mod tests {
     fn camelot_mapping_and_wheel_distance_work() {
         assert_eq!(spotify_key_to_camelot(0, 1), Some((8, 'B'))); // C major = 8B
         assert_eq!(spotify_key_to_camelot(9, 0), Some((8, 'A'))); // A minor = 8A
-        assert_eq!(format_camelot_label(Some(9), Some(0)).as_deref(), Some("8A"));
+        assert_eq!(
+            format_camelot_label(Some(9), Some(0)).as_deref(),
+            Some("8A")
+        );
         assert_eq!(camelot_distance(Some((8, 'B')), Some((8, 'B'))), 0);
         assert_eq!(camelot_distance(Some((8, 'B')), Some((8, 'A'))), 1);
         assert_eq!(camelot_distance(Some((12, 'A')), Some((1, 'A'))), 1);

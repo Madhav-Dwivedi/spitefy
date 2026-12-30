@@ -124,7 +124,9 @@ pub fn draw(
             widgets::section_heading(ui, "Followed-Artist Release Radar", None);
             ui.add_space(8.0);
             widgets::row_centered(ui, 24.0, |ui| {
-                let r = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover()).0;
+                let r = ui
+                    .allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover())
+                    .0;
                 widgets::paint_loader(ui, r.center(), 7.0, accent);
                 ui.label(fonts::rich_regular(
                     "Loading release radar…",
@@ -198,7 +200,8 @@ pub fn draw(
             );
             ui.add_space(4.0);
             for days in [7_u16, 14, 30] {
-                if widgets::chip(ui, &format!("{days}d"), state.fresh_days == days, accent).clicked()
+                if widgets::chip(ui, &format!("{days}d"), state.fresh_days == days, accent)
+                    .clicked()
                 {
                     state.fresh_days = days;
                     state.loading_discover = true;
@@ -249,11 +252,7 @@ pub fn draw(
                             );
                             ui.add_space(10.0);
                             ui.vertical(|ui| {
-                                ui.label(fonts::rich_semibold(
-                                    &alb.name,
-                                    14.0,
-                                    theme::text(),
-                                ));
+                                ui.label(fonts::rich_semibold(&alb.name, 14.0, theme::text()));
                                 ui.label(fonts::rich_regular(
                                     format!(
                                         "{} · {}",
@@ -399,7 +398,9 @@ fn draw_radio_studio(
 
                 if state.loading_radio {
                     ui.add_space(4.0);
-                    let r = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover()).0;
+                    let r = ui
+                        .allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover())
+                        .0;
                     widgets::paint_loader(ui, r.center(), 7.0, accent);
                     ui.label(fonts::rich_regular(
                         "Resolving radio tracks…",
@@ -480,11 +481,7 @@ fn draw_radio_studio(
 
                 widgets::row_wrapped_centered(ui, 34.0, |ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                    ui.label(fonts::rich_semibold(
-                        mix.seed.label(),
-                        14.5,
-                        theme::text(),
-                    ));
+                    ui.label(fonts::rich_semibold(mix.seed.label(), 14.5, theme::text()));
                     theme::status_pill(ui, mix.source.label(), accent);
                     if mix.flow_mode != FlowMode::Default {
                         theme::status_pill(ui, mix.flow_mode.label(), accent);
@@ -505,11 +502,7 @@ fn draw_radio_studio(
                         }
                     }
                     if mix.quota_limited {
-                        theme::status_pill(
-                            ui,
-                            "Quota Limited",
-                            Color32::from_rgb(240, 185, 65),
-                        );
+                        theme::status_pill(ui, "Quota Limited", Color32::from_rgb(240, 185, 65));
                     }
                     if !uris.is_empty() {
                         if widgets::primary_btn(ui, "Play Mix", accent).clicked() {
@@ -633,7 +626,9 @@ fn draw_created_for_you(
     if state.lb_playlist_loading {
         ui.add_space(10.0);
         widgets::row_centered(ui, 24.0, |ui| {
-            let r = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover()).0;
+            let r = ui
+                .allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover())
+                .0;
             widgets::paint_loader(ui, r.center(), 7.0, accent);
             ui.label(fonts::rich_regular(
                 "Resolving ListenBrainz playlist tracks…",
@@ -669,13 +664,10 @@ fn draw_created_for_you(
                         accent,
                     );
                     if resolved.quota_limited {
-                        theme::status_pill(
-                            ui,
-                            "Quota Limited",
-                            Color32::from_rgb(240, 185, 65),
-                        );
+                        theme::status_pill(ui, "Quota Limited", Color32::from_rgb(240, 185, 65));
                     }
-                    if !uris.is_empty() && widgets::primary_btn(ui, "Play Playlist", accent).clicked()
+                    if !uris.is_empty()
+                        && widgets::primary_btn(ui, "Play Playlist", accent).clicked()
                     {
                         reqs.push(UiRequest::PlayTrackList {
                             uris: uris.clone(),

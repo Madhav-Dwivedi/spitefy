@@ -103,7 +103,6 @@ impl Store {
         Ok(rows)
     }
 
-
     // -----------------------------------------------------------------------
     // API Cache
     // -----------------------------------------------------------------------
@@ -219,12 +218,15 @@ impl Store {
         Ok(removed_api + removed_disc + removed_rel + removed_sim + removed_feat + removed_pl)
     }
 
-
     // -----------------------------------------------------------------------
     // Artist Releases (Followed-Artist Release Radar Cache)
     // -----------------------------------------------------------------------
 
-    pub fn artist_releases_stale(&self, artist_id: &str, ttl_secs: i64) -> Result<bool, StoreError> {
+    pub fn artist_releases_stale(
+        &self,
+        artist_id: &str,
+        ttl_secs: i64,
+    ) -> Result<bool, StoreError> {
         let guard = self.conn.lock();
         let last_fetched: Option<i64> = guard
             .query_row(
@@ -265,7 +267,10 @@ impl Store {
         Ok(())
     }
 
-    pub fn latest_artist_releases(&self, limit: usize) -> Result<Vec<ArtistReleaseRow>, StoreError> {
+    pub fn latest_artist_releases(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ArtistReleaseRow>, StoreError> {
         let guard = self.conn.lock();
         let mut stmt = guard.prepare(
             "SELECT artist_id, album_id, release_date, album_json, fetched_at
@@ -343,9 +348,7 @@ impl Store {
 
     pub fn cached_playlist_tracks_sample(&self, limit: usize) -> Result<Vec<String>, StoreError> {
         let guard = self.conn.lock();
-        let mut stmt = guard.prepare(
-            "SELECT DISTINCT track_json FROM playlist_tracks LIMIT ?1",
-        )?;
+        let mut stmt = guard.prepare("SELECT DISTINCT track_json FROM playlist_tracks LIMIT ?1")?;
         let rows = stmt
             .query_map(params![limit.max(1) as i64], |r| r.get(0))?
             .collect::<Result<Vec<String>, _>>()?;
@@ -380,11 +383,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn remove_blocklist_entry(
-        &self,
-        kind: &str,
-        target_key: &str,
-    ) -> Result<bool, StoreError> {
+    pub fn remove_blocklist_entry(&self, kind: &str, target_key: &str) -> Result<bool, StoreError> {
         let Some((norm_kind, norm_key)) = normalize_blocklist_key(kind, target_key) else {
             return Ok(false);
         };
@@ -421,7 +420,6 @@ impl Store {
         let removed = guard.execute("DELETE FROM discovery_blocklist", [])?;
         Ok(removed)
     }
-
 }
 
 fn normalize_blocklist_key(kind: &str, target_key: &str) -> Option<(&'static str, String)> {

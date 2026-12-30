@@ -315,7 +315,8 @@ impl<S: Source<Item = f32>> DspSource<S> {
     fn refresh_if_needed(&mut self) {
         let cur_channels = self.inner.channels().get().max(1) as usize;
         let cur_rate = self.inner.sample_rate().get().max(8000) as f32;
-        let format_changed = cur_channels != self.channels || (cur_rate - self.sample_rate).abs() > 1.0;
+        let format_changed =
+            cur_channels != self.channels || (cur_rate - self.sample_rate).abs() > 1.0;
         if format_changed {
             self.channels = cur_channels;
             self.sample_rate = cur_rate;
@@ -346,7 +347,11 @@ fn compute_gain(track_gain_db: f32, cfg: &EqConfig) -> f32 {
     if cfg.enabled {
         db += cfg.preamp_db;
     }
-    if db.abs() < 0.01 { 1.0 } else { db_to_linear(db) }
+    if db.abs() < 0.01 {
+        1.0
+    } else {
+        db_to_linear(db)
+    }
 }
 
 fn compute_coeffs(sample_rate: f32, cfg: &EqConfig) -> [BiquadCoeffs; 10] {
@@ -443,7 +448,11 @@ mod tests {
     #[test]
     fn flat_eq_passes_samples_unchanged() {
         let samples: Vec<f32> = vec![0.1, -0.25, 0.5, -0.4, 0.99, -1.0];
-        let buf = SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(44_100).unwrap(), samples.clone());
+        let buf = SamplesBuffer::new(
+            NonZero::new(2).unwrap(),
+            NonZero::new(44_100).unwrap(),
+            samples.clone(),
+        );
         let params = Arc::new(SharedDspParams::new(EqConfig::flat()));
         let out: Vec<f32> = DspSource::new(buf, params, 6.0).collect();
         for (a, b) in samples.iter().zip(out.iter()) {
@@ -454,7 +463,11 @@ mod tests {
     #[test]
     fn replaygain_and_soft_limiter_bound_output() {
         let samples = vec![0.8_f32; 64];
-        let buf = SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(44_100).unwrap(), samples);
+        let buf = SamplesBuffer::new(
+            NonZero::new(1).unwrap(),
+            NonZero::new(44_100).unwrap(),
+            samples,
+        );
         let mut cfg = EqConfig::flat();
         cfg.replaygain_enabled = true;
         let params = Arc::new(SharedDspParams::new(cfg));

@@ -25,10 +25,7 @@ const LASTFM_API_URL: &str = "https://ws.audioscrobbler.com/2.0/";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScrobbleAction {
     NowPlaying(TrackRef),
-    Scrobble {
-        track: TrackRef,
-        started_unix: u64,
-    },
+    Scrobble { track: TrackRef, started_unix: u64 },
 }
 
 /// A finished track this close to its start is being played again.
@@ -97,8 +94,9 @@ impl ScrobbleTracker {
             }
             if let Some(prev) = self.last_tick {
                 let delta = now.saturating_duration_since(prev).min(MAX_TICK_GAP);
-                self.accumulated_play_ms =
-                    self.accumulated_play_ms.saturating_add(delta.as_millis() as u64);
+                self.accumulated_play_ms = self
+                    .accumulated_play_ms
+                    .saturating_add(delta.as_millis() as u64);
             }
             self.last_tick = Some(now);
 
@@ -149,8 +147,8 @@ fn track_session_key(track: &TrackRef) -> Option<String> {
 pub fn md5_hex(input: &[u8]) -> String {
     const S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
-        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6,
-        10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     const K: [u32; 64] = [
         0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
@@ -179,7 +177,7 @@ pub fn md5_hex(input: &[u8]) -> String {
     let mut c0: u32 = 0x98ba_dcfe;
     let mut d0: u32 = 0x1032_5476;
 
-    for chunk in data.chunks_exact(64) {
+    for chunk in data.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for (i, word) in m.iter_mut().enumerate() {
             let base = i * 4;
@@ -252,7 +250,10 @@ pub fn build_listenbrainz_payload(
     let mut additional_info = serde_json::Map::new();
     additional_info.insert("media_player".to_owned(), serde_json::json!("spitefy"));
     if track.duration_ms > 0 {
-        additional_info.insert("duration_ms".to_owned(), serde_json::json!(track.duration_ms));
+        additional_info.insert(
+            "duration_ms".to_owned(),
+            serde_json::json!(track.duration_ms),
+        );
     }
     if let Some(id) = track.uri.strip_prefix("spotify:track:") {
         additional_info.insert(
@@ -268,7 +269,10 @@ pub fn build_listenbrainz_payload(
     );
     meta.insert("track_name".to_owned(), serde_json::json!(track.name));
     if !track.album_name.trim().is_empty() {
-        meta.insert("release_name".to_owned(), serde_json::json!(track.album_name));
+        meta.insert(
+            "release_name".to_owned(),
+            serde_json::json!(track.album_name),
+        );
     }
     meta.insert(
         "additional_info".to_owned(),
@@ -549,7 +553,9 @@ impl ScrobbleManager {
             .lock()
             .as_ref()
             .map(|(tok, _)| tok.clone())
-            .ok_or_else(|| "No pending Last.fm authorization token. Click Authorize first.".to_owned())?;
+            .ok_or_else(|| {
+                "No pending Last.fm authorization token. Click Authorize first.".to_owned()
+            })?;
         let api_key = self.config.lock().lastfm_api_key.clone();
         let api_secret = self
             .secrets
@@ -655,7 +661,10 @@ impl ScrobbleManager {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let actions = self.tracker.lock().on_snapshot(snap, Instant::now(), now_unix);
+        let actions = self
+            .tracker
+            .lock()
+            .on_snapshot(snap, Instant::now(), now_unix);
         if actions.is_empty() {
             return;
         }
@@ -803,8 +812,11 @@ impl ScrobbleManager {
                 Ok(()) => {
                     let mut total = self.total_scrobbled.lock();
                     *total = total.saturating_add(1);
-                    *self.last_scrobbled_track.lock() =
-                        Some(format!("{} — {}", item.track.artist_line(), item.track.name));
+                    *self.last_scrobbled_track.lock() = Some(format!(
+                        "{} — {}",
+                        item.track.artist_line(),
+                        item.track.name
+                    ));
                     *self.last_error.lock() = None;
                 }
                 Err(err) => {
@@ -1077,7 +1089,8 @@ mod tests {
         ];
         // Expected canonical string:
         // "api_keyk123artistLinkin Parkmethodtrack.scrobbletrackNumbmy_secret"
-        let expected = md5_hex(b"api_keyk123artistLinkin Parkmethodtrack.scrobbletrackNumbmy_secret");
+        let expected =
+            md5_hex(b"api_keyk123artistLinkin Parkmethodtrack.scrobbletrackNumbmy_secret");
         assert_eq!(lastfm_api_sig(&params, "my_secret"), expected);
     }
 
@@ -1088,12 +1101,20 @@ mod tests {
 
         // Short track (<30s) is never now-playing or scrobbled.
         let short = sample_track("spotify:track:short", "Interlude", 25_000);
-        let actions = tracker.on_snapshot(&playing_snap(Some(short), PlaybackStatus::Playing), t0, 1000);
+        let actions = tracker.on_snapshot(
+            &playing_snap(Some(short), PlaybackStatus::Playing),
+            t0,
+            1000,
+        );
         assert!(actions.is_empty());
 
         // 10-minute track (600s) has threshold capped at 240s, with tick gap capped at 10s.
         let long = sample_track("spotify:track:long", "Epic", 600_000);
-        let a1 = tracker.on_snapshot(&playing_snap(Some(long.clone()), PlaybackStatus::Playing), t0, 2000);
+        let a1 = tracker.on_snapshot(
+            &playing_snap(Some(long.clone()), PlaybackStatus::Playing),
+            t0,
+            2000,
+        );
         assert_eq!(a1.len(), 1);
         assert!(matches!(a1[0], ScrobbleAction::NowPlaying(_)));
 
@@ -1115,7 +1136,11 @@ mod tests {
         // Resume + advance in 10s steps until 240s threshold is met -> 1 single scrobble.
         let mut cur = t0 + Duration::from_secs(600);
         let mut scrobbles = 0;
-        let _ = tracker.on_snapshot(&playing_snap(Some(long.clone()), PlaybackStatus::Playing), cur, 2600);
+        let _ = tracker.on_snapshot(
+            &playing_snap(Some(long.clone()), PlaybackStatus::Playing),
+            cur,
+            2600,
+        );
         for step in 1..=25 {
             cur += Duration::from_secs(10);
             let out = tracker.on_snapshot(
@@ -1179,8 +1204,8 @@ mod tests {
 
     #[test]
     fn build_lastfm_auth_url_encodes_query_params() {
-        let built = build_lastfm_auth_url("key&evil=1", "tok with space+plus")
-            .expect("valid encoded URL");
+        let built =
+            build_lastfm_auth_url("key&evil=1", "tok with space+plus").expect("valid encoded URL");
         let parsed = url::Url::parse(&built).unwrap();
         assert_eq!(parsed.scheme(), "https");
         assert_eq!(parsed.host_str(), Some("www.last.fm"));

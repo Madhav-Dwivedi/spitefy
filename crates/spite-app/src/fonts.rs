@@ -210,10 +210,8 @@ pub fn install_ui_font(ctx: &egui::Context, ui_key: &'static str) {
         .cloned()
         .unwrap_or_default();
 
-    defs.font_data.insert(
-        "lucide".into(),
-        Arc::new(FontData::from_static(LUCIDE)),
-    );
+    defs.font_data
+        .insert("lucide".into(), Arc::new(FontData::from_static(LUCIDE)));
     defs.families
         .insert(ICONS.clone(), vec!["lucide".to_owned()]);
 
@@ -222,7 +220,8 @@ pub fn install_ui_font(ctx: &egui::Context, ui_key: &'static str) {
     #[cfg(windows)]
     {
         for (k, font_data) in cached_system_fonts() {
-            defs.font_data.insert((*k).to_owned(), Arc::clone(font_data));
+            defs.font_data
+                .insert((*k).to_owned(), Arc::clone(font_data));
             fallbacks.push((*k).to_owned());
         }
     }
@@ -371,12 +370,7 @@ pub fn rich_bold(text: impl Into<String>, size: f32, color: Color32) -> RichText
 }
 
 #[allow(dead_code)]
-pub fn rich_weighted(
-    text: impl Into<String>,
-    w: Weight,
-    size: f32,
-    color: Color32,
-) -> RichText {
+pub fn rich_weighted(text: impl Into<String>, w: Weight, size: f32, color: Color32) -> RichText {
     RichText::new(text).font(weighted(w, size)).color(color)
 }
 

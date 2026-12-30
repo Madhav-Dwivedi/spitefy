@@ -45,9 +45,27 @@ pub fn draw_album(
         .map(|p| p.items.iter().map(|t| t.uri.clone()).collect())
         .unwrap_or_default();
 
-    draw_album_header(ui, &album, &cover_url, &album_uris, state, covers, accent, reqs);
+    draw_album_header(
+        ui,
+        &album,
+        &cover_url,
+        &album_uris,
+        state,
+        covers,
+        accent,
+        reqs,
+    );
     ui.add_space(16.0);
-    draw_album_tracks(ui, &album, &cover_url, &album_uris, state, covers, accent, reqs);
+    draw_album_tracks(
+        ui,
+        &album,
+        &cover_url,
+        &album_uris,
+        state,
+        covers,
+        accent,
+        reqs,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

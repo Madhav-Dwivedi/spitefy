@@ -56,14 +56,15 @@ mod imp {
             if let Some(chord) = ShortcutChord::parse(trimmed)
                 && let Some((mods, vk)) = chord.to_win32_vk()
             {
-                let res = unsafe {
-                    RegisterHotKey(Some(hwnd), next_id, HOT_KEY_MODIFIERS(mods), vk)
-                };
+                let res =
+                    unsafe { RegisterHotKey(Some(hwnd), next_id, HOT_KEY_MODIFIERS(mods), vk) };
                 if res.is_ok() {
                     reg.push((next_id, action.clone()));
                     next_id += 1;
                 } else {
-                    log::warn!("global hotkey {trimmed} for {action} is already taken by another app");
+                    log::warn!(
+                        "global hotkey {trimmed} for {action} is already taken by another app"
+                    );
                 }
             }
         }
@@ -124,6 +125,6 @@ mod imp {
     pub fn unregister_all() {}
 }
 
-pub use imp::{drain_actions, init, set_egui_ctx, sync_hotkeys, unregister_all};
 #[cfg(windows)]
 pub use imp::handle_window_message;
+pub use imp::{drain_actions, init, set_egui_ctx, sync_hotkeys, unregister_all};

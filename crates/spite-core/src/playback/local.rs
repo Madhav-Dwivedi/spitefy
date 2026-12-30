@@ -98,6 +98,7 @@ impl PlaybackController {
         let shuffle = *self.local_shuffle.lock();
         let repeat = *self.local_repeat.lock();
         self.snapshot_tx.send_modify(|cur| {
+            cur.generation = cur.generation.wrapping_add(1);
             cur.target = PlaybackTarget::Local;
             cur.status = PlaybackStatus::Playing;
             cur.current_track = Some(track);
@@ -184,7 +185,9 @@ impl PlaybackController {
             return local_track_from_uri(uri);
         }
         TrackRef {
-            id: spite_soloist::spotify_uri_id(uri).unwrap_or_default().to_owned(),
+            id: spite_soloist::spotify_uri_id(uri)
+                .unwrap_or_default()
+                .to_owned(),
             uri: uri.to_owned(),
             ..TrackRef::default()
         }
@@ -323,11 +326,7 @@ impl PlaybackController {
     }
 
     fn record_local_play(&self, track: &TrackRef) {
-        if let Ok(json) = serde_json::to_string(track)
-            && let Err(err) = self.store.record_play(&track.uri, &json, None)
-        {
-            log::debug!("failed to record local play history: {err}");
-        }
+        self.begin_listen(track, None, true);
     }
 
     pub async fn handle_local_audio_state(&self, st: &LocalAudioState) {
@@ -378,6 +377,7 @@ impl PlaybackController {
                     let already_finished = st.status == LocalPlaybackStatus::Idle
                         && st.finished_generation == st.generation;
                     self.snapshot_tx.send_modify(|cur| {
+                        cur.generation = cur.generation.wrapping_add(1);
                         cur.current_track = Some(next_track);
                         cur.status = if already_finished {
                             PlaybackStatus::Idle
@@ -468,8 +468,12 @@ impl PlaybackController {
                 .map_or(0, |t| t.duration_ms);
             if duration_ms > 5_000 {
                 let remaining_ms = duration_ms.saturating_sub(st.position_ms);
-                let xfade_secs = self.local_crossfade_secs.load(std::sync::atomic::Ordering::Relaxed);
-                let gapless_on = self.local_gapless_enabled.load(std::sync::atomic::Ordering::Relaxed);
+                let xfade_secs = self
+                    .local_crossfade_secs
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let gapless_on = self
+                    .local_gapless_enabled
+                    .load(std::sync::atomic::Ordering::Relaxed);
                 let repeat = *self.local_repeat.lock();
                 if xfade_secs > 0 && repeat != RepeatMode::Track && st.position_ms > 500 {
                     let lead_ms = u32::from(xfade_secs)

@@ -15,7 +15,11 @@ pub(super) fn draw_playback(
     reqs: &mut Vec<UiRequest>,
 ) {
     section_card(ui, |ui| {
-        ui.label(fonts::rich_semibold("Player Bar & Audio", 16.5, theme::text()));
+        ui.label(fonts::rich_semibold(
+            "Player Bar & Audio",
+            16.5,
+            theme::text(),
+        ));
         ui.add_space(12.0);
 
         widgets::row_wrapped_centered(ui, 34.0, |ui| {
@@ -190,7 +194,11 @@ pub(super) fn draw_playback(
                 ("normal", "Normal (-14 LUFS)"),
                 ("loud", "Loud (-11 LUFS)"),
             ] {
-                let sel = state.app.settings.normalization_level.eq_ignore_ascii_case(key);
+                let sel = state
+                    .app
+                    .settings
+                    .normalization_level
+                    .eq_ignore_ascii_case(key);
                 if widgets::chip(ui, label, sel, accent).clicked() {
                     state.app.settings.normalization_level = key.to_owned();
                     reqs.push(UiRequest::SetNormalizationLevel(key.to_owned()));

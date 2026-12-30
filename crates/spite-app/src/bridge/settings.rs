@@ -19,7 +19,6 @@ async fn save_setting(
     }
 }
 
-
 pub(super) async fn handle(
     engine: &Arc<AppEngine>,
     mutation_lock: &TokioMutex<()>,
@@ -49,7 +48,7 @@ async fn handle_auth_and_soloist(
                         let _ = tx.send(UiResponse::AuthUrlOpened);
                     } else {
                         let _ = tx.send(UiResponse::Toast(
-                            "Could not open browser automatically â€” use Copy Sign-In Link."
+                            "Could not open browser automatically — use Copy Sign-In Link."
                                 .to_owned(),
                         ));
                     }
@@ -65,20 +64,33 @@ async fn handle_auth_and_soloist(
         UiRequest::DisconnectAuth => {
             engine.dispatch(AppCommand::DisconnectAuth).await;
         }
-        UiRequest::CompleteSetup => {
-            let _guard = mutation_lock.lock().await;
-            match engine.save_settings(|s| s.setup_completed = true) {
-                Ok(_) => {
-                    let _ = tx.send(UiResponse::Toast("Setup complete.".to_owned()));
-                }
-                Err(err) => {
-                    let _ = tx.send(UiResponse::Error(err.to_string()));
-                }
+        UiRequest::CompleteSetup { offline } => {
+            if offline && engine.auth().status().authorization_pending {
+                engine.cancel_auth().await;
             }
+            let _guard = mutation_lock.lock().await;
+            let result = if !offline && !engine.auth().status().connected {
+                Err("Sign in to Spotify again or choose offline mode.".to_owned())
+            } else {
+                engine
+                    .save_settings(|s| s.setup_completed = true)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            };
+            let _ = tx.send(UiResponse::SetupFinished { offline, result });
         }
-        UiRequest::SaveSoloistKey(key) => {
+        UiRequest::SaveSoloistKey { key, enable } => {
             match engine.save_soloist_api_key(&key).await {
                 Ok(_) => {
+                    if enable && !engine.settings().soloist_enabled {
+                        if let Err(e) = engine.save_settings(|s| s.soloist_enabled = true) {
+                            let _ = tx.send(UiResponse::Error(format!(
+                                "Key saved, but Soloist could not be enabled. {e}"
+                            )));
+                            return None;
+                        }
+                        engine.soloist().set_enabled(true).await;
+                    }
                     let _ = tx.send(UiResponse::Toast("Soloist API key saved.".to_owned()));
                 }
                 Err(err) => {
@@ -90,13 +102,15 @@ async fn handle_auth_and_soloist(
             engine.dispatch(AppCommand::ClearSoloistKey).await;
         }
         UiRequest::SetSoloistEnabled(enabled) => {
-            engine.dispatch(AppCommand::SetSoloistEnabled(enabled)).await;
+            engine
+                .dispatch(AppCommand::SetSoloistEnabled(enabled))
+                .await;
         }
         UiRequest::RestartSoloist => engine.dispatch(AppCommand::RestartSoloist).await,
         UiRequest::ResetSoloistSession => match engine.reset_soloist_session().await {
             Ok(_) => {
                 let _ = tx.send(UiResponse::Toast(
-                    "Soloist session reset â€” select spitefy in Spotify Connect to re-pair."
+                    "Soloist session reset — select spitefy in Spotify Connect to re-pair."
                         .to_owned(),
                 ));
             }
@@ -210,19 +224,15 @@ async fn handle_discovery_and_history(
                         summary.skips_recorded,
                         summary.files_processed,
                     )));
-                    let range = spite_core::StatsRange::AllTime;
-                    if let Ok(stats) = engine.listening_stats(range) {
-                        let _ = tx.send(UiResponse::ListeningStatsLoaded {
-                            range,
-                            stats: Box::new(stats),
-                        });
-                    }
+                    let _ = tx.send(UiResponse::HistoryImported);
                 }
                 Ok(Err(err)) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
                 }
                 Err(err) => {
-                    let _ = tx.send(UiResponse::Error(format!("History import task failed: {err}")));
+                    let _ = tx.send(UiResponse::Error(format!(
+                        "History import task failed: {err}"
+                    )));
                 }
             }
         }
@@ -402,12 +412,12 @@ async fn handle_integrations_and_updates(
                     let _ = tx.send(UiResponse::LastFmAuthStarted);
                     if open_browser(&url).is_ok() {
                         let _ = tx.send(UiResponse::Toast(
-                            "Opened Last.fm authorization page in your browser â€” click Complete Authorization after approving."
+                            "Opened Last.fm authorization page in your browser — click Complete Authorization after approving."
                                 .to_owned(),
                         ));
                     } else {
                         let _ = tx.send(UiResponse::Toast(
-                            "Could not open browser automatically â€” use Copy Link under Last.fm."
+                            "Could not open browser automatically — use Copy Link under Last.fm."
                                 .to_owned(),
                         ));
                     }
@@ -441,7 +451,9 @@ async fn handle_integrations_and_updates(
         },
         UiRequest::DisconnectLastFm => match engine.disconnect_lastfm().await {
             Ok(()) => {
-                let _ = tx.send(UiResponse::Toast("Disconnected Last.fm session.".to_owned()));
+                let _ = tx.send(UiResponse::Toast(
+                    "Disconnected Last.fm session.".to_owned(),
+                ));
             }
             Err(err) => {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
@@ -562,7 +574,8 @@ async fn handle_integrations_and_updates(
         }
         UiRequest::ClearCoverCache => {
             let eng = Arc::clone(engine);
-            if let Ok(Ok(freed)) = tokio::task::spawn_blocking(move || eng.clear_cover_cache()).await
+            if let Ok(Ok(freed)) =
+                tokio::task::spawn_blocking(move || eng.clear_cover_cache()).await
             {
                 let _ = tx.send(UiResponse::CoverCacheCleared);
                 let _ = tx.send(UiResponse::Toast(format!(
@@ -640,4 +653,66 @@ async fn handle_integrations_and_updates(
         other => return Some(other),
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{LibraryTab, Route, UiState};
+    use spite_store::AppPaths;
+
+    #[tokio::test]
+    async fn offline_setup_persists_across_an_isolated_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "spite_offline_setup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = AppPaths::in_dir(dir.clone());
+        let engine = AppEngine::boot(paths.clone(), None).unwrap();
+        assert_eq!(UiState::new(engine.state(), None).route, Route::Setup);
+        let lock = TokioMutex::new(());
+        let (tx, rx) = mpsc::channel();
+        handle(
+            &engine,
+            &lock,
+            UiRequest::CompleteSetup { offline: false },
+            &tx,
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiResponse::SetupFinished { result: Err(_), .. })
+        ));
+        assert!(!engine.settings().setup_completed);
+        engine.playback().restore_volume(38);
+        handle(
+            &engine,
+            &lock,
+            UiRequest::CompleteSetup { offline: true },
+            &tx,
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiResponse::SetupFinished {
+                offline: true,
+                result: Ok(())
+            })
+        ));
+        engine.shutdown().await;
+        drop(engine);
+        let reopened = AppEngine::boot(paths, None).unwrap();
+        let state = UiState::new(reopened.state(), None);
+        assert!(state.app.settings.setup_completed);
+        assert_eq!(state.route, Route::Library);
+        assert_eq!(state.library_tab, LibraryTab::LocalFiles);
+        assert_eq!(state.app.settings.volume, 38);
+        reopened.shutdown().await;
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

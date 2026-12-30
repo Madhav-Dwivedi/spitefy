@@ -118,12 +118,9 @@ impl DiscoveryEngine {
         } else {
             let fetched = self.lb.fresh_releases(days, "release_date").await?;
             if let Ok(json) = serde_json::to_string(&fetched) {
-                let _ = self.store.set_api_cache(
-                    &cache_key,
-                    None,
-                    &json,
-                    FRESH_RELEASE_CACHE_TTL_SECS,
-                );
+                let _ =
+                    self.store
+                        .set_api_cache(&cache_key, None, &json, FRESH_RELEASE_CACHE_TTL_SECS);
             }
             fetched
         };
@@ -246,7 +243,11 @@ impl DiscoveryEngine {
             {
                 serde_json::from_str::<Vec<FreshRelease>>(&cached.payload_json).unwrap_or_default()
             } else {
-                match self.lb.user_fresh_releases(user, days, "release_date").await {
+                match self
+                    .lb
+                    .user_fresh_releases(user, days, "release_date")
+                    .await
+                {
                     Ok(fetched) => {
                         if let Ok(json) = serde_json::to_string(&fetched) {
                             let _ = self.store.set_api_cache(
@@ -349,11 +350,15 @@ impl DiscoveryEngine {
             let da = a
                 .spotify_album
                 .as_ref()
-                .map_or(a.release.release_date.as_str(), |al| al.release_date.as_str());
+                .map_or(a.release.release_date.as_str(), |al| {
+                    al.release_date.as_str()
+                });
             let db = b
                 .spotify_album
                 .as_ref()
-                .map_or(b.release.release_date.as_str(), |al| al.release_date.as_str());
+                .map_or(b.release.release_date.as_str(), |al| {
+                    al.release_date.as_str()
+                });
             db.cmp(da)
                 .then_with(|| a.release.release_name.cmp(&b.release.release_name))
         });

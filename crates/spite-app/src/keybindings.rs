@@ -12,10 +12,19 @@ pub const SHORTCUT_ACTIONS: &[(&str, &str, &str, &str)] = &[
     ("toggle_lyrics", "Toggle Lyrics Drawer", "Ctrl+Shift+L", ""),
     ("toggle_queue", "Toggle Queue Drawer", "Ctrl+Shift+Q", ""),
     ("toggle_mini_player", "Toggle Mini Player", "Ctrl+M", ""),
-    ("like_current", "Like / Unlike Current Track", "Ctrl+Shift+H", ""),
+    (
+        "like_current",
+        "Like / Unlike Current Track",
+        "Ctrl+Shift+H",
+        "",
+    ),
 ];
 
-pub fn effective_binding(overrides: &BTreeMap<String, String>, action_id: &str, default: &str) -> String {
+pub fn effective_binding(
+    overrides: &BTreeMap<String, String>,
+    action_id: &str,
+    default: &str,
+) -> String {
     overrides
         .get(action_id)
         .cloned()
@@ -225,8 +234,17 @@ mod tests {
     #[test]
     fn every_key_that_can_be_captured_is_saved_in_a_readable_form() {
         for &key in egui::Key::ALL {
-            let chord = ShortcutChord { ctrl: true, alt: false, shift: false, key };
-            assert_eq!(ShortcutChord::parse(&chord.format()), Some(chord), "{key:?}");
+            let chord = ShortcutChord {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                key,
+            };
+            assert_eq!(
+                ShortcutChord::parse(&chord.format()),
+                Some(chord),
+                "{key:?}"
+            );
         }
         // Saved by earlier versions.
         assert!(ShortcutChord::parse("Ctrl+Alt+ArrowRight").is_some());
@@ -237,11 +255,22 @@ mod tests {
         let defaults = effective_bindings(&BTreeMap::new(), true);
         assert_eq!(defaults.len(), 3);
         for raw in defaults.values() {
-            assert_eq!(ShortcutChord::parse(raw).unwrap().global_hotkey_problem(), None);
+            assert_eq!(
+                ShortcutChord::parse(raw).unwrap().global_hotkey_problem(),
+                None
+            );
         }
         let vk = |raw: &str| ShortcutChord::parse(raw).unwrap().to_win32_vk().unwrap().1;
-        assert_eq!((vk("Ctrl+7"), vk("Ctrl+F12"), vk("Alt+K")), (0x37, 0x7B, 0x4B));
-        assert!(ShortcutChord::parse("K").unwrap().global_hotkey_problem().is_some());
+        assert_eq!(
+            (vk("Ctrl+7"), vk("Ctrl+F12"), vk("Alt+K")),
+            (0x37, 0x7B, 0x4B)
+        );
+        assert!(
+            ShortcutChord::parse("K")
+                .unwrap()
+                .global_hotkey_problem()
+                .is_some()
+        );
         assert!(detect_conflicts(&effective_bindings(&BTreeMap::new(), false)).is_empty());
     }
 }

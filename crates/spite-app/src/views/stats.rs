@@ -132,9 +132,7 @@ pub fn draw(
 
     if state.loading_stats && state.listening_stats.is_none() {
         widgets::row_centered(ui, 24.0, |ui| {
-            let r = ui
-                .allocate_exact_size(vec2(22.0, 22.0), Sense::hover())
-                .0;
+            let r = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover()).0;
             widgets::paint_loader(ui, r.center(), 8.0, accent);
             ui.add_space(6.0);
             ui.label(fonts::rich_regular(
@@ -205,12 +203,18 @@ fn draw_kpi_cards(ui: &mut Ui, stats: &ListeningStats, accent: Color32) {
         (
             "Total Plays",
             stats.total_plays.to_string(),
-            format!("{} Spotify · {} Local", stats.spotify_plays, stats.local_plays),
+            format!(
+                "{} Spotify · {} Local",
+                stats.spotify_plays, stats.local_plays
+            ),
         ),
         (
             "Listening Time",
             time_str,
-            format!("~{} min / play", (total_mins / stats.total_plays.max(1)).max(1)),
+            format!(
+                "~{} min / play",
+                (total_mins / stats.total_plays.max(1)).max(1)
+            ),
         ),
         (
             "Unique Tracks",
@@ -226,7 +230,13 @@ fn draw_kpi_cards(ui: &mut Ui, stats: &ListeningStats, accent: Color32) {
 
     let gap = 12.0;
     let avail = ui.available_width();
-    let cols = if avail >= 720.0 { 4 } else if avail >= 420.0 { 2 } else { 1 };
+    let cols = if avail >= 720.0 {
+        4
+    } else if avail >= 420.0 {
+        2
+    } else {
+        1
+    };
     let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(140.0);
 
     for chunk in cards.chunks(cols) {
@@ -382,7 +392,12 @@ fn draw_top_tracks(
 
     for (idx, (tr, plays)) in stats.top_tracks.iter().enumerate() {
         let is_cur = tr.uri == current_uri;
-        let sub = format!("{} · {} play{}", tr.artist_line(), plays, if *plays == 1 { "" } else { "s" });
+        let sub = format!(
+            "{} · {} play{}",
+            tr.artist_line(),
+            plays,
+            if *plays == 1 { "" } else { "s" }
+        );
         let row = widgets::track_row(
             ui,
             covers,
@@ -455,15 +470,17 @@ fn draw_ranked_list(ui: &mut Ui, title: &str, items: &[(String, u64)], accent: C
                     });
                 });
                 ui.add_space(4.0);
-                let (bar_r, _) = ui.allocate_exact_size(
-                    vec2(ui.available_width(), 4.0),
-                    Sense::hover(),
-                );
+                let (bar_r, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
                 ui.painter()
                     .rect_filled(bar_r, CornerRadius::same(2), theme::glass(0.08));
-                let fill_r = Rect::from_min_size(bar_r.min, vec2(bar_r.width() * k, bar_r.height()));
-                ui.painter()
-                    .rect_filled(fill_r, CornerRadius::same(2), theme::with_alpha(accent, 0.82));
+                let fill_r =
+                    Rect::from_min_size(bar_r.min, vec2(bar_r.width() * k, bar_r.height()));
+                ui.painter().rect_filled(
+                    fill_r,
+                    CornerRadius::same(2),
+                    theme::with_alpha(accent, 0.82),
+                );
             });
         ui.add_space(5.0);
     }
@@ -539,7 +556,12 @@ fn export_stats_png_card(
     }
 
     // Top-artist horizontal bars along the bottom
-    let max_art = stats.top_artists.first().map(|(_, c)| *c).unwrap_or(1).max(1) as f32;
+    let max_art = stats
+        .top_artists
+        .first()
+        .map(|(_, c)| *c)
+        .unwrap_or(1)
+        .max(1) as f32;
     for (idx, (_, count)) in stats.top_artists.iter().take(5).enumerate() {
         let bar_w = ((*count as f32 / max_art) * 760.0).max(24.0) as u32;
         let y0 = 408 + (idx as u32) * 20;

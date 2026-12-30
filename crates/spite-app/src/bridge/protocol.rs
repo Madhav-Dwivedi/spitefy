@@ -21,8 +21,13 @@ pub enum UiRequest {
     StartAuth(Option<String>),
     CancelAuth,
     DisconnectAuth,
-    CompleteSetup,
-    SaveSoloistKey(String),
+    CompleteSetup {
+        offline: bool,
+    },
+    SaveSoloistKey {
+        key: String,
+        enable: bool,
+    },
     ClearSoloistKey,
     SetSoloistEnabled(bool),
     RestartSoloist,
@@ -83,9 +88,15 @@ pub enum UiRequest {
     AddToQueue(String),
     PlayNext(TrackRef),
     /// Jump to an entry of the shown queue; `uris` starts with it.
-    PlayQueueItem { index: usize, uris: Vec<String> },
+    PlayQueueItem {
+        index: usize,
+        uris: Vec<String>,
+    },
     PlaySearchTrack(TrackRef),
-    QueueReorder { from: usize, to: usize },
+    QueueReorder {
+        from: usize,
+        to: usize,
+    },
     QueueRemove(usize),
     QueueClearUpNext,
     SaveQueueAsPlaylist(String),
@@ -93,16 +104,26 @@ pub enum UiRequest {
     SetJamSafeQueue(bool),
     DeactivateSoloist,
     OpenJamInviteUrl(String),
-    TransferDevice { device_id: String, play: bool },
+    TransferDevice {
+        device_id: String,
+        play: bool,
+    },
     RefreshDevices,
     RefreshConnectState,
 
     LoadHome(TimeRange),
     LoadTopTracks(TimeRange),
     RefreshHomeMix,
-    LoadMadeForYou { force_refresh: bool },
-    LoadGenreMix { slug: String, force_refresh: bool },
-    LoadDiscover { fresh_days: u16 },
+    LoadMadeForYou {
+        force_refresh: bool,
+    },
+    LoadGenreMix {
+        slug: String,
+        force_refresh: bool,
+    },
+    LoadDiscover {
+        fresh_days: u16,
+    },
     BuildRadio {
         generation: u64,
         seed: RadioSeed,
@@ -139,11 +160,22 @@ pub enum UiRequest {
     LoadLibrary,
     RefreshPlaylists,
     LoadPlaylist(String),
-    LoadPlaylistMore { id: String, offset: u32 },
-    LoadSavedTracksMore { offset: u32 },
-    LoadSavedAlbumsMore { offset: u32 },
-    LoadPlaylistsMore { offset: u32 },
-    LoadFollowedArtistsMore { after: String },
+    LoadPlaylistMore {
+        id: String,
+        offset: u32,
+    },
+    LoadSavedTracksMore {
+        offset: u32,
+    },
+    LoadSavedAlbumsMore {
+        offset: u32,
+    },
+    LoadPlaylistsMore {
+        offset: u32,
+    },
+    LoadFollowedArtistsMore {
+        after: String,
+    },
     LoadAlbum(String),
     LoadArtist(String),
     LoadQueue,
@@ -151,10 +183,19 @@ pub enum UiRequest {
 
     LoadPlaylistFolders,
     CreatePlaylistFolder(String),
-    RenamePlaylistFolder { id: String, name: String },
-    SetPlaylistFolderCollapsed { id: String, collapsed: bool },
+    RenamePlaylistFolder {
+        id: String,
+        name: String,
+    },
+    SetPlaylistFolderCollapsed {
+        id: String,
+        collapsed: bool,
+    },
     DeletePlaylistFolder(String),
-    MovePlaylistToFolder { playlist_id: String, folder_id: Option<String> },
+    MovePlaylistToFolder {
+        playlist_id: String,
+        folder_id: Option<String>,
+    },
     ExportPlaylistFolders,
     ImportPlaylistFolders(String),
 
@@ -177,7 +218,7 @@ pub enum UiRequest {
         playlist_id: String,
         /// URI and which occurrence of it (0 = first).
         entries: Vec<(String, usize)>,
-        /// Put back copies that were not picked, see `AppEngine::remove_playlist_entries`.
+        /// Check the complete list for unselected copies before deleting.
         keep_other_copies: bool,
         snapshot_id: Option<String>,
     },
@@ -227,7 +268,9 @@ pub enum UiRequest {
     CancelLastFmAuth,
     CompleteLastFmAuth,
     DisconnectLastFm,
-    CheckForUpdates { force: bool },
+    CheckForUpdates {
+        force: bool,
+    },
     DownloadAndApplyUpdate(ReleaseInfo),
     DismissUpdateTag(String),
     SetAutoCheckUpdates(bool),
@@ -275,6 +318,10 @@ pub enum UiResponse {
     StateChanged(Box<AppState>),
     Event(Box<AppEvent>),
     AuthUrlOpened,
+    SetupFinished {
+        offline: bool,
+        result: Result<(), String>,
+    },
     HomeLoaded {
         top_range: TimeRange,
         dash: HomeDashboard,
@@ -313,30 +360,53 @@ pub enum UiResponse {
         id: String,
         page: Paging<PlaylistTrackItem>,
     },
-    SavedTracksMoreLoaded(PagedList<TrackRef>),
+    SavedTracksMoreLoaded {
+        offset: u32,
+        page: PagedList<TrackRef>,
+    },
     SavedAlbumsMoreLoaded(PagedList<AlbumSummary>),
     PlaylistsMoreLoaded(PagedList<PlaylistSummary>),
     FollowedArtistsMoreLoaded {
         items: Vec<ArtistSummary>,
         next_after: Option<String>,
     },
-    AlbumLoaded { album: Box<Album>, saved: bool },
+    AlbumLoaded {
+        album: Box<Album>,
+        saved: bool,
+    },
     ArtistLoaded(Box<ArtistDetail>),
     QueueLoaded(Box<ConnectQueue>),
     HistoryLoaded(Vec<HistoryEntry>),
     DevicesLoaded(Vec<ConnectDevice>),
-    SavedTrackIdsChecked { ids: Vec<String>, saved: Vec<bool> },
+    SavedTrackIdsChecked {
+        ids: Vec<String>,
+        saved: Vec<bool>,
+    },
+    PlaylistEditFinished {
+        playlist_id: String,
+        result: Result<String, String>,
+    },
     PlaylistMutated {
         playlist_id: String,
         msg: String,
-        /// Set when the open page already shows the change, so it needs no reload.
-        snapshot_id: Option<String>,
     },
     PlaylistsRefreshed(Vec<PlaylistSummary>),
-    PlaylistFollowToggled { id: String, following: bool },
-    TrackSaveToggled { id: String, saved: bool },
-    AlbumSaveToggled { id: String, saved: bool },
-    ArtistFollowToggled { id: String, following: bool },
+    PlaylistFollowToggled {
+        id: String,
+        following: bool,
+    },
+    TrackSaveToggled {
+        id: String,
+        saved: bool,
+    },
+    AlbumSaveToggled {
+        id: String,
+        saved: bool,
+    },
+    ArtistFollowToggled {
+        id: String,
+        following: bool,
+    },
     LyricsLoaded {
         track_key: String,
         result: Result<Option<Lyrics>, String>,
@@ -346,6 +416,7 @@ pub enum UiResponse {
     LastFmAuthCancelled,
     LastFmAuthCompleted,
     UpdateStateChanged(UpdateState),
+    HistoryImported,
     ListeningStatsLoaded {
         range: StatsRange,
         stats: Box<ListeningStats>,

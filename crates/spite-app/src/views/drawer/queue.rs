@@ -143,11 +143,7 @@ pub(super) fn draw_queue(
     }
     let items: Vec<TrackRef> = if !state.app.queue.upcoming.is_empty() {
         state.app.queue.upcoming.clone()
-    } else if let Some(cq) = state
-        .connect_queue
-        .as_ref()
-        .filter(|q| !q.queue.is_empty())
-    {
+    } else if let Some(cq) = state.connect_queue.as_ref().filter(|q| !q.queue.is_empty()) {
         cq.queue.iter().map(TrackRef::from_api_track).collect()
     } else {
         Vec::new()
@@ -178,7 +174,9 @@ pub(super) fn draw_queue(
 
     if state.loading_queue && items.is_empty() {
         widgets::row_centered(ui, 24.0, |ui| {
-            let r = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover()).0;
+            let r = ui
+                .allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover())
+                .0;
             widgets::paint_loader(ui, r.center(), 7.0, accent);
             ui.add_space(4.0);
             ui.label(fonts::rich_regular(
@@ -377,7 +375,6 @@ pub(super) fn draw_queue(
         });
 }
 
-
 fn autoplay_status_badge(ap: &spite_core::AutoplayState, accent: Color32) -> (String, Color32) {
     match ap.status {
         AutoplayStatus::Disabled => ("Off".to_owned(), theme::text_faint()),
@@ -385,13 +382,8 @@ fn autoplay_status_badge(ap: &spite_core::AutoplayState, accent: Color32) -> (St
             "Paused (End of track)".to_owned(),
             Color32::from_rgb(240, 185, 65),
         ),
-        AutoplayStatus::JamPaused => (
-            "Paused (Jam)".to_owned(),
-            Color32::from_rgb(240, 185, 65),
-        ),
-        AutoplayStatus::QuotaLimited => {
-            ("Quota Paused".to_owned(), Color32::from_rgb(235, 95, 95))
-        }
+        AutoplayStatus::JamPaused => ("Paused (Jam)".to_owned(), Color32::from_rgb(240, 185, 65)),
+        AutoplayStatus::QuotaLimited => ("Quota Paused".to_owned(), Color32::from_rgb(235, 95, 95)),
         AutoplayStatus::Buffering => ("Buffering…".to_owned(), accent),
         AutoplayStatus::Idle => {
             if !ap.enabled {

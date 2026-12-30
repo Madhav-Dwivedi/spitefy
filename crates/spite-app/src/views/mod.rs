@@ -44,10 +44,7 @@ use karaoke::KaraokeState;
 
 enum SafeJamAction {
     Forward(UiRequest),
-    Rewrite {
-        req: UiRequest,
-        toast: &'static str,
-    },
+    Rewrite { req: UiRequest, toast: &'static str },
     Block(&'static str),
 }
 
@@ -243,7 +240,12 @@ impl SpiteApp {
     fn sync_route_load(&mut self, reqs: &mut Vec<UiRequest>) {
         match &self.state.route {
             Route::Playlist(id) => {
-                if self.state.playlist_detail.as_ref().is_none_or(|p| p.id != *id) {
+                if self
+                    .state
+                    .playlist_detail
+                    .as_ref()
+                    .is_none_or(|p| p.id != *id)
+                {
                     self.state.loading_detail = true;
                     reqs.push(UiRequest::LoadPlaylist(id.clone()));
                 }
@@ -412,7 +414,10 @@ impl SpiteApp {
         }
         self.tick_sleep_timer(ctx, now, reqs);
         if let Some(smtc) = self.smtc.as_mut() {
-            smtc.sync(&self.state.app.playback, self.state.app.settings.smtc_enabled);
+            smtc.sync(
+                &self.state.app.playback,
+                self.state.app.settings.smtc_enabled,
+            );
         }
         if crate::win_tray::is_active() {
             let tip = match self.state.app.playback.current_track.as_ref() {
@@ -475,7 +480,10 @@ impl SpiteApp {
         }
     }
 
-    fn sync_theme_and_backdrop(&mut self, ctx: &egui::Context) -> (&'static preset::Preset, Color32) {
+    fn sync_theme_and_backdrop(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> (&'static preset::Preset, Color32) {
         preset::set_active(&self.state.app.settings.theme_id);
         let p = preset::active();
 
@@ -660,9 +668,7 @@ impl SpiteApp {
                     action.as_str(),
                     "play_pause" | "next_track" | "prev_track" | "like_current"
                 );
-            if (works_everywhere || !(typing || dialog_open))
-                && ctx.input(|i| chord.pressed(i))
-            {
+            if (works_everywhere || !(typing || dialog_open)) && ctx.input(|i| chord.pressed(i)) {
                 self.run_shortcut(ctx, &action, reqs);
             }
         }
@@ -797,6 +803,7 @@ impl SpiteApp {
                     titlebar::drag_area_over_search(ui, rect, "setup_top_drag");
                 });
             CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
+                #[allow(unused_mut)]
                 let mut scroll_area = ScrollArea::vertical()
                     .id_salt("setup_content_scroll")
                     .auto_shrink([false, false]);
@@ -910,7 +917,14 @@ impl SpiteApp {
                     .exact_size(bar_h)
                     .frame(Frame::NONE)
                     .show(ui, |ui| {
-                        player_bar::draw(ui, &mut self.state, &mut self.covers, accent, false, reqs);
+                        player_bar::draw(
+                            ui,
+                            &mut self.state,
+                            &mut self.covers,
+                            accent,
+                            false,
+                            reqs,
+                        );
                     });
             }
 
@@ -1092,7 +1106,14 @@ impl SpiteApp {
                     .show(ctx, |ui| {
                         ui.set_min_size(cap_rect.size());
                         ui.set_max_size(cap_rect.size());
-                        player_bar::draw(ui, &mut self.state, &mut self.covers, accent, false, reqs);
+                        player_bar::draw(
+                            ui,
+                            &mut self.state,
+                            &mut self.covers,
+                            accent,
+                            false,
+                            reqs,
+                        );
                     });
             }
         }
@@ -1189,8 +1210,13 @@ impl SpiteApp {
                 .as_ref()
                 .map(|t| t.uri.clone());
             if self.state.sleep_timer.last_track_uri.is_none() {
+                self.state.sleep_timer.last_generation = self.state.app.playback.generation;
                 self.state.sleep_timer.last_track_uri = cur_uri;
-            } else if cur_uri.is_some() && self.state.sleep_timer.last_track_uri != cur_uri {
+            } else if self
+                .state
+                .sleep_timer
+                .crossed_boundary(&cur_uri, self.state.app.playback.generation)
+            {
                 reqs.push(UiRequest::Pause);
                 self.state.sleep_timer.clear();
                 if self.state.sleep_end_of_track_synced {

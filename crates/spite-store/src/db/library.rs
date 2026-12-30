@@ -87,7 +87,6 @@ impl Store {
         Ok(())
     }
 
-
     // -----------------------------------------------------------------------
     // Playlist Folders (Schema v4)
     // -----------------------------------------------------------------------
@@ -430,13 +429,17 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4)",
             )?;
             for row in rows {
-                stmt.execute(params![row.path, row.mtime_secs, row.size_bytes, row.track_json])?;
+                stmt.execute(params![
+                    row.path,
+                    row.mtime_secs,
+                    row.size_bytes,
+                    row.track_json
+                ])?;
             }
         }
         tx.commit()?;
         Ok(())
     }
-
 }
 
 fn normalize_playlist_id(raw: &str) -> String {
@@ -485,10 +488,7 @@ fn collect_spotify_folder_nodes(node: &serde_json::Value, out: &mut Vec<Playlist
         .or_else(|| obj.get("contents"))
         .and_then(|v| v.as_array());
 
-    let node_type = obj
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
+    let node_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or_default();
     let is_folder = node_type.eq_ignore_ascii_case("folder")
         || (obj.get("name").is_some() && children.is_some());
 

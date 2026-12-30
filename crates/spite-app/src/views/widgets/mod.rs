@@ -7,8 +7,8 @@ pub use controls::*;
 pub use rows::*;
 
 use egui::{
-    Align, Color32, CornerRadius, Frame, Layout, Pos2, Rect, Response,
-    Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    Align, Color32, CornerRadius, Frame, Layout, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
+    Ui, pos2, vec2,
 };
 
 use crate::fonts::{self, icon};
@@ -181,8 +181,11 @@ fn text_input_inner(
     let hv = theme::anim_bool(ui.ctx(), box_resp.id.with("h"), hovered || focused, 0.12);
 
     if ui.is_rect_visible(rect) {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(r_px), theme::glass(fill_a + 0.02 * hv));
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(r_px),
+            theme::glass(fill_a + 0.02 * hv),
+        );
     }
 
     let mut cleared = false;
@@ -191,7 +194,10 @@ fn text_input_inner(
     let inner_rect = rect.shrink2(vec2(12.0, 6.0));
     let edit_rect = Rect::from_min_max(
         inner_rect.min,
-        pos2((inner_rect.right() - clear_reserve).max(inner_rect.left() + 40.0), inner_rect.bottom()),
+        pos2(
+            (inner_rect.right() - clear_reserve).max(inner_rect.left() + 40.0),
+            inner_rect.bottom(),
+        ),
     );
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -242,16 +248,17 @@ pub fn section_heading(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
         .layout_no_wrap(title.to_owned(), title_font, title_col);
 
     let sub_col = theme::text_dim();
-    let sub_gal = subtitle
-        .filter(|s| !s.is_empty())
-        .map(|sub| {
-            ui.painter()
-                .layout_no_wrap(sub.to_owned(), fonts::regular(13.0), sub_col)
-        });
+    let sub_gal = subtitle.filter(|s| !s.is_empty()).map(|sub| {
+        ui.painter()
+            .layout_no_wrap(sub.to_owned(), fonts::regular(13.0), sub_col)
+    });
 
     let gap = if sub_gal.is_some() { 10.0 } else { 0.0 };
     let total_w = title_gal.size().x + sub_gal.as_ref().map_or(0.0, |g| gap + g.size().x);
-    let total_h = title_gal.size().y.max(sub_gal.as_ref().map_or(0.0, |g| g.size().y));
+    let total_h = title_gal
+        .size()
+        .y
+        .max(sub_gal.as_ref().map_or(0.0, |g| g.size().y));
     let (rect, _) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::hover());
 
     if ui.is_rect_visible(rect) {
@@ -267,7 +274,6 @@ pub fn section_heading(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

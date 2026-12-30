@@ -38,6 +38,9 @@ pub fn draw(
         }
         ui.vertical(|ui| {
             ui.set_width(content_w);
+            if state.setup_saving {
+                ui.disable();
+            }
             draw_wizard(ui, state, accent, reqs);
         });
     });
@@ -89,13 +92,7 @@ fn draw_wizard(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Vec
         widgets::row_wrapped_centered(ui, 32.0, |ui| {
             ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
             if widgets::secondary_btn(ui, "Use Offline (Local Files only)").clicked() {
-                state.app.settings.setup_completed = true;
-                reqs.push(UiRequest::CompleteSetup);
-                state.library_tab = crate::state::LibraryTab::LocalFiles;
-                state.local_scan_loading = true;
-                reqs.push(UiRequest::ScanLocalFiles);
-                state.navigate(Route::Library);
-                state.back_stack.clear();
+                request_setup(state, reqs, true);
             }
             ui.label(fonts::rich_regular(
                 "Play local FLAC, MP3, OGG, WAV, or M4A libraries with no Spotify account required.",
@@ -118,7 +115,13 @@ fn draw_stepper(ui: &mut Ui, state: &mut UiState, accent: Color32) {
     );
 
     let steps = [
-        (SetupStep::Spotify, "1", "Connect Spotify", spotify_done, false),
+        (
+            SetupStep::Spotify,
+            "1",
+            "Connect Spotify",
+            spotify_done,
+            false,
+        ),
         (
             SetupStep::Soloist,
             "2",
@@ -174,7 +177,8 @@ fn draw_stepper(ui: &mut Ui, state: &mut UiState, accent: Color32) {
                         } else {
                             theme::text_dim()
                         };
-                        let (brect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
+                        let (brect, _) =
+                            ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
                         ui.painter().circle_filled(brect.center(), 10.0, badge_bg);
                         if done {
                             let g = ui.painter().layout_no_wrap(
@@ -182,14 +186,16 @@ fn draw_stepper(ui: &mut Ui, state: &mut UiState, accent: Color32) {
                                 fonts::icon_font(12.0),
                                 badge_fg,
                             );
-                            ui.painter().galley(brect.center() - g.size() * 0.5, g, badge_fg);
+                            ui.painter()
+                                .galley(brect.center() - g.size() * 0.5, g, badge_fg);
                         } else {
                             let g = ui.painter().layout_no_wrap(
                                 num.to_owned(),
                                 fonts::semibold(11.5),
                                 badge_fg,
                             );
-                            ui.painter().galley(brect.center() - g.size() * 0.5, g, badge_fg);
+                            ui.painter()
+                                .galley(brect.center() - g.size() * 0.5, g, badge_fg);
                         }
 
                         let text_col = if active || done {
@@ -241,9 +247,11 @@ fn numbered_step(ui: &mut Ui, num: &str, accent: Color32, add_body: impl FnOnce(
             10.0,
             Stroke::new(1.0, theme::with_alpha(accent, 0.40)),
         );
-        let g = ui
-            .painter()
-            .layout_no_wrap(num.to_owned(), fonts::semibold(11.5), theme::accent_fg(accent));
+        let g = ui.painter().layout_no_wrap(
+            num.to_owned(),
+            fonts::semibold(11.5),
+            theme::accent_fg(accent),
+        );
         ui.painter()
             .galley(rect.center() - g.size() * 0.5, g, theme::accent_fg(accent));
         ui.vertical(|ui| {
@@ -253,12 +261,7 @@ fn numbered_step(ui: &mut Ui, num: &str, accent: Color32, add_body: impl FnOnce(
     });
 }
 
-fn draw_step_spotify(
-    ui: &mut Ui,
-    state: &mut UiState,
-    accent: Color32,
-    reqs: &mut Vec<UiRequest>,
-) {
+fn draw_step_spotify(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Vec<UiRequest>) {
     step_card(ui, |ui| {
         widgets::row_centered(ui, 28.0, |ui| {
             ui.label(fonts::rich_semibold(
@@ -308,11 +311,7 @@ fn draw_step_spotify(
                         {
                             state.set_error(err);
                         }
-                        ui.label(fonts::rich_regular(
-                            " and click ",
-                            13.0,
-                            theme::text_dim(),
-                        ));
+                        ui.label(fonts::rich_regular(" and click ", 13.0, theme::text_dim()));
                         ui.label(fonts::rich_semibold("Create app", 13.0, theme::text()));
                         ui.label(fonts::rich_regular(
                             " in the top-right.",
@@ -325,11 +324,7 @@ fn draw_step_spotify(
                 numbered_step(ui, "2", accent, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                        ui.label(fonts::rich_regular(
-                            "Enter any ",
-                            13.0,
-                            theme::text_dim(),
-                        ));
+                        ui.label(fonts::rich_regular("Enter any ", 13.0, theme::text_dim()));
                         ui.label(fonts::rich_semibold("App name", 13.0, theme::text()));
                         ui.label(fonts::rich_regular(" & ", 13.0, theme::text_dim()));
                         ui.label(fonts::rich_semibold("App description", 13.0, theme::text()));
@@ -353,12 +348,12 @@ fn draw_step_spotify(
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
                         ui.label(fonts::rich_regular("On ", 13.0, theme::text_dim()));
-                        ui.label(fonts::rich_semibold("Basic Information", 13.0, theme::text()));
-                        ui.label(fonts::rich_regular(
-                            ", copy your ",
+                        ui.label(fonts::rich_semibold(
+                            "Basic Information",
                             13.0,
-                            theme::text_dim(),
+                            theme::text(),
                         ));
+                        ui.label(fonts::rich_regular(", copy your ", 13.0, theme::text_dim()));
                         ui.label(fonts::rich_semibold("Client ID", 13.0, theme::text()));
                         ui.label(fonts::rich_regular(
                             " (leave Client secret hidden) and paste it below.",
@@ -379,7 +374,11 @@ fn draw_step_spotify(
                 vec2(label_w, 30.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.label(fonts::rich_semibold("Redirect URI", 13.0, theme::text_dim()));
+                    ui.label(fonts::rich_semibold(
+                        "Redirect URI",
+                        13.0,
+                        theme::text_dim(),
+                    ));
                 },
             );
             Frame::NONE
@@ -388,11 +387,16 @@ fn draw_step_spotify(
                 .corner_radius(CornerRadius::same(7))
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
-                    ui.label(fonts::rich_mono(spite_api::REDIRECT_URI, 12.5, theme::text()));
+                    ui.label(fonts::rich_mono(
+                        spite_api::REDIRECT_URI,
+                        12.5,
+                        theme::text(),
+                    ));
                 });
             if widgets::secondary_btn(ui, "Copy URI").clicked() {
                 ui.ctx().copy_text(spite_api::REDIRECT_URI.to_owned());
-                state.set_toast("Copied Redirect URI — remember to click Add in Spotify Dashboard.");
+                state
+                    .set_toast("Copied Redirect URI — remember to click Add in Spotify Dashboard.");
             }
         });
         ui.add_space(4.0);
@@ -494,7 +498,7 @@ fn draw_step_spotify(
                         state.setup_step = SetupStep::Soloist;
                     }
                     if widgets::secondary_btn(ui, "Skip Soloist & Launch").clicked() {
-                        launch_spitefy(state, reqs);
+                        request_setup(state, reqs, false);
                     }
                 });
             } else if state.app.auth.authorization_pending {
@@ -513,11 +517,11 @@ fn draw_step_spotify(
                     }
                 }
             } else {
-                let valid = client_id_valid || !state.app.auth.client_id.is_empty();
+                let valid = client_id_valid;
                 ui.add_enabled_ui(valid, |ui| {
                     if widgets::primary_btn(ui, "Sign in with Spotify", accent).clicked() {
                         reqs.push(UiRequest::StartAuth(Some(
-                            state.setup_client_id_input.clone(),
+                            state.setup_client_id_input.trim().to_owned(),
                         )));
                     }
                 });
@@ -542,12 +546,7 @@ fn draw_step_spotify(
     });
 }
 
-fn draw_step_soloist(
-    ui: &mut Ui,
-    state: &mut UiState,
-    accent: Color32,
-    reqs: &mut Vec<UiRequest>,
-) {
+fn draw_step_soloist(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Vec<UiRequest>) {
     let soloist_busy = matches!(
         state.app.soloist.state,
         SoloistState::Downloading | SoloistState::Updating | SoloistState::Starting
@@ -692,13 +691,9 @@ fn draw_step_soloist(
                         "Save Key & Download Soloist"
                     };
                     if widgets::primary_btn(ui, btn_lbl, accent).clicked() {
-                        let raw_key = state.soloist_key_input.clone();
-                        match spite_soloist::validate_api_key(&raw_key) {
-                            Ok(_) => {
-                                reqs.push(UiRequest::SaveSoloistKey(raw_key));
-                                if !state.app.settings.soloist_enabled {
-                                    reqs.push(UiRequest::SetSoloistEnabled(true));
-                                }
+                        match spite_soloist::validate_api_key(&state.soloist_key_input) {
+                            Ok(key) => {
+                                reqs.push(UiRequest::SaveSoloistKey { key, enable: true });
                                 state.soloist_key_input.clear();
                             }
                             Err(err) => state.set_error(err.to_string()),
@@ -741,7 +736,11 @@ fn draw_step_soloist(
             ui.label(fonts::rich_regular(
                 status_note,
                 12.5,
-                if soloist_busy { AMBER } else { theme::text_faint() },
+                if soloist_busy {
+                    AMBER
+                } else {
+                    theme::text_faint()
+                },
             ));
         });
 
@@ -776,12 +775,7 @@ fn draw_step_soloist(
     });
 }
 
-fn draw_step_finish(
-    ui: &mut Ui,
-    state: &mut UiState,
-    accent: Color32,
-    reqs: &mut Vec<UiRequest>,
-) {
+fn draw_step_finish(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Vec<UiRequest>) {
     let soloist_state = state.app.soloist.state;
     let soloist_busy = matches!(
         soloist_state,
@@ -982,7 +976,7 @@ fn draw_step_finish(
                 };
                 ui.add_enabled_ui(can_launch, |ui| {
                     if widgets::primary_btn(ui, launch_lbl, accent).clicked() {
-                        launch_spitefy(state, reqs);
+                        request_setup(state, reqs, false);
                     }
                 });
             });
@@ -1004,11 +998,8 @@ fn summary_row(ui: &mut Ui, label: &str, detail: String, color: Color32, checked
             );
             ui.painter().galley(rect.center() - g.size() * 0.5, g, fg);
         } else {
-            ui.painter().circle_filled(
-                rect.center(),
-                5.0,
-                theme::with_alpha(color, 0.85),
-            );
+            ui.painter()
+                .circle_filled(rect.center(), 5.0, theme::with_alpha(color, 0.85));
         }
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -1041,11 +1032,202 @@ fn soloist_pill(state: SoloistState, accent: Color32) -> (&'static str, Color32)
     }
 }
 
-fn launch_spitefy(state: &mut UiState, reqs: &mut Vec<UiRequest>) {
+fn request_setup(state: &mut UiState, reqs: &mut Vec<UiRequest>, offline: bool) {
+    if state.setup_saving {
+        return;
+    }
+    state.setup_saving = true;
+    reqs.push(UiRequest::CompleteSetup { offline });
+}
+
+pub(super) fn finish_setup(
+    state: &mut UiState,
+    reqs: &mut Vec<UiRequest>,
+    offline: bool,
+    result: Result<(), String>,
+) {
+    state.setup_saving = false;
+    if let Err(err) = result {
+        state.set_error(err);
+        return;
+    }
     state.app.settings.setup_completed = true;
-    reqs.push(UiRequest::CompleteSetup);
-    state.loading_home = true;
-    state.navigate(Route::Home);
+    if state.route != Route::Setup {
+        return;
+    }
+    if offline {
+        state.library_tab = crate::state::LibraryTab::LocalFiles;
+        state.local_scan_loading = true;
+        state.navigate(Route::Library);
+        reqs.push(UiRequest::ScanLocalFiles);
+    } else {
+        state.navigate(Route::Home);
+        if !state.loading_home && !state.home_loaded {
+            state.loading_home = true;
+            reqs.push(UiRequest::LoadHome(state.top_tracks_range));
+        }
+    }
     state.back_stack.clear();
-    reqs.push(UiRequest::LoadHome(state.top_tracks_range));
+    state.set_toast("Setup complete.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, Pos2, RawInput, Rect};
+    use spite_core::AppState;
+
+    // Render the real controls and click their painted labels. Requests stop
+    // here, so these tests never open a browser or write to a credential store.
+    struct Wizard {
+        ctx: Context,
+        state: UiState,
+        reqs: Vec<UiRequest>,
+        width: f32,
+    }
+
+    impl Wizard {
+        fn new(app: AppState) -> Self {
+            let ctx = Context::default();
+            fonts::install(&ctx);
+            Self {
+                ctx,
+                state: UiState::new(app, None),
+                reqs: Vec::new(),
+                width: 760.0,
+            }
+        }
+
+        fn render(&mut self, events: Vec<Event>) -> egui::FullOutput {
+            let mut frame = self.ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 1600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    draw(
+                        ui,
+                        &mut self.state,
+                        Path::new("."),
+                        Color32::GREEN,
+                        &mut self.reqs,
+                    )
+                },
+            );
+            frame.textures_delta.clear();
+            frame
+        }
+
+        fn click(&mut self, label: &str) {
+            self.render(vec![]);
+            let frame = self.render(vec![]);
+            let rect = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(Rect::from_min_size(t.pos, t.galley.size()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Wizard did not render {label}"));
+            assert!(
+                rect.left() >= 0.0 && rect.right() <= self.width,
+                "{label} outside wizard: {rect:?}"
+            );
+            let pos = rect.center();
+            for pressed in [true, false] {
+                self.render(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+        }
+    }
+
+    #[test]
+    fn offline_setup_waits_for_save_and_retries_on_failure() {
+        let mut ui = Wizard::new(AppState::default());
+        ui.click("Use Offline (Local Files only)");
+        assert!(matches!(
+            ui.reqs.as_slice(),
+            [UiRequest::CompleteSetup { offline: true }]
+        ));
+        assert!(!ui.state.app.settings.setup_completed);
+        assert_eq!(ui.state.route, Route::Setup);
+        ui.reqs.clear();
+        ui.click("Use Offline (Local Files only)");
+        assert!(ui.reqs.is_empty());
+        finish_setup(&mut ui.state, &mut ui.reqs, true, Err("disk full".into()));
+        assert_eq!(ui.state.route, Route::Setup);
+        assert!(!ui.state.setup_saving);
+        assert!(ui.state.toast.as_ref().unwrap().0);
+        ui.click("Use Offline (Local Files only)");
+        assert!(matches!(
+            ui.reqs.pop(),
+            Some(UiRequest::CompleteSetup { offline: true })
+        ));
+        finish_setup(&mut ui.state, &mut ui.reqs, true, Ok(()));
+        assert_eq!(ui.state.route, Route::Library);
+        assert_eq!(ui.state.library_tab, crate::state::LibraryTab::LocalFiles);
+        assert!(ui.state.back_stack.is_empty());
+        assert!(matches!(ui.reqs.as_slice(), [UiRequest::ScanLocalFiles]));
+    }
+
+    #[test]
+    fn edited_client_id_must_be_valid_even_with_a_saved_id() {
+        let mut app = AppState::default();
+        app.auth.client_id = "a".repeat(32);
+        let mut ui = Wizard::new(app);
+        ui.width = 1184.0;
+        assert_eq!(ui.state.setup_client_id_input.len(), 32);
+        ui.state.setup_client_id_input = "invalid".into();
+        ui.click("Sign in with Spotify");
+        assert!(ui.reqs.is_empty());
+        ui.state.setup_client_id_input = format!(" {} ", "b".repeat(32));
+        ui.click("Sign in with Spotify");
+        assert!(matches!(ui.reqs.pop(),Some(UiRequest::StartAuth(Some(id))) if id.len()==32));
+        ui.state.app.auth.authorization_pending = true;
+        ui.click("Cancel Sign-In");
+        assert!(matches!(ui.reqs.pop(), Some(UiRequest::CancelAuth)));
+    }
+
+    #[test]
+    fn soloist_validation_pairing_and_connected_launch() {
+        let mut app = AppState::default();
+        app.auth.connected = true;
+        app.settings.soloist_enabled = false;
+        let mut ui = Wizard::new(app);
+        ui.state.soloist_key_input = "short".into();
+        ui.click("Save Key & Download Soloist");
+        assert!(ui.reqs.is_empty());
+        assert!(ui.state.toast.as_ref().unwrap().0);
+        ui.state.soloist_key_input = "x".repeat(24);
+        let frame = ui.render(vec![]);
+        assert!(!frame.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(&ui.state.soloist_key_input))));
+        ui.click("Save Key & Download Soloist");
+        assert!(matches!(
+            ui.reqs.as_slice(),
+            [UiRequest::SaveSoloistKey { enable: true, .. }]
+        ));
+        assert!(ui.state.soloist_key_input.is_empty());
+        ui.reqs.clear();
+        ui.state.app.soloist.state = SoloistState::NeedsPairing;
+        ui.click("Next: Pair & Launch");
+        assert_eq!(ui.state.setup_step, SetupStep::Finish);
+        ui.click("Launch spitefy anyway");
+        assert!(matches!(
+            ui.reqs.pop(),
+            Some(UiRequest::CompleteSetup { offline: false })
+        ));
+        finish_setup(&mut ui.state, &mut ui.reqs, false, Ok(()));
+        assert_eq!(ui.state.route, Route::Home);
+        assert!(matches!(ui.reqs.as_slice(), [UiRequest::LoadHome(_)]));
+    }
 }

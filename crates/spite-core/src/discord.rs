@@ -68,7 +68,9 @@ pub fn build_set_activity_payload(
     now_unix_secs: u64,
 ) -> serde_json::Value {
     let activity = match (&snap.current_track, snap.status) {
-        (Some(track), status) if !matches!(status, PlaybackStatus::Idle) && !track.name.trim().is_empty() => {
+        (Some(track), status)
+            if !matches!(status, PlaybackStatus::Idle) && !track.name.trim().is_empty() =>
+        {
             let mut act = serde_json::Map::new();
             // Discord ActivityType::Listening = 2
             act.insert("type".to_owned(), serde_json::json!(2));
@@ -387,7 +389,10 @@ mod tests {
         assert_eq!(op, 1);
         assert_eq!(json, r#"{"cmd":"SET_ACTIVITY"}"#);
 
-        assert_eq!(decode_ipc_frame(&[1, 2, 3]), Err(FrameDecodeError::TooShort));
+        assert_eq!(
+            decode_ipc_frame(&[1, 2, 3]),
+            Err(FrameDecodeError::TooShort)
+        );
         assert!(matches!(
             decode_ipc_frame(&encoded[..encoded.len() - 2]),
             Err(FrameDecodeError::IncompletePayload { .. })
@@ -440,7 +445,11 @@ mod tests {
             ..PlaybackSnapshot::default()
         };
         let paused_payload = build_set_activity_payload(&paused, 4242, "n2", 1_700_000_100);
-        assert!(paused_payload["args"]["activity"].get("timestamps").is_none());
+        assert!(
+            paused_payload["args"]["activity"]
+                .get("timestamps")
+                .is_none()
+        );
 
         let idle_payload =
             build_set_activity_payload(&PlaybackSnapshot::default(), 4242, "n3", 1_700_000_100);

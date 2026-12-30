@@ -71,7 +71,9 @@ fn draw_inner(
     ui.set_max_width(940.0);
 
     match state.settings_tab {
-        SettingsCategory::Appearance => draw_appearance(ui, state, covers, themes_dir, accent, reqs),
+        SettingsCategory::Appearance => {
+            draw_appearance(ui, state, covers, themes_dir, accent, reqs)
+        }
         SettingsCategory::Playback => draw_playback(ui, state, accent, reqs),
         SettingsCategory::Window => draw_window(ui, state, accent, reqs),
         SettingsCategory::Shortcuts => draw_shortcuts(ui, state, accent, reqs),
@@ -81,7 +83,6 @@ fn draw_inner(
         SettingsCategory::Data => draw_data(ui, state, themes_dir, accent, reqs),
     }
 }
-
 
 pub(super) fn section_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     Frame::NONE

@@ -17,9 +17,7 @@ use crate::lastfm::LastFmClient;
 use crate::listenbrainz::{
     CreatedForTrack, FreshRelease, ListenBrainzClient, ListenBrainzError, SimilarArtist,
 };
-use crate::reccobeats::{
-    ReccoBeatsClient, ReccoBeatsRecParams, extract_spotify_id_from_uri,
-};
+use crate::reccobeats::{ReccoBeatsClient, ReccoBeatsRecParams, extract_spotify_id_from_uri};
 use crate::sequencing::{FlowMode, TrackAudioBadge, sequence_tracks};
 use crate::taste::RecencyWindow;
 
@@ -331,10 +329,7 @@ impl BlocklistFilter {
         if !track.id.is_empty() && self.track_keys.contains(track.id.as_str()) {
             return true;
         }
-        track
-            .artists
-            .iter()
-            .any(|a| self.blocks_candidate(&a.name))
+        track.artists.iter().any(|a| self.blocks_candidate(&a.name))
     }
 }
 
@@ -419,7 +414,9 @@ impl DiscoveryEngine {
         let excluded: HashSet<&str> = exclude_uris.iter().map(String::as_str).collect();
         let ids_to_hydrate: Vec<String> = recs
             .into_iter()
-            .filter(|r| !excluded.contains(r.uri.as_str()) && !excluded.contains(r.spotify_id.as_str()))
+            .filter(|r| {
+                !excluded.contains(r.uri.as_str()) && !excluded.contains(r.spotify_id.as_str())
+            })
             .filter(|r| !r.artists.iter().any(|a| blocklist.blocks_candidate(a)))
             .map(|r| r.spotify_id)
             .take((limit * 2).min(50))
@@ -459,10 +456,14 @@ impl DiscoveryEngine {
         let ids: Vec<String> = mix
             .tracks
             .iter()
-            .filter_map(|t| extract_spotify_id_from_uri(&t.id).or_else(|| extract_spotify_id_from_uri(&t.uri)))
+            .filter_map(|t| {
+                extract_spotify_id_from_uri(&t.id).or_else(|| extract_spotify_id_from_uri(&t.uri))
+            })
             .collect();
         let features = if fetch_audio_features && !ids.is_empty() {
-            self.reccobeats.fetch_audio_features(&self.store, &ids).await
+            self.reccobeats
+                .fetch_audio_features(&self.store, &ids)
+                .await
         } else if !ids.is_empty() {
             self.store
                 .get_audio_features_batch(&ids)
@@ -503,7 +504,9 @@ impl DiscoveryEngine {
         let seed_ids: Vec<String> = mix
             .tracks
             .iter()
-            .filter_map(|t| extract_spotify_id_from_uri(&t.id).or_else(|| extract_spotify_id_from_uri(&t.uri)))
+            .filter_map(|t| {
+                extract_spotify_id_from_uri(&t.id).or_else(|| extract_spotify_id_from_uri(&t.uri))
+            })
             .take(5)
             .collect();
         if seed_ids.is_empty() {
@@ -531,7 +534,11 @@ impl DiscoveryEngine {
             Ok(v) => v,
             Err(_) => return mix,
         };
-        let ids: Vec<String> = recs.into_iter().map(|r| r.spotify_id).take(limit.min(50)).collect();
+        let ids: Vec<String> = recs
+            .into_iter()
+            .map(|r| r.spotify_id)
+            .take(limit.min(50))
+            .collect();
         if ids.is_empty() {
             return mix;
         }
@@ -688,7 +695,8 @@ impl DiscoveryEngine {
         force_refresh: bool,
     ) -> Result<MadeForYouMix, DiscoveryError> {
         const TTL_24H: i64 = 24 * 3600;
-        let card = crate::genres::find_genre_card(slug).unwrap_or(&crate::genres::GENRE_BROWSE_CARDS[0]);
+        let card =
+            crate::genres::find_genre_card(slug).unwrap_or(&crate::genres::GENRE_BROWSE_CARDS[0]);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -725,7 +733,10 @@ impl DiscoveryEngine {
 
         // 1. Try Last.fm tag.getTopTracks when configured and resolve via cached URI map.
         if !lastfm_api_key.trim().is_empty()
-            && let Ok(hits) = self.lastfm.tag_top_tracks(lastfm_api_key, card.tag, 18).await
+            && let Ok(hits) = self
+                .lastfm
+                .tag_top_tracks(lastfm_api_key, card.tag, 18)
+                .await
         {
             for hit in hits {
                 if tracks.len() >= 20 {

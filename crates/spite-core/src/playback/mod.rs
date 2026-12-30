@@ -1,5 +1,6 @@
 mod advance;
 mod commands;
+mod listening;
 mod local;
 pub mod queue;
 mod routing;
@@ -25,6 +26,7 @@ use crate::jam::ConnectSessionMeta;
 use crate::model::{PlaybackSnapshot, PlaybackStatus, PlaybackTarget, QueueSnapshot, TrackRef};
 
 pub use queue::VirtualQueue;
+pub(crate) use routing::soloist_id;
 pub use routing::{RouteTarget, choose_route};
 
 #[derive(Debug, Error)]
@@ -209,6 +211,7 @@ pub struct PlaybackController {
     /// Spotify track that interrupts the local list in `local_queue`; the list goes on after it.
     local_list_bridge: Mutex<Option<String>>,
     local_started_at: Mutex<Option<Instant>>,
+    listen: Mutex<Option<listening::Listen>>,
     /// Volume of spitefy's own output (Soloist and local files, not remote speakers).
     own_volume: AtomicU8,
     local_gapless_enabled: AtomicBool,
@@ -253,6 +256,7 @@ impl PlaybackController {
             resume_soloist_after_local: Mutex::new(false),
             local_list_bridge: Mutex::new(None),
             local_started_at: Mutex::new(None),
+            listen: Mutex::new(None),
             own_volume: AtomicU8::new(85),
             local_gapless_enabled: AtomicBool::new(true),
             local_crossfade_secs: AtomicU8::new(0),
@@ -329,7 +333,8 @@ impl PlaybackController {
     /// Restores the saved volume before anything has played.
     pub fn restore_volume(&self, volume: u8) {
         self.set_own_volume(volume);
-        self.snapshot_tx.send_modify(|cur| cur.volume = volume.min(100));
+        self.snapshot_tx
+            .send_modify(|cur| cur.volume = volume.min(100));
     }
 
     pub fn own_volume(&self) -> u8 {
@@ -372,6 +377,9 @@ impl PlaybackController {
     }
 
     pub fn set_remote_upcoming(&self, upcoming: Vec<TrackRef>, autoplay_uris: Vec<String>) {
+        if self.is_local_session() {
+            return;
+        }
         self.virtual_queue.lock().yield_to_remote();
         *self.soloist_base_queue.lock() = Vec::new();
         *self.remote_base_queue.lock() = upcoming;

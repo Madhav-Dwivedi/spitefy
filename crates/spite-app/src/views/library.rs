@@ -74,13 +74,18 @@ pub fn draw(
     }
 
     if !state.app.auth.connected {
-        home::empty_panel(ui, "Sign in with Spotify to browse your Spotify library, or switch to Local Files to play local audio.");
+        home::empty_panel(
+            ui,
+            "Sign in with Spotify to browse your Spotify library, or switch to Local Files to play local audio.",
+        );
         return;
     }
 
     if state.loading_library && !state.library_loaded {
         widgets::row_centered(ui, 24.0, |ui| {
-            let r = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover()).0;
+            let r = ui
+                .allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover())
+                .0;
             widgets::paint_loader(ui, r.center(), 8.0, accent);
             ui.add_space(6.0);
             ui.label(fonts::rich_regular(
@@ -585,7 +590,9 @@ fn draw_local_files(
 
     if state.local_scan_loading && state.local_tracks.is_empty() {
         widgets::row_centered(ui, 24.0, |ui| {
-            let r = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover()).0;
+            let r = ui
+                .allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover())
+                .0;
             widgets::paint_loader(ui, r.center(), 8.0, accent);
             ui.add_space(6.0);
             ui.label(fonts::rich_regular(
@@ -705,12 +712,7 @@ fn draw_local_files(
             accent,
             false,
         );
-        widgets::paint_row_selection(
-            ui,
-            row.rect,
-            state.track_selection.contains(idx),
-            accent,
-        );
+        widgets::paint_row_selection(ui, row.rect, state.track_selection.contains(idx), accent);
         if row.drag_started {
             state.start_track_drag(&table, idx);
         }

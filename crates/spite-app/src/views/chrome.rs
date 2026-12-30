@@ -60,7 +60,8 @@ pub(super) fn draw_top_bar(
                 // Distinct sidebar rail vector icon button (never looks like '<' Back button)
                 let (sb_rect, sb_resp) =
                     ui.allocate_exact_size(vec2(32.0, 30.0), egui::Sense::click());
-                let sb_hv = theme::anim_bool(ui.ctx(), sb_resp.id.with("h"), sb_resp.hovered(), 0.1);
+                let sb_hv =
+                    theme::anim_bool(ui.ctx(), sb_resp.id.with("h"), sb_resp.hovered(), 0.1);
                 if ui.is_rect_visible(sb_rect) {
                     let p = ui.painter();
                     if sb_hv > 0.01 {
@@ -292,8 +293,8 @@ pub(super) fn draw_top_bar(
                             }
                             JamRole::Inactive => ("Jam", accent),
                         };
-                        let jam_resp = theme::status_pill(ui, jam_lbl, jam_col)
-                            .interact(egui::Sense::click());
+                        let jam_resp =
+                            theme::status_pill(ui, jam_lbl, jam_col).interact(egui::Sense::click());
                         if jam_resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
@@ -386,7 +387,9 @@ pub(super) fn draw_jam_connect_banner(
                                 remote_name.as_deref().unwrap_or("Connect")
                             };
                             let t = match state.app.jam.role {
-                                JamRole::HostOutput => "Jam Host Output · spitefy Speaker".to_owned(),
+                                JamRole::HostOutput => {
+                                    "Jam Host Output · spitefy Speaker".to_owned()
+                                }
                                 JamRole::Participant => format!("Jam Companion · Playing on {dev}"),
                                 JamRole::Inactive => "Jam Companion".to_owned(),
                             };

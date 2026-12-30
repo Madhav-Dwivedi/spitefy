@@ -323,10 +323,9 @@ impl AutoplayCoordinator {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let cur = snapshot
-            .current_track
-            .as_ref()
-            .filter(|t| matches!(t.source, TrackSource::Spotify) && t.uri.starts_with("spotify:track:"));
+        let cur = snapshot.current_track.as_ref().filter(|t| {
+            matches!(t.source, TrackSource::Spotify) && t.uri.starts_with("spotify:track:")
+        });
         let pos_ms = snapshot
             .position
             .projected_now(snapshot.status == PlaybackStatus::Playing);
@@ -426,9 +425,7 @@ impl AutoplayCoordinator {
         let (exclude_uris, session_seeds, needed) = {
             let mut inner = self.inner.lock();
             let now = Instant::now();
-            let quota_paused = inner
-                .quota_limited_until
-                .is_some_and(|until| now < until);
+            let quota_paused = inner.quota_limited_until.is_some_and(|until| now < until);
             if !quota_paused {
                 inner.quota_limited_until = None;
             }
@@ -577,7 +574,10 @@ impl AutoplayCoordinator {
                 Ok(m) => {
                     hit_quota |= m.quota_limited;
                     for t in m.tracks {
-                        if !candidate_tracks.iter().any(|existing| existing.uri == t.uri) {
+                        if !candidate_tracks
+                            .iter()
+                            .any(|existing| existing.uri == t.uri)
+                        {
                             candidate_tracks.push(t);
                         }
                     }
@@ -616,10 +616,7 @@ impl AutoplayCoordinator {
             let current_snap = playback.snapshot();
             if current_snap.status != PlaybackStatus::Playing
                 || current_snap.repeat != RepeatMode::Off
-                || current_snap
-                    .current_track
-                    .as_ref()
-                    .map(|t| t.uri.as_str())
+                || current_snap.current_track.as_ref().map(|t| t.uri.as_str())
                     != Some(seed_track.uri.as_str())
             {
                 break;
@@ -668,8 +665,7 @@ impl AutoplayCoordinator {
                 inner.quota_limited_until = Some(Instant::now() + QUOTA_COOLDOWN);
                 inner.status = AutoplayStatus::QuotaLimited;
                 if !added_any {
-                    inner.last_error =
-                        Some("Spotify quota exceeded — Autoplay paused.".to_owned());
+                    inner.last_error = Some("Spotify quota exceeded — Autoplay paused.".to_owned());
                 }
             }
         }
@@ -702,16 +698,25 @@ mod tests {
 
     #[test]
     fn guards_block_invalid_conditions_and_allow_valid_trigger() {
-        assert_eq!(should_trigger_autoplay(&valid_ctx()), AutoplayDecision::Trigger);
+        assert_eq!(
+            should_trigger_autoplay(&valid_ctx()),
+            AutoplayDecision::Trigger
+        );
 
         let mut c = valid_ctx();
         c.target_is_soloist = false;
-        assert_eq!(should_trigger_autoplay(&c), AutoplayDecision::SkipNotSoloist);
+        assert_eq!(
+            should_trigger_autoplay(&c),
+            AutoplayDecision::SkipNotSoloist
+        );
 
         let mut c = valid_ctx();
         c.is_album_context = true;
         c.upcoming_len = 1;
-        assert_eq!(should_trigger_autoplay(&c), AutoplayDecision::SkipAlbumContext);
+        assert_eq!(
+            should_trigger_autoplay(&c),
+            AutoplayDecision::SkipAlbumContext
+        );
 
         // Last track of album (upcoming_len == 0) is allowed to trigger Autoplay.
         let mut c = valid_ctx();
@@ -725,7 +730,10 @@ mod tests {
 
         let mut c = valid_ctx();
         c.suppressed = true;
-        assert_eq!(should_trigger_autoplay(&c), AutoplayDecision::SkipSuppressed);
+        assert_eq!(
+            should_trigger_autoplay(&c),
+            AutoplayDecision::SkipSuppressed
+        );
 
         let mut c = valid_ctx();
         c.in_flight = true;
@@ -737,11 +745,17 @@ mod tests {
 
         let mut c = valid_ctx();
         c.status = PlaybackStatus::Paused;
-        assert_eq!(should_trigger_autoplay(&c), AutoplayDecision::SkipNotPlaying);
+        assert_eq!(
+            should_trigger_autoplay(&c),
+            AutoplayDecision::SkipNotPlaying
+        );
 
         let mut c = valid_ctx();
         c.repeat = RepeatMode::Track;
-        assert_eq!(should_trigger_autoplay(&c), AutoplayDecision::SkipRepeatEnabled);
+        assert_eq!(
+            should_trigger_autoplay(&c),
+            AutoplayDecision::SkipRepeatEnabled
+        );
 
         let mut c = valid_ctx();
         c.has_current_spotify_track = false;
@@ -884,7 +898,12 @@ mod tests {
         assert_eq!(fb[&track_b.uri].completed_plays, 1);
         assert_eq!(fb[&track_b.uri].skip_count, 0);
         assert_eq!(
-            coord.inner.lock().recent_seed_ids.front().map(String::as_str),
+            coord
+                .inner
+                .lock()
+                .recent_seed_ids
+                .front()
+                .map(String::as_str),
             Some("0VjIjW4GlUZAMYd2vXMi3b")
         );
     }

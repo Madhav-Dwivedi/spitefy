@@ -55,14 +55,15 @@ impl ConnectPollerState {
     }
 
     fn hydration_recently_attempted(&self, uri: &str, now: Instant) -> bool {
-        self.hydration_attempted
-            .get(uri)
-            .is_some_and(|ts| now.saturating_duration_since(*ts) < Duration::from_secs(HYDRATION_TTL_SECS))
+        self.hydration_attempted.get(uri).is_some_and(|ts| {
+            now.saturating_duration_since(*ts) < Duration::from_secs(HYDRATION_TTL_SECS)
+        })
     }
 
     fn should_skip_paused_poll(&self, now: Instant) -> bool {
-        self.last_paused_connect_poll
-            .is_some_and(|ts| now.saturating_duration_since(ts) < Duration::from_secs(PAUSED_CONNECT_POLL_SECS))
+        self.last_paused_connect_poll.is_some_and(|ts| {
+            now.saturating_duration_since(ts) < Duration::from_secs(PAUSED_CONNECT_POLL_SECS)
+        })
     }
 }
 
@@ -88,7 +89,8 @@ impl AppEngine {
                         if engine.playback.is_soloist_takeover(&session_ev.event) {
                             engine.playback.yield_local_to_soloist().await;
                         }
-                        if let Some(track) = engine.playback.apply_soloist_event(&session_ev.event) {
+                        if let Some(track) = engine.playback.apply_soloist_event(&session_ev.event)
+                        {
                             let _ = engine.events_tx.send(AppEvent::TrackChanged(track));
                         }
                         if let SoloistEvent::Error { message } = &session_ev.event {
@@ -183,6 +185,7 @@ impl AppEngine {
             handles.push(tokio::spawn(async move {
                 while rx.changed().await.is_ok() {
                     let snap = rx.borrow().clone();
+                    engine.playback.checkpoint_listen(false);
                     engine.discord.update_snapshot(snap.clone());
                     engine.scrobble.on_playback_snapshot(&snap).await;
                     let _ = engine.events_tx.send(AppEvent::PlaybackUpdated(snap));
@@ -260,6 +263,7 @@ impl AppEngine {
                 if snap.status == PlaybackStatus::Playing {
                     engine.scrobble.on_playback_snapshot(&snap).await;
                 }
+                engine.playback.checkpoint_listen(true);
                 engine.persist_volume();
                 if tick_count.is_multiple_of(6) {
                     engine.scrobble.flush_retries().await;
@@ -297,7 +301,8 @@ impl AppEngine {
                     continue;
                 }
                 let now = Instant::now();
-                if state.is_quota_paused(now) {
+                if state.is_quota_paused(now) || engine.api.quota_blocked_remaining_secs().is_some()
+                {
                     continue;
                 }
                 state.prune_hydration_cache(now);
@@ -320,20 +325,25 @@ async fn poll_soloist_active(engine: &AppEngine, state: &mut ConnectPollerState,
     let cur_missing_name = pb.current_track.as_ref().is_some_and(|t| {
         t.name.trim().is_empty() && !state.hydration_recently_attempted(&t.uri, now)
     });
-    let q_missing_name = q_snap.upcoming.iter().any(|t| {
-        t.name.trim().is_empty() && !state.hydration_recently_attempted(&t.uri, now)
-    });
+    let q_missing_name = q_snap
+        .upcoming
+        .iter()
+        .any(|t| t.name.trim().is_empty() && !state.hydration_recently_attempted(&t.uri, now));
     let anchor = format!(
         "{}|{}",
         cur_uri.as_deref().unwrap_or(""),
-        q_snap.upcoming.first().map(|t| t.uri.as_str()).unwrap_or("")
+        q_snap
+            .upcoming
+            .first()
+            .map(|t| t.uri.as_str())
+            .unwrap_or("")
     );
     let need_deep_queue = pb.status == PlaybackStatus::Playing
         && !anchor.is_empty()
         && state.last_deep_queue_anchor.as_deref() != Some(anchor.as_str())
         && q_snap.upcoming.len() <= 10;
-    let need_split_brain_probe =
-        now.saturating_duration_since(state.last_split_brain_check) >= Duration::from_secs(SPLIT_BRAIN_PROBE_SECS);
+    let need_split_brain_probe = now.saturating_duration_since(state.last_split_brain_check)
+        >= Duration::from_secs(SPLIT_BRAIN_PROBE_SECS);
 
     if !cur_missing_name
         && !q_missing_name
@@ -375,6 +385,9 @@ async fn poll_soloist_active(engine: &AppEngine, state: &mut ConnectPollerState,
         state.last_deep_queue_anchor = Some(anchor);
         match engine.api.queue().await {
             Ok(q) => {
+                let Some(_guard) = engine.playback.guard_queue_response(&pb).await else {
+                    return;
+                };
                 engine
                     .playback
                     .hydrate_from_connect_queue(q.currently_playing.as_ref(), &q.queue);
@@ -425,13 +438,21 @@ async fn poll_remote_connect(engine: &AppEngine, state: &mut ConnectPollerState,
         return;
     }
     let snap_after = engine.playback.snapshot();
-    if snap_after.status != PlaybackStatus::Playing {
+    if snap_after.status != PlaybackStatus::Playing
+        || !matches!(
+            snap_after.target,
+            crate::PlaybackTarget::RemoteConnect { .. }
+        )
+    {
         return;
     }
     state.last_paused_connect_poll = None;
 
     match engine.api.queue().await {
         Ok(q) => {
+            let Some(_guard) = engine.playback.guard_queue_response(&snap_after).await else {
+                return;
+            };
             let upcoming: Vec<TrackRef> = q.queue.iter().map(TrackRef::from_api_track).collect();
             let cur_uri = snap_after.current_track.map(|t| t.uri);
             let active_auto =

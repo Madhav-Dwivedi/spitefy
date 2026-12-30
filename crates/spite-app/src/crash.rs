@@ -203,7 +203,10 @@ mod tests {
     #[test]
     fn formats_utc_and_crash_report_cleanly() {
         assert_eq!(format_utc_timestamp(0), "1970-01-01 00:00:00 UTC");
-        assert_eq!(format_utc_timestamp(1_766_100_000), "2025-12-18 23:20:00 UTC");
+        assert_eq!(
+            format_utc_timestamp(1_766_100_000),
+            "2025-12-18 23:20:00 UTC"
+        );
         let report = format_crash_report(
             1_766_100_000,
             "panic",

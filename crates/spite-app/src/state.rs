@@ -73,7 +73,11 @@ impl TrackSelectionState {
     pub fn handle_click(&mut self, idx: usize, ctrl: bool, shift: bool) {
         if shift {
             let start = self.anchor.unwrap_or(idx);
-            let (lo, hi) = if start <= idx { (start, idx) } else { (idx, start) };
+            let (lo, hi) = if start <= idx {
+                (start, idx)
+            } else {
+                (idx, start)
+            };
             if !ctrl {
                 self.selected.clear();
             }
@@ -195,9 +199,14 @@ pub struct SleepTimer {
     pub end_time_secs: Option<f64>,
     pub after_current_track: bool,
     pub last_track_uri: Option<String>,
+    pub last_generation: u64,
 }
 
 impl SleepTimer {
+    pub fn crossed_boundary(&self, uri: &Option<String>, generation: u64) -> bool {
+        uri.is_some() && (self.last_track_uri != *uri || self.last_generation != generation)
+    }
+
     pub fn is_active(&self) -> bool {
         self.end_time_secs.is_some() || self.after_current_track
     }
@@ -348,6 +357,7 @@ pub struct UiState {
     pub release_radar_notified: bool,
     pub theme_studio: crate::views::theme_studio::ThemeStudioDraft,
 
+    pub pending_playlist_edits: HashSet<String>,
     pub playlist_detail: Option<Arc<Playlist>>,
     pub playlist_following: Option<bool>,
     pub playlist_sort: TrackSort,
@@ -401,6 +411,7 @@ pub struct UiState {
     pub page_insets: [f32; 2],
 
     pub setup_step: SetupStep,
+    pub setup_saving: bool,
     pub setup_client_id_input: String,
     pub soloist_key_input: String,
     pub lb_user_input: String,
@@ -489,15 +500,34 @@ pub struct UiState {
 }
 
 impl UiState {
+    pub fn remove_liked_track(&mut self, id: &str) {
+        self.saved_track_ids.remove(id);
+        Arc::make_mut(&mut self.saved_tracks).retain(|t| t.id != id);
+        self.library.saved_tracks_total = self.library.saved_tracks_total.saturating_sub(1);
+    }
+
+    pub fn refresh_stats_after_import(&mut self) -> StatsRange {
+        self.loading_stats = true;
+        self.stats_range
+    }
+
     pub fn new(initial_app: AppState, dotenv_client_id: Option<String>) -> Self {
-        let initial_route = if initial_app.settings.setup_completed {
-            Route::Home
-        } else {
+        // Offline first-run users should reopen their library instead of a sign-in prompt.
+        let offline = initial_app.settings.setup_completed
+            && !initial_app.auth.connected
+            && initial_app.settings.spotify_client_id.is_empty();
+        let initial_route = if !initial_app.settings.setup_completed {
             Route::Setup
+        } else if offline {
+            Route::Library
+        } else {
+            Route::Home
         };
         let setup_step = SetupStep::default_for(&initial_app);
         let client_id_prefill = if !initial_app.settings.spotify_client_id.is_empty() {
             initial_app.settings.spotify_client_id.clone()
+        } else if !initial_app.auth.client_id.is_empty() {
+            initial_app.auth.client_id.clone()
         } else {
             dotenv_client_id.unwrap_or_default()
         };
@@ -557,7 +587,11 @@ impl UiState {
             search: SearchBundle::default(),
             library: LibraryOverview::default(),
             library_loaded: false,
-            library_tab: LibraryTab::Playlists,
+            library_tab: if offline {
+                LibraryTab::LocalFiles
+            } else {
+                LibraryTab::Playlists
+            },
             liked_sort: TrackSort::Default,
             local_tracks: Arc::default(),
             saved_tracks: Arc::default(),
@@ -582,6 +616,7 @@ impl UiState {
             last_notified_track_uri,
             release_radar_notified: false,
             theme_studio: crate::views::theme_studio::ThemeStudioDraft::default(),
+            pending_playlist_edits: HashSet::new(),
             playlist_detail: None,
             playlist_following: None,
             playlist_sort: TrackSort::Default,
@@ -628,6 +663,7 @@ impl UiState {
             page_scrolled: 0.0,
             page_insets: [72.0, 96.0],
             setup_step,
+            setup_saving: false,
             setup_client_id_input: client_id_prefill,
             soloist_key_input: String::new(),
             lb_user_input,
@@ -711,6 +747,9 @@ impl UiState {
         if next == Route::Setup {
             self.setup_step = SetupStep::default_for(&self.app);
         }
+        if self.route == Route::Setup {
+            self.soloist_key_input.clear();
+        }
         let prev = std::mem::replace(&mut self.route, next);
         self.back_stack.push(prev);
         if self.back_stack.len() > 50 {
@@ -761,12 +800,7 @@ impl UiState {
         self.duplicate_add_confirm = None;
     }
 
-    pub fn open_context_menu(
-        &mut self,
-        ctx: &egui::Context,
-        pos: Pos2,
-        target: ContextMenuTarget,
-    ) {
+    pub fn open_context_menu(&mut self, ctx: &egui::Context, pos: Pos2, target: ContextMenuTarget) {
         self.context_menu = Some(ContextMenuState {
             pos,
             target,
@@ -785,6 +819,7 @@ impl UiState {
         self.discover = DiscoverFeed::default();
         self.discover_loaded = false;
         self.search = SearchBundle::default();
+        self.pending_playlist_edits.clear();
         self.playlist_detail = None;
         self.playlist_following = None;
         self.album_detail = None;
@@ -826,7 +861,9 @@ impl UiState {
         let pos_ms = if is_playing && snap.position.timestamp_ms > 0 {
             snap.position.projected_clamped(true, duration_ms)
         } else {
-            snap.position.position_ms.min(duration_ms.max(snap.position.position_ms))
+            snap.position
+                .position_ms
+                .min(duration_ms.max(snap.position.position_ms))
         };
         (pos_ms, duration_ms, is_playing)
     }
@@ -836,6 +873,41 @@ impl UiState {
 mod tests {
     use super::*;
     use crate::theme::format_ms;
+
+    #[test]
+    fn unlike_shifts_next_page_and_import_refreshes_selected_range() {
+        let mut state = UiState::new(AppState::default(), None);
+        state.library.saved_tracks_total = 60;
+        state.saved_tracks = Arc::new(
+            (0..30)
+                .map(|i| TrackRef {
+                    id: i.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        state.saved_track_ids.insert("4".into());
+        state.remove_liked_track("4");
+        assert_eq!(state.saved_tracks.len(), 29);
+        assert_eq!(state.saved_tracks[4].id, "5");
+        assert_eq!(state.library.saved_tracks_total, 59);
+        assert!(!state.saved_track_ids.contains("4"));
+        assert_eq!(state.refresh_stats_after_import(), StatsRange::Days30);
+        assert!(state.loading_stats);
+        state.stats_range = StatsRange::AllTime;
+        assert_eq!(state.refresh_stats_after_import(), StatsRange::AllTime);
+    }
+
+    #[test]
+    fn sleep_timer_detects_a_repeated_track() {
+        let timer = SleepTimer {
+            last_track_uri: Some("same".into()),
+            last_generation: 7,
+            ..Default::default()
+        };
+        assert!(!timer.crossed_boundary(&timer.last_track_uri, 7));
+        assert!(timer.crossed_boundary(&timer.last_track_uri, 8));
+    }
 
     #[test]
     fn track_selection_supports_ctrl_shift_and_clear() {

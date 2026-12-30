@@ -23,7 +23,10 @@ impl AppEngine {
         let connected = self.auth.status().connected;
 
         let radar = if connected {
-            self.discovery.release_radar(20, 8).await.unwrap_or_default()
+            self.discovery
+                .release_radar(20, 8)
+                .await
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -111,20 +114,22 @@ impl AppEngine {
         let top_artists =
             match read_cached_json::<Vec<Artist>>(&self.store, "spotify:top_artists:short_term") {
                 Some(v) => v,
-                None if connected => match self.api.top_artists(TimeRange::ShortTerm, 15, 0).await {
-                    Ok(p) => {
-                        if let Ok(json) = serde_json::to_string(&p.items) {
-                            let _ = self.store.set_api_cache(
-                                "spotify:top_artists:short_term",
-                                None,
-                                &json,
-                                6 * 3600,
-                            );
+                None if connected => {
+                    match self.api.top_artists(TimeRange::ShortTerm, 15, 0).await {
+                        Ok(p) => {
+                            if let Ok(json) = serde_json::to_string(&p.items) {
+                                let _ = self.store.set_api_cache(
+                                    "spotify:top_artists:short_term",
+                                    None,
+                                    &json,
+                                    6 * 3600,
+                                );
+                            }
+                            p.items
                         }
-                        p.items
+                        Err(_) => Vec::new(),
                     }
-                    Err(_) => Vec::new(),
-                },
+                }
                 None => Vec::new(),
             };
 

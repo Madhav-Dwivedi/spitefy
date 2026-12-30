@@ -425,8 +425,11 @@ fn decode_text(bytes: &[u8]) -> String {
     match bytes {
         [0xff, 0xfe, rest @ ..] => {
             let units: Vec<u16> = rest
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .collect();
             String::from_utf16_lossy(&units)
         }
@@ -484,11 +487,7 @@ impl FileTheme {
             self.text_dim = self.text_dim.or(Some(lerp_color(ink, bg, 0.28)));
             self.text_faint = self.text_faint.or(Some(lerp_color(ink, bg, 0.5)));
         } else if let Some(ink) = self.text {
-            let bg = if luma(ink) > 140.0 {
-                BG_DARK
-            } else {
-                BG_LIGHT
-            };
+            let bg = if luma(ink) > 140.0 { BG_DARK } else { BG_LIGHT };
             self.text_dim = self.text_dim.or(Some(lerp_color(ink, bg, 0.28)));
             self.text_faint = self.text_faint.or(Some(lerp_color(ink, bg, 0.5)));
         }
@@ -801,10 +800,7 @@ pub fn anim_bool_timed(
 // ------------------------------------------------------------------ Chrome & egui style
 
 pub fn apply_chrome(ctx: &egui::Context, p: &Preset) {
-    GLASS.store(
-        p.chrome.glass.clamp(0.0, 2.5).to_bits(),
-        Ordering::Relaxed,
-    );
+    GLASS.store(p.chrome.glass.clamp(0.0, 2.5).to_bits(), Ordering::Relaxed);
     let dim = preset::hex(&p.app.text_dim).unwrap_or(TEXT_DIM_DARK);
     DIM.store(u32::from_le_bytes(dim.to_array()), Ordering::Relaxed);
     TEXT_OVER.store(
@@ -889,7 +885,11 @@ fn visuals() -> Visuals {
         1.0,
         if p.app.menu_border > 0.0 {
             with_alpha(
-                if light() { Color32::BLACK } else { Color32::WHITE },
+                if light() {
+                    Color32::BLACK
+                } else {
+                    Color32::WHITE
+                },
                 p.app.menu_border,
             )
         } else {
@@ -1021,13 +1021,7 @@ mod tests {
 
     #[test]
     fn theme_files_parse_and_fill() {
-        let rgb = |v: u32| {
-            Some(Color32::from_rgb(
-                (v >> 16) as u8,
-                (v >> 8) as u8,
-                v as u8,
-            ))
-        };
+        let rgb = |v: u32| Some(Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8));
         let t = FileTheme::parse(
             "# wallust\naccent = #e0af68\nbackground: \"#1a1b26\"\nforeground = c0caf5\naux_foreground = #a9b1d6\n",
         );

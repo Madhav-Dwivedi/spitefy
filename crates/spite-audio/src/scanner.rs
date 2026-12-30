@@ -7,10 +7,7 @@ const MAX_SCAN_DEPTH: usize = 8;
 
 /// Recursively scans `dirs` (up to depth 8, skipping symlinks) for supported local
 /// audio files and returns deterministically sorted metadata.
-pub fn scan_directories(
-    dirs: &[PathBuf],
-    cover_cache_dir: Option<&Path>,
-) -> Vec<LocalTrackMeta> {
+pub fn scan_directories(dirs: &[PathBuf], cover_cache_dir: Option<&Path>) -> Vec<LocalTrackMeta> {
     let mut seen_paths: HashSet<String> = HashSet::new();
     let mut results = Vec::new();
 
@@ -192,7 +189,14 @@ mod tests {
 
         let keys: Vec<(&str, &str, Option<u32>, &str)> = scanned
             .iter()
-            .map(|m| (m.artist.as_str(), m.album.as_str(), m.track_number, m.title.as_str()))
+            .map(|m| {
+                (
+                    m.artist.as_str(),
+                    m.album.as_str(),
+                    m.track_number,
+                    m.title.as_str(),
+                )
+            })
             .collect();
         assert_eq!(
             keys,

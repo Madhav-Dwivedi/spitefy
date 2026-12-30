@@ -99,7 +99,7 @@ pub fn process_cover_rgba(width: u32, height: u32, rgba: &[u8]) -> ProcessedArt 
     let mut total_vivid_weight = 0.0_f32;
 
     let mut total_luma = 0.0_f32;
-    for px in small.chunks_exact(4) {
+    for px in small.as_chunks::<4>().0 {
         let r = px[0] / 255.0;
         let g = px[1] / 255.0;
         let b = px[2] / 255.0;
@@ -181,7 +181,7 @@ pub fn process_cover_rgba(width: u32, height: u32, rgba: &[u8]) -> ProcessedArt 
             raw_accent[1] * 110.0,
             raw_accent[2] * 110.0,
         ];
-        for px in small.chunks_exact_mut(4) {
+        for px in small.as_chunks_mut::<4>().0 {
             let luma = (0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2]) / 255.0;
             let pull = (1.0 - luma * 2.2).clamp(0.0, 0.45);
             px[0] = px[0] * (1.0 - pull) + tint[0] * pull;
@@ -258,7 +258,7 @@ mod tests {
     #[test]
     fn vivid_red_and_blue_covers_extract_matching_accents() {
         let mut red = vec![0_u8; 64 * 64 * 4];
-        for px in red.chunks_exact_mut(4) {
+        for px in red.as_chunks_mut::<4>().0 {
             px[0] = 220;
             px[1] = 35;
             px[2] = 45;
@@ -270,7 +270,7 @@ mod tests {
         assert!(art_r.accent.r() > art_r.accent.b().saturating_add(70));
 
         let mut blue = vec![0_u8; 64 * 64 * 4];
-        for px in blue.chunks_exact_mut(4) {
+        for px in blue.as_chunks_mut::<4>().0 {
             px[0] = 30;
             px[1] = 90;
             px[2] = 235;

@@ -1,6 +1,6 @@
 use egui::{
-    Color32, CornerRadius, CursorIcon, Frame, Id, Margin, Pos2, Rect, Response,
-    Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    Color32, CornerRadius, CursorIcon, Frame, Id, Margin, Pos2, Rect, Response, Sense, Stroke,
+    StrokeKind, Ui, pos2, vec2,
 };
 
 use crate::fonts;
@@ -19,9 +19,9 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool, accent: Color32) -> Respon
     } else {
         look.weight
     };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), fonts::weighted(w, 13.0), theme::text());
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), fonts::weighted(w, 13.0), theme::text());
     let desired = vec2((galley.size().x + 26.0).max(52.0), h);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let hv = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
@@ -161,7 +161,15 @@ pub fn secondary_btn(ui: &mut Ui, label: &str) -> Response {
 }
 
 pub fn ghost_icon_btn(ui: &mut Ui, glyph: char, glyph_px: f32, box_px: f32, tip: &str) -> Response {
-    ghost_icon_btn_colored(ui, glyph, glyph_px, box_px, theme::text_dim(), theme::text(), tip)
+    ghost_icon_btn_colored(
+        ui,
+        glyph,
+        glyph_px,
+        box_px,
+        theme::text_dim(),
+        theme::text(),
+        tip,
+    )
 }
 
 pub fn ghost_icon_btn_colored(
@@ -248,24 +256,9 @@ pub fn sort_tracks<T>(
     use crate::state::TrackSort;
     match sort {
         TrackSort::Default => {}
-        TrackSort::Title => items.sort_by(|a, b| {
-            key_fn(a)
-                .0
-                .to_lowercase()
-                .cmp(&key_fn(b).0.to_lowercase())
-        }),
-        TrackSort::Artist => items.sort_by(|a, b| {
-            key_fn(a)
-                .1
-                .to_lowercase()
-                .cmp(&key_fn(b).1.to_lowercase())
-        }),
-        TrackSort::Album => items.sort_by(|a, b| {
-            key_fn(a)
-                .2
-                .to_lowercase()
-                .cmp(&key_fn(b).2.to_lowercase())
-        }),
+        TrackSort::Title => items.sort_by_cached_key(|a| key_fn(a).0.to_lowercase()),
+        TrackSort::Artist => items.sort_by_cached_key(|a| key_fn(a).1.to_lowercase()),
+        TrackSort::Album => items.sort_by_cached_key(|a| key_fn(a).2.to_lowercase()),
         TrackSort::Duration => items.sort_by_key(|t| key_fn(t).3),
     }
 }
@@ -310,7 +303,8 @@ pub fn scrubber(
 ) -> ScrubberResult {
     let id = Id::unique(&id_salt);
     let hit_h = height.max(16.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(40.0), hit_h), Sense::click_and_drag());
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(width.max(40.0), hit_h), Sense::click_and_drag());
     let drag_id = id.with("drag_f");
     let max_f = max_ms.max(1) as f32;
     let mut frac = if enabled && (resp.dragged() || resp.drag_stopped()) {
@@ -339,7 +333,12 @@ pub fn scrubber(
     let hover_frac = resp
         .hover_pos()
         .map(|p| ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0));
-    let hv = theme::anim_bool(ui.ctx(), id.with("h"), resp.hovered() || resp.dragged(), 0.12);
+    let hv = theme::anim_bool(
+        ui.ctx(),
+        id.with("h"),
+        resp.hovered() || resp.dragged(),
+        0.12,
+    );
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -355,7 +354,8 @@ pub fn scrubber(
         );
         if enabled && thumb_px > 0.0 && (hv > 0.05 || thumb_px >= 6.0) {
             let r = thumb_px * (0.42 + 0.18 * hv);
-            let thumb_x = (bar.left() + fill_w).clamp(bar.left() + r, (bar.right() - r).max(bar.left() + r));
+            let thumb_x =
+                (bar.left() + fill_w).clamp(bar.left() + r, (bar.right() - r).max(bar.left() + r));
             p.circle_filled(pos2(thumb_x, bar.center().y), r, thumb_col);
         }
     }
@@ -391,7 +391,10 @@ pub fn paint_loader(ui: &Ui, center: Pos2, radius: f32, color: Color32) {
     let mut pts = Vec::with_capacity(20);
     for i in 0..=18 {
         let a = start + sweep * (i as f32 / 18.0);
-        pts.push(pos2(center.x + radius * a.cos(), center.y + radius * a.sin()));
+        pts.push(pos2(
+            center.x + radius * a.cos(),
+            center.y + radius * a.sin(),
+        ));
     }
     p.add(egui::Shape::line(pts, Stroke::new(2.0, color)));
     ui.ctx().request_repaint();
@@ -426,7 +429,10 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool, accent: Color32) -> Response {
         }
         let knob_d = look.knob.unwrap_or(size.y - 6.0);
         let pad = (size.y - knob_d) * 0.5;
-        let x = egui::lerp(rect.left() + pad + knob_d * 0.5..=rect.right() - pad - knob_d * 0.5, t);
+        let x = egui::lerp(
+            rect.left() + pad + knob_d * 0.5..=rect.right() - pad - knob_d * 0.5,
+            t,
+        );
         let off_knob = if theme::light() {
             Color32::WHITE
         } else {

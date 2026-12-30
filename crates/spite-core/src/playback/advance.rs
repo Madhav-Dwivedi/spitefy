@@ -38,7 +38,11 @@ fn plan_handoff(head_uri: Option<&str>, remaining_ms: u32, soloist_queue_busy: b
         Some(_) if soloist_queue_busy => (SWITCH_LEAD_MS, Handoff::PlayOnSoloist),
         Some(_) => (QUEUE_LEAD_MS, Handoff::QueueOnSoloist),
     };
-    if remaining_ms <= lead { action } else { Handoff::Wait }
+    if remaining_ms <= lead {
+        action
+    } else {
+        Handoff::Wait
+    }
 }
 
 impl PlaybackController {
@@ -50,15 +54,20 @@ impl PlaybackController {
                 && snap.status == PlaybackStatus::Playing
                 && snap.repeat != RepeatMode::Track
         };
-        watching
-            && (!self.virtual_queue.lock().items().is_empty() || self.is_inside_local_list())
+        watching && (!self.virtual_queue.lock().items().is_empty() || self.is_inside_local_list())
     }
 
     /// True while Soloist plays a Spotify track that sits between entries of `local_queue`.
     pub(super) fn is_inside_local_list(&self) -> bool {
         let bridge = self.local_list_bridge.lock().clone();
         bridge.is_some()
-            && self.snapshot_tx.borrow().current_track.as_ref().map(|t| &t.uri) == bridge.as_ref()
+            && self
+                .snapshot_tx
+                .borrow()
+                .current_track
+                .as_ref()
+                .map(|t| &t.uri)
+                == bridge.as_ref()
             && !self.local_queue.lock().0.is_empty()
     }
 
@@ -164,8 +173,15 @@ impl PlaybackController {
     pub(super) async fn continue_local_list(&self) -> Result<(), PlaybackError> {
         *self.local_list_bridge.lock() = None;
         self.step_local_unlocked(true, false).await?;
-        self.pause_soloist_for_local().await;
+        // A consecutive Spotify entry has already sent PlayUri to Soloist.
+        if self.left_soloist_after_step() {
+            self.pause_soloist_for_local().await;
+        }
         Ok(())
+    }
+
+    pub(super) fn left_soloist_after_step(&self) -> bool {
+        self.local_list_bridge.lock().is_none()
     }
 
     async fn pause_soloist_for_local(&self) {

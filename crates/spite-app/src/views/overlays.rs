@@ -132,9 +132,7 @@ pub fn draw_command_palette(
                             vec2((inner_w - 86.0).max(160.0), 28.0),
                             TextEdit::singleline(&mut state.command_palette_query)
                                 .frame(Frame::NONE)
-                                .hint_text(
-                                    "Jump to playlists, tracks, themes, actions, or search…",
-                                )
+                                .hint_text("Jump to playlists, tracks, themes, actions, or search…")
                                 .font(fonts::regular(14.5)),
                         );
                         if state.command_palette_query != prev_q {
@@ -166,7 +164,8 @@ pub fn draw_command_palette(
                             state.command_palette_selected =
                                 (state.command_palette_selected + 1) % entries.len();
                         } else if arrow_up {
-                            state.command_palette_selected = if state.command_palette_selected == 0 {
+                            state.command_palette_selected = if state.command_palette_selected == 0
+                            {
                                 entries.len() - 1
                             } else {
                                 state.command_palette_selected - 1
@@ -200,10 +199,8 @@ pub fn draw_command_palette(
                             .show(ui, |ui| {
                                 for (idx, entry) in entries.iter().enumerate() {
                                     let selected = idx == state.command_palette_selected;
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        vec2(inner_w, 42.0),
-                                        Sense::click(),
-                                    );
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(vec2(inner_w, 42.0), Sense::click());
                                     if resp.hovered() {
                                         state.command_palette_selected = idx;
                                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -237,7 +234,8 @@ pub fn draw_command_palette(
 
                                         let text_x = rect.left() + 38.0;
                                         let badge_reserve = 78.0;
-                                        let row_text_w = (rect.right() - text_x - badge_reserve).max(80.0);
+                                        let row_text_w =
+                                            (rect.right() - text_x - badge_reserve).max(80.0);
                                         let title_font = if selected {
                                             fonts::semibold(13.5)
                                         } else {
@@ -251,13 +249,18 @@ pub fn draw_command_palette(
                                             row_text_w,
                                         );
                                         let mut row_clip = p.clone();
-                                        row_clip.set_clip_rect(p.clip_rect().intersect(Rect::from_min_size(
-                                            pos2(text_x, rect.top() + 2.0),
-                                            vec2(row_text_w, rect.height() - 4.0),
-                                        )));
+                                        row_clip.set_clip_rect(p.clip_rect().intersect(
+                                            Rect::from_min_size(
+                                                pos2(text_x, rect.top() + 2.0),
+                                                vec2(row_text_w, rect.height() - 4.0),
+                                            ),
+                                        ));
                                         if entry.subtitle.is_empty() {
                                             row_clip.galley(
-                                                pos2(text_x, rect.center().y - t_gal.size().y * 0.5),
+                                                pos2(
+                                                    text_x,
+                                                    rect.center().y - t_gal.size().y * 0.5,
+                                                ),
                                                 t_gal,
                                                 theme::text(),
                                             );
@@ -269,9 +272,14 @@ pub fn draw_command_palette(
                                                 theme::text_dim(),
                                                 row_text_w,
                                             );
-                                            let top = rect.center().y - (t_gal.size().y + 2.0 + s_gal.size().y) * 0.5;
+                                            let top = rect.center().y
+                                                - (t_gal.size().y + 2.0 + s_gal.size().y) * 0.5;
                                             let t_h = t_gal.size().y;
-                                            row_clip.galley(pos2(text_x, top), t_gal, theme::text());
+                                            row_clip.galley(
+                                                pos2(text_x, top),
+                                                t_gal,
+                                                theme::text(),
+                                            );
                                             row_clip.galley(
                                                 pos2(text_x, top + t_h + 2.0),
                                                 s_gal,
@@ -301,7 +309,8 @@ pub fn draw_command_palette(
                     }
 
                     if chosen_action.is_none() && enter_pressed && !entries.is_empty() {
-                        chosen_action = Some(entries[state.command_palette_selected].action.clone());
+                        chosen_action =
+                            Some(entries[state.command_palette_selected].action.clone());
                     }
                 });
         });
@@ -441,7 +450,11 @@ fn build_palette_entries(state: &UiState) -> Vec<PaletteEntry> {
         ),
         (
             if is_playing { icon::PAUSE } else { icon::PLAY },
-            if is_playing { "Pause Playback" } else { "Resume Playback" },
+            if is_playing {
+                "Pause Playback"
+            } else {
+                "Resume Playback"
+            },
             "Play or pause active Spotify playback (Space)",
             "Action",
             PaletteAction::PlayPause,
@@ -813,6 +826,7 @@ fn execute_palette_action(
         PaletteAction::SleepEndOfTrack => {
             state.sleep_timer.end_time_secs = None;
             state.sleep_timer.after_current_track = true;
+            state.sleep_timer.last_generation = state.app.playback.generation;
             state.sleep_timer.last_track_uri = state
                 .app
                 .playback

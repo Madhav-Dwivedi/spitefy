@@ -70,7 +70,12 @@ impl GroupBy {
 
     fn name_of(self, track: &TrackRef) -> String {
         let or = |name: &str, fallback: &str| {
-            if name.trim().is_empty() { fallback } else { name }.to_owned()
+            if name.trim().is_empty() {
+                fallback
+            } else {
+                name
+            }
+            .to_owned()
         };
         match self {
             Self::Album => or(&track.album_name, "Unknown Album"),
@@ -312,7 +317,7 @@ pub fn visible_rows(
 pub struct PlaylistPicks {
     /// URI and which occurrence of it (0 = first).
     pub entries: Vec<(String, usize)>,
-    /// Spotify removes every copy of a URI, so copies that were not picked must be put back.
+    /// Verify all occurrences before deleting from a partial list or a repeated URI.
     pub keep_other_copies: bool,
 }
 
@@ -344,7 +349,24 @@ impl PlaylistPicks {
 }
 
 impl UiState {
-    /// Removes entries of the open playlist, on screen right away and then on Spotify.
+    pub fn begin_playlist_edit(&mut self, id: &str) -> bool {
+        if !self.pending_playlist_edits.insert(id.to_owned()) {
+            self.set_error("Wait for the playlist edit to finish.");
+            return false;
+        }
+        true
+    }
+
+    pub fn finish_playlist_edit(&mut self, id: &str) {
+        self.pending_playlist_edits.remove(id);
+        if self.playlist_detail.as_ref().is_some_and(|pl| pl.id == id) {
+            self.playlist_detail = None;
+            self.playlist_drag = None;
+            self.track_selection.clear();
+        }
+    }
+
+    /// Keep the last acknowledged rows until the server confirms the edit.
     pub fn remove_playlist_entries(
         &mut self,
         playlist_id: &str,
@@ -364,13 +386,8 @@ impl UiState {
             return;
         }
         let snapshot_id = (!playlist.snapshot_id.is_empty()).then(|| playlist.snapshot_id.clone());
-        if let Some(paging) = Arc::make_mut(playlist).items.as_mut() {
-            let mut position = 0;
-            paging.items.retain(|_| {
-                position += 1;
-                !positions.contains(&(position - 1))
-            });
-            paging.total = paging.total.saturating_sub(picks.entries.len() as u32);
+        if !self.begin_playlist_edit(playlist_id) {
+            return;
         }
         reqs.push(UiRequest::RemoveFromPlaylist {
             playlist_id: playlist_id.to_owned(),
@@ -458,8 +475,14 @@ mod tests {
                 if *entries == [("x".to_owned(), 1)]
         ));
         let shown = state.playlist_detail.as_ref().unwrap();
-        assert_eq!(shown.item_list().len(), 3);
-        assert_eq!(shown.total_items(), 3);
+        assert_eq!(shown.item_list().len(), 4);
+        assert_eq!(shown.total_items(), 4);
+        assert!(!state.begin_playlist_edit("p"));
+        state.remove_playlist_entries("p", &[0], &mut reqs);
+        assert_eq!(reqs.len(), 1);
+        state.finish_playlist_edit("p");
+        assert!(state.playlist_detail.is_none());
+        assert!(state.pending_playlist_edits.is_empty());
 
         // All copies picked and everything loaded: a plain removal is enough.
         let all = PlaylistPicks::new(&playlist(&["x", "y", "x"], 3), &[0, 2]);

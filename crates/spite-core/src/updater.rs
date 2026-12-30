@@ -4,7 +4,7 @@
 //! Windows release archive + `SHA256SUMS.txt`, verifies the SHA-256 digest, and
 //! stages a safe rename-in-place binary swap (`spitefy.exe` -> `spitefy.exe.old`).
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -228,7 +228,8 @@ pub(crate) async fn check_latest_release_at(
         .await
         .map_err(|e| format!("invalid GitHub release JSON: {e}"))?;
 
-    if release.draft || release.prerelease || !is_newer_version(current_version, &release.tag_name) {
+    if release.draft || release.prerelease || !is_newer_version(current_version, &release.tag_name)
+    {
         return Ok(UpdateCheckOutcome::UpToDate);
     }
 
@@ -329,7 +330,10 @@ pub async fn download_and_stage_windows(
     // 1. Download zip archive with progress updates.
     let resp = http
         .get(&release.zip_url)
-        .header("User-Agent", format!("spitefy/{}", env!("CARGO_PKG_VERSION")))
+        .header(
+            "User-Agent",
+            format!("spitefy/{}", env!("CARGO_PKG_VERSION")),
+        )
         .timeout(Duration::from_secs(300))
         .send()
         .await
@@ -383,7 +387,10 @@ pub async fn download_and_stage_windows(
     }
     let sums_resp = http
         .get(sums_url)
-        .header("User-Agent", format!("spitefy/{}", env!("CARGO_PKG_VERSION")))
+        .header(
+            "User-Agent",
+            format!("spitefy/{}", env!("CARGO_PKG_VERSION")),
+        )
         .timeout(Duration::from_secs(30))
         .send()
         .await
@@ -439,8 +446,8 @@ pub fn apply_zip_to_exe_dir(
         .unwrap_or("spitefy.exe");
 
     // Extract spitefy.exe (and optional spite-cli.exe) from archive.
-    let file = std::fs::File::open(zip_path)
-        .map_err(|e| format!("failed to open update archive: {e}"))?;
+    let file =
+        std::fs::File::open(zip_path).map_err(|e| format!("failed to open update archive: {e}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("invalid update zip archive: {e}"))?;
 
@@ -464,7 +471,8 @@ pub fn apply_zip_to_exe_dir(
                 .map_err(|e| format!("failed creating staged binary: {e}"))?;
             std::io::copy(&mut entry, &mut out)
                 .map_err(|e| format!("failed extracting spitefy.exe: {e}"))?;
-            out.flush().ok();
+            out.sync_all()
+                .map_err(|e| format!("failed syncing extracted binary: {e}"))?;
             extracted_main = Some(dest);
         } else if base.eq_ignore_ascii_case("spite-cli.exe") {
             let dest = stage_dir.join("spite-cli.exe.new");
@@ -472,58 +480,105 @@ pub fn apply_zip_to_exe_dir(
                 .map_err(|e| format!("failed creating staged CLI binary: {e}"))?;
             std::io::copy(&mut entry, &mut out)
                 .map_err(|e| format!("failed extracting spite-cli.exe: {e}"))?;
-            out.flush().ok();
+            out.sync_all()
+                .map_err(|e| format!("failed syncing extracted binary: {e}"))?;
             extracted_cli = Some(dest);
         }
     }
 
-    let staged_main = extracted_main
-        .ok_or_else(|| "update archive did not contain spitefy.exe".to_owned())?;
+    let staged_main =
+        extracted_main.ok_or_else(|| "update archive did not contain spitefy.exe".to_owned())?;
 
-    // Swap current executable via rename-to-.old (supported on Windows for running EXEs).
-    let old_main = exe_dir.join(format!("{exe_name}.old"));
-    let _ = std::fs::remove_file(&old_main);
-    if current_exe.exists() {
-        std::fs::rename(current_exe, &old_main).map_err(|e| {
-            format!(
-                "cannot replace {} (folder may be read-only — download manually from GitHub Releases): {e}",
-                current_exe.display()
-            )
-        })?;
+    install_binary(&staged_main, current_exe)?;
+    let cli = exe_dir.join("spite-cli.exe");
+    if let Some(staged) = extracted_cli
+        && cli.is_file()
+        && let Err(e) = install_binary(&staged, &cli)
+    {
+        restore_binary(current_exe).map_err(|rollback| format!("{e}. {rollback}"))?;
+        return Err(e);
     }
-
-    if let Err(err) = copy_or_move(&staged_main, current_exe) {
-        // Roll back if moving the new executable failed.
-        let _ = std::fs::rename(&old_main, current_exe);
-        return Err(format!("failed installing new executable: {err}"));
-    }
-
-    // Update sibling spite-cli.exe if it already exists next to spitefy.exe.
-    if let Some(staged_cli) = extracted_cli {
-        let cli_target = exe_dir.join("spite-cli.exe");
-        if cli_target.exists() {
-            let old_cli = exe_dir.join("spite-cli.exe.old");
-            let _ = std::fs::remove_file(&old_cli);
-            if std::fs::rename(&cli_target, &old_cli).is_ok()
-                && copy_or_move(&staged_cli, &cli_target).is_err()
-            {
-                let _ = std::fs::rename(&old_cli, &cli_target);
-            }
-        }
-    }
-
     Ok(current_exe.to_path_buf())
 }
 
-fn copy_or_move(src: &Path, dst: &Path) -> std::io::Result<()> {
-    match std::fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            std::fs::copy(src, dst)?;
-            let _ = std::fs::remove_file(src);
-            Ok(())
-        }
+fn backup_path(dst: &Path) -> PathBuf {
+    dst.with_added_extension("old")
+}
+
+fn restore_binary(dst: &Path) -> Result<(), String> {
+    let backup = backup_path(dst);
+    std::fs::rename(&backup, dst).map_err(|e| {
+        format!(
+            "Failed to restore {} from {}: {e}",
+            dst.display(),
+            backup.display()
+        )
+    })
+}
+
+fn install_binary(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut input =
+        std::fs::File::open(src).map_err(|e| format!("Cannot open {}: {e}", src.display()))?;
+    stage_and_swap(&mut input, dst).map_err(|e| format!("Cannot install {}: {e}", dst.display()))
+}
+
+// The download directory may be on another drive. Finish copying beside
+// the live executable before moving it, so both renames stay on one volume.
+fn stage_and_swap(input: &mut impl Read, dst: &Path) -> Result<(), String> {
+    let temp = dst.with_added_extension(format!("{}.new", std::process::id()));
+    let backup = backup_path(dst);
+    if backup.exists() {
+        return Err(format!(
+            "Previous update backup still present at {}",
+            backup.display()
+        ));
     }
+    let mut output = std::fs::File::create_new(&temp).map_err(|e| e.to_string())?;
+    let result = (|| {
+        let size = std::io::copy(input, &mut output).map_err(|e| e.to_string())?;
+        if size == 0 {
+            return Err("Empty update binary".into());
+        }
+        output.sync_all().map_err(|e| e.to_string())?;
+        drop(output);
+        std::fs::rename(dst, &backup).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::rename(&temp, dst) {
+            restore_binary(dst)?;
+            return Err(e.to_string());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
+}
+
+/// Restore the previous binaries if Windows refuses to launch the update.
+pub fn relaunch_update(exe: &Path) -> Result<(), String> {
+    relaunch_with(exe, |path| {
+        std::process::Command::new(path).spawn().map(|_| ())
+    })
+}
+
+fn relaunch_with(
+    exe: &Path,
+    mut launch: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let Err(error) = launch(exe) else {
+        return Ok(());
+    };
+    restore_binary(exe)?;
+    let cli = exe.with_file_name("spite-cli.exe");
+    if backup_path(&cli).is_file() {
+        restore_binary(&cli)?;
+    }
+    launch(exe).map_err(|e| {
+        format!("Update failed to start ({error}), previous version also failed: {e}")
+    })?;
+    Err(format!(
+        "Update failed to start ({error}). Restored and launched previous version."
+    ))
 }
 
 /// Removes leftover `*.old` binaries from a prior in-app self-update.
@@ -540,6 +595,42 @@ pub fn cleanup_old_binaries(current_exe: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn interrupted_copy_and_failed_launch_keep_working_binaries() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("interrupted copy"))
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("spite_rollback_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("spitefy.exe");
+        let cli = dir.join("spite-cli.exe");
+        for dst in [&exe, &cli] {
+            std::fs::write(dst, b"original").unwrap();
+            assert!(stage_and_swap(&mut (&b"partial"[..]).chain(Broken), dst).is_err());
+            assert_eq!(std::fs::read(dst).unwrap(), b"original");
+            assert!(!backup_path(dst).exists());
+            stage_and_swap(&mut &b"replacement"[..], dst).unwrap();
+        }
+        let mut attempts = 0;
+        let err = relaunch_with(&exe, |path| {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(std::io::Error::other("bad image"));
+            }
+            assert_eq!(std::fs::read(path)?, b"original");
+            assert_eq!(std::fs::read(&cli)?, b"original");
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 2);
+        assert!(err.contains("Restored"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn semver_parsing_and_comparison_work() {

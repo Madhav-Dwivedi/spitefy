@@ -291,10 +291,8 @@ impl DiscoveryEngine {
         };
 
         for (idx, (genre_label, cluster_artists)) in clusters.into_iter().enumerate() {
-            let cluster_lower: HashSet<String> = cluster_artists
-                .iter()
-                .map(|a| a.to_lowercase())
-                .collect();
+            let cluster_lower: HashSet<String> =
+                cluster_artists.iter().map(|a| a.to_lowercase()).collect();
             let mut scored_pool: Vec<(f64, Track)> = combined_user_pool
                 .iter()
                 .filter(|t| {
@@ -418,17 +416,18 @@ impl DiscoveryEngine {
         }
 
         if weekly_pool.len() < 12
-            && let Some(seed_art) = profile
-                .top_artists
-                .first()
-                .map(|a| a.name.clone())
-                .or_else(|| {
-                    profile
-                        .short_term_tracks
-                        .first()
-                        .and_then(|t| t.artists.first())
-                        .map(|a| a.name.clone())
-                })
+            && let Some(seed_art) =
+                profile
+                    .top_artists
+                    .first()
+                    .map(|a| a.name.clone())
+                    .or_else(|| {
+                        profile
+                            .short_term_tracks
+                            .first()
+                            .and_then(|t| t.artists.first())
+                            .map(|a| a.name.clone())
+                    })
             && let Ok(deep_mix) = self
                 .build_radio(RadioOptions {
                     seed: RadioSeed::Artist { name: seed_art },

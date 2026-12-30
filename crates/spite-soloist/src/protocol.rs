@@ -66,24 +66,30 @@ pub fn encode_commands(command: &SoloistCommand) -> Vec<String> {
         SoloistCommand::Prev => {
             vec![json!({"type": "command", "command": "skip_prev"}).to_string()]
         }
-        SoloistCommand::Seek(position_ms) => vec![json!({
-            "type": "command",
-            "command": "seek",
-            "position_ms": position_ms,
-        })
-        .to_string()],
-        SoloistCommand::SetVolume(volume) => vec![json!({
-            "type": "command",
-            "command": "set_volume",
-            "volume": (*volume).min(100),
-        })
-        .to_string()],
-        SoloistCommand::SetShuffle(enabled) => vec![json!({
-            "type": "command",
-            "command": "set_shuffle",
-            "enabled": enabled,
-        })
-        .to_string()],
+        SoloistCommand::Seek(position_ms) => vec![
+            json!({
+                "type": "command",
+                "command": "seek",
+                "position_ms": position_ms,
+            })
+            .to_string(),
+        ],
+        SoloistCommand::SetVolume(volume) => vec![
+            json!({
+                "type": "command",
+                "command": "set_volume",
+                "volume": (*volume).min(100),
+            })
+            .to_string(),
+        ],
+        SoloistCommand::SetShuffle(enabled) => vec![
+            json!({
+                "type": "command",
+                "command": "set_shuffle",
+                "enabled": enabled,
+            })
+            .to_string(),
+        ],
         SoloistCommand::SetRepeat(mode) => match mode {
             RepeatMode::Track => vec![
                 json!({"type": "command", "command": "set_repeat_context", "enabled": false})
@@ -104,12 +110,14 @@ pub fn encode_commands(command: &SoloistCommand) -> Vec<String> {
                     .to_string(),
             ],
         },
-        SoloistCommand::AddToQueue(uri) => vec![json!({
-            "type": "command",
-            "command": "add_to_queue",
-            "uri": uri,
-        })
-        .to_string()],
+        SoloistCommand::AddToQueue(uri) => vec![
+            json!({
+                "type": "command",
+                "command": "add_to_queue",
+                "uri": uri,
+            })
+            .to_string(),
+        ],
         SoloistCommand::Activate => {
             vec![json!({"type": "command", "command": "activate"}).to_string()]
         }
@@ -361,9 +369,10 @@ fn parse_entity(value: Option<&Value>) -> SoloistEntity {
         .and_then(|p| p.get("content_ratings"))
         .and_then(Value::as_array)
         .is_some_and(|ratings| {
-            ratings
-                .iter()
-                .any(|r| r.as_str().is_some_and(|s| s.eq_ignore_ascii_case("explicit")))
+            ratings.iter().any(|r| {
+                r.as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("explicit"))
+            })
         });
     SoloistEntity {
         uri,
@@ -389,10 +398,7 @@ fn parse_position(value: Option<&Value>) -> SoloistPosition {
             .and_then(Value::as_u64)
             .unwrap_or(0)
             .min(u64::from(u32::MAX)) as u32,
-        timestamp_ms: obj
-            .get("timestamp_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        timestamp_ms: obj.get("timestamp_ms").and_then(Value::as_u64).unwrap_or(0),
         speed: obj.get("speed").and_then(Value::as_f64).unwrap_or(1.0),
     }
 }
@@ -442,7 +448,9 @@ pub fn parse_event(text: &str) -> Option<SoloistEvent> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 repeat: RepeatMode::from_wire(
-                    options.and_then(|o| o.get("repeat")).and_then(Value::as_str),
+                    options
+                        .and_then(|o| o.get("repeat"))
+                        .and_then(Value::as_str),
                 ),
             })))
         }
@@ -488,7 +496,9 @@ pub fn parse_event(text: &str) -> Option<SoloistEvent> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 repeat: RepeatMode::from_wire(
-                    options.and_then(|o| o.get("repeat")).and_then(Value::as_str),
+                    options
+                        .and_then(|o| o.get("repeat"))
+                        .and_then(Value::as_str),
                 ),
             })
         }
@@ -681,8 +691,14 @@ mod tests {
             other => panic!("unexpected queue event: {other:?}"),
         }
 
-        match parse_event(r#"{"type":"auth_state","logged_in":true,"is_active":false,"device_name":"spitefy"}"#) {
-            Some(SoloistEvent::AuthState { logged_in, is_active, device_name }) => {
+        match parse_event(
+            r#"{"type":"auth_state","logged_in":true,"is_active":false,"device_name":"spitefy"}"#,
+        ) {
+            Some(SoloistEvent::AuthState {
+                logged_in,
+                is_active,
+                device_name,
+            }) => {
                 assert!(logged_in);
                 assert!(!is_active);
                 assert_eq!(device_name, "spitefy");

@@ -64,7 +64,10 @@ impl Bridge {
             rt.spawn(async move {
                 while state_rx.changed().await.is_ok() {
                     let next = state_rx.borrow().clone();
-                    if res_tx.send(UiResponse::StateChanged(Box::new(next))).is_err() {
+                    if res_tx
+                        .send(UiResponse::StateChanged(Box::new(next)))
+                        .is_err()
+                    {
                         break;
                     }
                     ctx.request_repaint();
@@ -121,8 +124,7 @@ impl Bridge {
             });
         }
 
-        // Playlist changes and playback commands each run in the order they were made; everything
-        // else runs concurrently.
+        // Keep dependent requests in order within each worker.
         {
             let ctx = ctx.clone();
             let lock = Arc::new(TokioMutex::new(()));
@@ -138,13 +140,40 @@ impl Bridge {
                 tx
             };
             let playlist_tx = worker(Arc::new(TokioMutex::new(())));
+            let setup_tx = worker(Arc::clone(&lock));
+            let liked_tx = worker(Arc::new(TokioMutex::new(())));
             let playback_tx = worker(Arc::clone(&lock));
             let engine = Arc::clone(&engine);
             let res_tx = res_tx.clone();
             let handle = rt.handle().clone();
             rt.spawn(async move {
                 while let Some(req) = req_rx.recv().await {
-                    if is_serialized_playlist_mutation(&req) {
+                    if matches!(
+                        &req,
+                        UiRequest::StartAuth(_)
+                            | UiRequest::CancelAuth
+                            | UiRequest::DisconnectAuth
+                            | UiRequest::CompleteSetup { .. }
+                            | UiRequest::SaveSoloistKey { .. }
+                            | UiRequest::ClearSoloistKey
+                            | UiRequest::SetSoloistEnabled(_)
+                            | UiRequest::RestartSoloist
+                            | UiRequest::ResetSoloistSession
+                    ) {
+                        let _ = setup_tx.send(req);
+                    } else if matches!(
+                        &req,
+                        UiRequest::LoadLibrary
+                            | UiRequest::LoadSavedTracksMore { .. }
+                            | UiRequest::ToggleSaveTrack(_)
+                    ) {
+                        let _ = liked_tx.send(req);
+                    } else if is_serialized_playlist_mutation(&req)
+                        || matches!(
+                            &req,
+                            UiRequest::LoadPlaylist(_) | UiRequest::LoadPlaylistMore { .. }
+                        )
+                    {
                         let _ = playlist_tx.send(req);
                     } else if is_serialized_playback(&req) {
                         let _ = playback_tx.send(req);
@@ -290,8 +319,8 @@ fn classify_request(req: &UiRequest) -> RequestDomain {
         | UiRequest::StartAuth(_)
         | UiRequest::CancelAuth
         | UiRequest::DisconnectAuth
-        | UiRequest::CompleteSetup
-        | UiRequest::SaveSoloistKey(_)
+        | UiRequest::CompleteSetup { .. }
+        | UiRequest::SaveSoloistKey { .. }
         | UiRequest::ClearSoloistKey
         | UiRequest::SetSoloistEnabled(_)
         | UiRequest::RestartSoloist
@@ -540,7 +569,10 @@ mod tests {
             parse_dotenv_var("export SPOTIFY_CLIENT_ID='abcdef'", "SPOTIFY_CLIENT_ID").as_deref(),
             Some("abcdef")
         );
-        assert_eq!(parse_dotenv_var("SPOTIFY_CLIENT_ID=\"   \"", "SPOTIFY_CLIENT_ID"), None);
+        assert_eq!(
+            parse_dotenv_var("SPOTIFY_CLIENT_ID=\"   \"", "SPOTIFY_CLIENT_ID"),
+            None
+        );
         assert_eq!(parse_dotenv_var("OTHER=123", "SPOTIFY_CLIENT_ID"), None);
     }
 
@@ -554,10 +586,7 @@ mod tests {
             classify_request(&UiRequest::SetReccoBeatsEnabled(true)),
             RequestDomain::Settings
         );
-        assert_eq!(
-            classify_request(&UiRequest::Play),
-            RequestDomain::Playback
-        );
+        assert_eq!(classify_request(&UiRequest::Play), RequestDomain::Playback);
         assert_eq!(
             classify_request(&UiRequest::LoadLibrary),
             RequestDomain::Library
@@ -570,11 +599,13 @@ mod tests {
 
     #[test]
     fn serialized_playlist_mutation_matches_only_the_five_playlist_writes() {
-        assert!(is_serialized_playlist_mutation(&UiRequest::CreatePlaylist {
-            name: "Mix".into(),
-            description: None,
-            public: false,
-        }));
+        assert!(is_serialized_playlist_mutation(
+            &UiRequest::CreatePlaylist {
+                name: "Mix".into(),
+                description: None,
+                public: false,
+            }
+        ));
         assert!(is_serialized_playlist_mutation(
             &UiRequest::UpdatePlaylistDetails {
                 id: "pl".into(),
@@ -605,9 +636,9 @@ mod tests {
             }
         ));
         assert!(!is_serialized_playlist_mutation(&UiRequest::Play));
-        assert!(!is_serialized_playlist_mutation(&UiRequest::ToggleSaveTrack(
-            "t1".into()
-        )));
+        assert!(!is_serialized_playlist_mutation(
+            &UiRequest::ToggleSaveTrack("t1".into())
+        ));
     }
 
     #[test]

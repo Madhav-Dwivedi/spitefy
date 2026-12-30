@@ -31,7 +31,10 @@ pub(super) fn hero_header(
         .header_gradient
         .map_or(0.08, |[a, b]| a.max(b));
     let frame = Frame::NONE
-        .fill(theme::with_alpha(accent, gradient_amt.clamp(0.0, 0.25) * 0.45))
+        .fill(theme::with_alpha(
+            accent,
+            gradient_amt.clamp(0.0, 0.25) * 0.45,
+        ))
         .corner_radius(CornerRadius::same(theme::panel_radius()))
         .inner_margin(Margin::same(18));
 
@@ -53,7 +56,8 @@ pub(super) fn hero_header(
                     theme::shade(a * 0.45),
                 );
             }
-            let art_rect = Rect::from_min_size(pos2(rect.left(), rect.top()), vec2(art_dim, art_dim));
+            let art_rect =
+                Rect::from_min_size(pos2(rect.left(), rect.top()), vec2(art_dim, art_dim));
             widgets::paint_cover(
                 ui,
                 covers,

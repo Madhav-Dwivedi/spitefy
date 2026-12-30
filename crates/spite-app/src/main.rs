@@ -29,17 +29,24 @@ pub(crate) fn request_relaunch_on_exit(exe: std::path::PathBuf) {
     *PENDING_RELAUNCH_EXE.lock() = Some(exe);
 }
 
-fn load_early_settings() -> (spite_store::AppSettings, std::path::PathBuf, std::path::PathBuf) {
+fn load_early_settings() -> (
+    spite_store::AppSettings,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
     match spite_store::AppPaths::discover() {
         Ok(paths) => {
             let settings = spite_store::AppSettings::load_or_default(&paths.settings_path);
             (settings, paths.settings_path, paths.logs_dir)
         }
-        Err(_) => (
-            spite_store::AppSettings::default(),
-            std::path::PathBuf::from("settings_v2.json"),
-            std::env::temp_dir().join("spitefy-logs"),
-        ),
+        Err(e) => {
+            log::error!("Cannot load early settings: {e}");
+            (
+                spite_store::AppSettings::default(),
+                std::path::PathBuf::from("settings_v2.json"),
+                std::env::temp_dir().join("spitefy-logs"),
+            )
+        }
     }
 }
 
@@ -57,12 +64,6 @@ fn load_window_icon() -> Option<egui::IconData> {
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    let (early_settings, settings_path, logs_dir) = load_early_settings();
-    crash::install_panic_hook(logs_dir.clone());
-    if let Ok(exe) = std::env::current_exe() {
-        spite_core::updater::cleanup_old_binaries(&exe);
-    }
-
     let mut instance_guard = match single_instance::acquire_or_forward() {
         single_instance::AcquireResult::Primary(guard) => Some(guard),
         single_instance::AcquireResult::SecondaryForwarded => {
@@ -71,13 +72,13 @@ fn main() -> eframe::Result<()> {
         }
         single_instance::AcquireResult::Bypassed => None,
     };
+    let (early_settings, settings_path, logs_dir) = load_early_settings();
+    crash::install_panic_hook(logs_dir.clone());
     let initial_uri = single_instance::extract_spotify_uri_arg();
 
     let active_renderer = renderer::init(&early_settings.renderer);
     let backdrop_active = win_backdrop::init(&early_settings.window_backdrop, active_renderer);
-    log::info!(
-        "starting spitefy: renderer={active_renderer:?}, backdrop_active={backdrop_active}"
-    );
+    log::info!("starting spitefy: renderer={active_renderer:?}, backdrop_active={backdrop_active}");
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("spitefy")
@@ -149,6 +150,9 @@ fn main() -> eframe::Result<()> {
             }
 
             started.set(true);
+            if let Ok(exe) = std::env::current_exe() {
+                spite_core::updater::cleanup_old_binaries(&exe);
+            }
 
             // If a `--renderer-retry` launch succeeded on the opposite renderer, persist it.
             if let Some(retry_r) = renderer::retry()
@@ -177,8 +181,13 @@ fn main() -> eframe::Result<()> {
     drop(instance_guard.take());
 
     if let Some(relaunch_exe) = PENDING_RELAUNCH_EXE.lock().take() {
-        log::info!("relaunching updated spitefy binary: {}", relaunch_exe.display());
-        let _ = std::process::Command::new(relaunch_exe).spawn();
+        log::info!(
+            "relaunching updated spitefy binary: {}",
+            relaunch_exe.display()
+        );
+        if let Err(e) = spite_core::updater::relaunch_update(&relaunch_exe) {
+            log::error!("{e}");
+        }
         return Ok(());
     }
 

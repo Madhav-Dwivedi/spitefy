@@ -2,7 +2,7 @@ use rusqlite::Connection;
 
 use super::StoreError;
 
-pub(crate) const SCHEMA_VERSION: u32 = 8;
+pub(crate) const SCHEMA_VERSION: u32 = 9;
 
 pub(super) fn configure_and_migrate(conn: &mut Connection) -> Result<(), StoreError> {
     conn.execute_batch(
@@ -191,6 +191,14 @@ pub(super) fn configure_and_migrate(conn: &mut Connection) -> Result<(), StoreEr
              CREATE INDEX IF NOT EXISTS idx_play_history_uri_played
                  ON play_history (uri, played_at);",
         )?;
+        tx.pragma_update(None, "user_version", 8_u32)?;
+        tx.commit()?;
+    }
+    if current_version < 9 {
+        let tx = conn.transaction()?;
+        tx.execute_batch("ALTER TABLE play_history ADD COLUMN listened_ms INTEGER;
+            CREATE TABLE imported_skips(uri TEXT NOT NULL, skipped_at INTEGER NOT NULL, PRIMARY KEY(uri, skipped_at));
+            INSERT OR IGNORE INTO imported_skips SELECT track_uri,last_skipped_at FROM track_feedback WHERE last_skipped_at>0;")?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
     }

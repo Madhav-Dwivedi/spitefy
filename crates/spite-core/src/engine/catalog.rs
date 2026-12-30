@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde::Deserialize;
 use spite_api::{
@@ -198,9 +197,9 @@ impl AppEngine {
                 let api_recent: Vec<ApiTrack> =
                     cursor.items.iter().map(|item| item.track.clone()).collect();
                 if let Ok(json) = serde_json::to_string(&api_recent) {
-                    let _ = self
-                        .store
-                        .set_api_cache("spotify:recently_played:30", None, &json, 900);
+                    let _ =
+                        self.store
+                            .set_api_cache("spotify:recently_played:30", None, &json, 900);
                 }
                 cursor
                     .items
@@ -233,9 +232,9 @@ impl AppEngine {
             && let Some(ref p) = top_tracks_page
             && let Ok(json) = serde_json::to_string(&p.items)
         {
-            let _ = self
-                .store
-                .set_api_cache("spotify:top_tracks:short_term", None, &json, 6 * 3600);
+            let _ =
+                self.store
+                    .set_api_cache("spotify:top_tracks:short_term", None, &json, 6 * 3600);
         }
         let top_tracks = top_tracks_page
             .map(|p| p.items.iter().map(TrackRef::from_api_track).collect())
@@ -246,9 +245,9 @@ impl AppEngine {
             && let Some(ref p) = top_artists_page
             && let Ok(json) = serde_json::to_string(&p.items)
         {
-            let _ = self
-                .store
-                .set_api_cache("spotify:top_artists:short_term", None, &json, 6 * 3600);
+            let _ =
+                self.store
+                    .set_api_cache("spotify:top_artists:short_term", None, &json, 6 * 3600);
         }
         let top_artists: Vec<ArtistSummary> = top_artists_page
             .map(|p| {
@@ -516,7 +515,10 @@ impl AppEngine {
         Ok((items, next_after))
     }
 
-    pub async fn load_listening_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, AppError> {
+    pub async fn load_listening_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, AppError> {
         let rows = self.store.recent_history(limit)?;
         let entries: Vec<HistoryEntry> = rows
             .into_iter()
@@ -651,11 +653,7 @@ impl AppEngine {
         limit: u32,
     ) -> Result<Vec<TrackRef>, AppError> {
         let paging = self.api.top_tracks(range, limit, 0).await?;
-        Ok(paging
-            .items
-            .iter()
-            .map(TrackRef::from_api_track)
-            .collect())
+        Ok(paging.items.iter().map(TrackRef::from_api_track).collect())
     }
 
     pub async fn load_album(&self, album_id: &str) -> Result<spite_api::Album, AppError> {
@@ -831,7 +829,7 @@ impl AppEngine {
         Ok(resp.snapshot_id)
     }
 
-    pub async fn remove_from_playlist(
+    async fn remove_from_playlist(
         &self,
         playlist_id: &str,
         track_uris: &[&str],
@@ -844,100 +842,40 @@ impl AppEngine {
         Ok(resp.snapshot_id)
     }
 
-    /// Removes single playlist entries. Each pick is a URI and which occurrence of it to remove
-    /// (0 = first).
-    ///
-    /// Spotify can only remove *all* copies of a URI, so when `keep_other_copies` is set the
-    /// copies that were not picked are added back at their position.
+    /// Personal API deletes by URI. Never delete copies that would need a
+    /// second, fallible request to restore them.
     pub async fn remove_playlist_entries(
         &self,
         playlist_id: &str,
         picks: &[(String, usize)],
-        keep_other_copies: bool,
+        verify_copies: bool,
         snapshot_id: Option<&str>,
     ) -> Result<String, AppError> {
-        let mut seen = HashSet::new();
-        let uris: Vec<&str> = picks
-            .iter()
-            .map(|(uri, _)| uri.as_str())
-            .filter(|uri| !uri.is_empty() && seen.insert(*uri))
-            .collect();
-        if uris.is_empty() {
-            return Ok(snapshot_id.unwrap_or_default().to_owned());
-        }
-        if !keep_other_copies {
-            let removed = self
-                .api
-                .remove_playlist_items(playlist_id, &uris, snapshot_id)
-                .await?;
-            return Ok(removed.snapshot_id);
-        }
-
-        let current = self.playlist_uris(playlist_id).await?;
-        let restore = plan_playlist_restore(&current, picks);
-        if restore
-            .iter()
-            .flat_map(|(_, group)| group)
-            .any(|uri| uri.starts_with("spotify:local:"))
-        {
-            return Err(AppError::Message(
-                "Nothing was removed: Spotify's API cannot put back the other copies of a local \
-                 file. Remove this one in the Spotify app."
-                    .to_owned(),
-            ));
-        }
-        let mut snapshot = self
-            .api
-            .remove_playlist_items(playlist_id, &uris, None)
-            .await?
-            .snapshot_id;
-        for (done, (position, group)) in restore.iter().enumerate() {
-            let restored = self
-                .restore_playlist_group(playlist_id, *position, group)
-                .await;
-            snapshot = match restored {
-                Ok(snapshot) => snapshot,
-                Err(err) => {
-                    let missing: Vec<&str> = restore[done..]
-                        .iter()
-                        .flat_map(|(_, group)| group)
-                        .map(String::as_str)
-                        .collect();
-                    log::error!("playlist {playlist_id}: could not restore {missing:?}: {err}");
-                    return Err(AppError::Message(format!(
-                        "The tracks were removed, but {} copies that should stay could not be put \
-                         back ({err}). Add them again: {}",
-                        missing.len(),
-                        missing.join(", ")
-                    )));
-                }
-            };
-        }
-        Ok(snapshot)
+        let current = if verify_copies {
+            Some(self.playlist_uris(playlist_id).await?)
+        } else {
+            None
+        };
+        let uris = removal_batch(picks, current.as_deref())?;
+        let snapshot = self
+            .verify_playlist_revision(playlist_id, snapshot_id)
+            .await?;
+        self.remove_from_playlist(playlist_id, &uris, Some(&snapshot))
+            .await
     }
 
-    async fn restore_playlist_group(
+    async fn verify_playlist_revision(
         &self,
-        playlist_id: &str,
-        position: u32,
-        uris: &[String],
-    ) -> Result<String, ApiError> {
-        let refs: Vec<&str> = uris.iter().map(String::as_str).collect();
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            match self
-                .api
-                .add_playlist_items(playlist_id, &refs, Some(position))
-                .await
-            {
-                Ok(added) => return Ok(added.snapshot_id),
-                Err(err) if attempt >= 4 || matches!(err, ApiError::QuotaExceeded { .. }) => {
-                    return Err(err);
-                }
-                Err(_) => tokio::time::sleep(Duration::from_secs(attempt)).await,
-            }
+        id: &str,
+        expected: Option<&str>,
+    ) -> Result<String, AppError> {
+        let actual = self.api.playlist(id).await?.snapshot_id;
+        if actual.is_empty() || expected != Some(actual.as_str()) {
+            return Err(AppError::Message(
+                "Playlist changed. Refresh and select the tracks again.".into(),
+            ));
         }
+        Ok(actual)
     }
 
     /// URIs of all playlist entries in order; unavailable entries are empty strings.
@@ -974,6 +912,8 @@ impl AppEngine {
         range_length: u32,
         snapshot_id: Option<&str>,
     ) -> Result<String, AppError> {
+        self.verify_playlist_revision(playlist_id, snapshot_id)
+            .await?;
         let resp = self
             .api
             .reorder_playlist_items(
@@ -1010,10 +950,8 @@ impl AppEngine {
         my_playlists: &[PlaylistSummary],
         cap: usize,
     ) -> Vec<PlaylistSummary> {
-        let by_id: HashMap<&str, &PlaylistSummary> = my_playlists
-            .iter()
-            .map(|p| (p.id.as_str(), p))
-            .collect();
+        let by_id: HashMap<&str, &PlaylistSummary> =
+            my_playlists.iter().map(|p| (p.id.as_str(), p)).collect();
         let mut out = Vec::with_capacity(cap);
         let mut seen = HashSet::with_capacity(cap);
         let mut remote_fetches = 0_u8;
@@ -1063,7 +1001,10 @@ impl AppEngine {
     }
 }
 
-pub(super) fn read_cached_json<T: for<'de> Deserialize<'de>>(store: &Store, key: &str) -> Option<T> {
+pub(super) fn read_cached_json<T: for<'de> Deserialize<'de>>(
+    store: &Store,
+    key: &str,
+) -> Option<T> {
     let cached = store.get_api_cache(key).ok().flatten()?;
     if !cached.is_fresh {
         return None;
@@ -1102,38 +1043,40 @@ pub(super) fn collect_recent_playlist_ids(
     ids
 }
 
-/// Which entries have to be added back after Spotify removed every copy of the picked URIs.
-/// Returns runs of neighbouring entries in ascending order, at their final positions.
-fn plan_playlist_restore(current: &[String], picks: &[(String, usize)]) -> Vec<(u32, Vec<String>)> {
-    let removed_uris: HashSet<&str> = picks.iter().map(|(uri, _)| uri.as_str()).collect();
-    let picked: HashSet<(&str, usize)> = picks.iter().map(|(u, n)| (u.as_str(), *n)).collect();
-    let mut occurrences: HashMap<&str, usize> = HashMap::new();
-    let mut runs: Vec<(u32, Vec<String>)> = Vec::new();
-    let mut position = 0_u32;
-    for uri in current {
-        let uri = uri.as_str();
-        if removed_uris.contains(uri) {
-            let nth = occurrences.entry(uri).or_insert(0);
-            let is_picked = picked.contains(&(uri, *nth));
-            *nth += 1;
-            if is_picked {
-                continue;
-            }
-            match runs.last_mut() {
-                Some((start, group))
-                    if *start + group.len() as u32 == position && group.len() < 100 =>
-                {
-                    group.push(uri.to_owned());
-                }
-                _ => runs.push((position, vec![uri.to_owned()])),
-            }
-        }
-        position += 1;
+fn removal_batch<'a>(
+    picks: &'a [(String, usize)],
+    current: Option<&[String]>,
+) -> Result<Vec<&'a str>, AppError> {
+    let selected: HashSet<_> = picks.iter().map(|(uri, n)| (uri.as_str(), *n)).collect();
+    let uris: HashSet<_> = selected.iter().map(|(uri, _)| *uri).collect();
+    if uris.is_empty() || uris.len() > 100 || uris.contains("") {
+        return Err(AppError::Message(
+            "Select 1–100 different tracks per removal.".into(),
+        ));
     }
-    runs
+    if let Some(list) = current {
+        let mut seen = HashMap::new();
+        let mut matched = 0;
+        for uri in list.iter().filter(|u| uris.contains(u.as_str())) {
+            let n = seen.entry(uri).or_insert(0);
+            if !selected.contains(&(uri.as_str(), *n)) {
+                return Err(AppError::Message("Spotify removes every copy of a track. Select all copies or remove individual copies in Spotify. Nothing was removed.".into()));
+            }
+            *n += 1;
+            matched += 1;
+        }
+        if matched != selected.len() {
+            return Err(AppError::Message(
+                "Playlist changed. Refresh before removing tracks.".into(),
+            ));
+        }
+    }
+    Ok(uris.into_iter().collect())
 }
 
-pub(super) fn propagate_critical_api_err<T>(res: Result<T, ApiError>) -> Result<Option<T>, AppError> {
+pub(super) fn propagate_critical_api_err<T>(
+    res: Result<T, ApiError>,
+) -> Result<Option<T>, AppError> {
     match res {
         Ok(v) => Ok(Some(v)),
         Err(
@@ -1167,31 +1110,17 @@ mod tests {
     use super::*;
     use spite_api::{CursorPaging, PlayHistoryContext, PlayHistoryItem, Track};
 
-    /// Replays the API calls: remove all copies of the URIs, then insert the planned runs.
-    fn apply_removal(current: &[&str], picks: &[(&str, usize)]) -> Vec<String> {
-        let current: Vec<String> = current.iter().map(|s| (*s).to_owned()).collect();
-        let picks: Vec<(String, usize)> = picks.iter().map(|(u, n)| ((*u).to_owned(), *n)).collect();
-        let plan = plan_playlist_restore(&current, &picks);
-        let mut list: Vec<String> = current
-            .into_iter()
-            .filter(|uri| !picks.iter().any(|(p, _)| p == uri))
-            .collect();
-        for (position, group) in plan {
-            let at = position as usize;
-            list.splice(at..at, group);
-        }
-        list
-    }
-
     #[test]
-    fn removing_a_duplicate_keeps_the_other_copies_in_place() {
-        assert_eq!(apply_removal(&["a", "x", "b", "x", "c"], &[("x", 1)]), ["a", "x", "b", "c"]);
-        assert_eq!(apply_removal(&["a", "x", "b", "x", "c"], &[("x", 0)]), ["a", "b", "x", "c"]);
-        assert_eq!(
-            apply_removal(&["x", "y", "x", "", "y", "x", "z"], &[("x", 1), ("y", 1)]),
-            ["x", "y", "", "x", "z"]
-        );
-        assert_eq!(apply_removal(&["x", "x", "x"], &[("x", 0), ("x", 1), ("x", 2)]).len(), 0);
+    fn removal_requires_all_copies_and_one_atomic_batch() {
+        let list = ["a".into(), "b".into(), "a".into()];
+        let both = [("a".into(), 0), ("a".into(), 1)];
+        assert!(removal_batch(&both[1..], Some(&list)).is_err());
+        assert!(removal_batch(&both[..1], Some(&list)).is_err());
+        assert_eq!(removal_batch(&both, Some(&list)).unwrap(), ["a"]);
+        assert!(removal_batch(&both, Some(&list[..2])).is_err());
+        let many: Vec<_> = (0..101).map(|n| (n.to_string(), 0)).collect();
+        assert!(removal_batch(&many, None).is_err());
+        assert!(removal_batch(&many[..100], None).is_ok());
     }
 
     #[test]
@@ -1211,13 +1140,21 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let store = Store::open(&paths.db_path).unwrap();
         store
-            .record_play("spotify:track:local1", "{}", Some("spotify:playlist:pl_local"))
+            .record_play(
+                "spotify:track:local1",
+                "{}",
+                Some("spotify:playlist:pl_local"),
+            )
             .unwrap();
         store
             .record_play("spotify:track:local2", "{}", Some("spotify:playlist:pl_1"))
             .unwrap();
         store
-            .record_play("spotify:track:local3", "{}", Some("spotify:album:alb_ignored"))
+            .record_play(
+                "spotify:track:local3",
+                "{}",
+                Some("spotify:album:alb_ignored"),
+            )
             .unwrap();
 
         let item = |ctx_uri: Option<&str>| PlayHistoryItem {

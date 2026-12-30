@@ -1,4 +1,6 @@
-use egui::{Align, Color32, CornerRadius, Layout, Margin, Rect, ScrollArea, Stroke, TextEdit, pos2, vec2};
+use egui::{
+    Align, Color32, CornerRadius, Layout, Margin, Rect, ScrollArea, Stroke, TextEdit, pos2, vec2,
+};
 
 use super::{SpiteApp, widgets};
 use crate::bridge::UiRequest;
@@ -172,11 +174,7 @@ impl SpiteApp {
 
                         widgets::row_centered(ui, 28.0, |ui| {
                             ui.add_space(label_w + 10.0);
-                            widgets::toggle_switch(
-                                ui,
-                                &mut self.state.new_playlist_public,
-                                accent,
-                            );
+                            widgets::toggle_switch(ui, &mut self.state.new_playlist_public, accent);
                             ui.add_space(6.0);
                             ui.label(fonts::rich_regular("Public playlist", 13.0, theme::text()));
                         });
@@ -304,25 +302,21 @@ impl SpiteApp {
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 4.0;
                                     for pl in &playlists {
-                                        let already_in = self
-                                            .state
-                                            .playlist_detail
-                                            .as_ref()
-                                            .is_some_and(|detail| {
-                                                detail.id == pl.id
-                                                    && detail
-                                                        .item_list()
-                                                        .iter()
-                                                        .filter_map(|i| i.track())
-                                                        .any(|t| t.uri == track_uri)
-                                            });
-                                        let confirming_dup = self
-                                            .state
-                                            .duplicate_add_confirm
-                                            .as_ref()
-                                            .is_some_and(|(pid, uri)| {
-                                                pid == &pl.id && uri == &track_uri
-                                            });
+                                        let already_in =
+                                            self.state.playlist_detail.as_ref().is_some_and(
+                                                |detail| {
+                                                    detail.id == pl.id
+                                                        && detail
+                                                            .item_list()
+                                                            .iter()
+                                                            .filter_map(|i| i.track())
+                                                            .any(|t| t.uri == track_uri)
+                                                },
+                                            );
+                                        let confirming_dup =
+                                            self.state.duplicate_add_confirm.as_ref().is_some_and(
+                                                |(pid, uri)| pid == &pl.id && uri == &track_uri,
+                                            );
                                         let row_w = ui.available_width();
                                         let (rect, resp) = ui.allocate_exact_size(
                                             vec2(row_w, 46.0),
@@ -496,8 +490,7 @@ impl SpiteApp {
                             body_w,
                             "Folder name",
                         );
-                        let enter =
-                            r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         ui.add_space(14.0);
                         widgets::row_centered(ui, 34.0, |ui| {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -563,8 +556,7 @@ impl SpiteApp {
                             body_w,
                             "Folder name",
                         );
-                        let enter =
-                            r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         ui.add_space(14.0);
                         widgets::row_centered(ui, 34.0, |ui| {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -828,7 +820,10 @@ impl SpiteApp {
                                                 ));
                                                 let mut secs = *ms / 1000;
                                                 if ui
-                                                    .add(egui::DragValue::new(&mut secs).range(0..=3600))
+                                                    .add(
+                                                        egui::DragValue::new(&mut secs)
+                                                            .range(0..=3600),
+                                                    )
                                                     .changed()
                                                 {
                                                     *ms = secs * 1000;
@@ -842,7 +837,10 @@ impl SpiteApp {
                                                 ));
                                                 let mut secs = *ms / 1000;
                                                 if ui
-                                                    .add(egui::DragValue::new(&mut secs).range(10..=7200))
+                                                    .add(
+                                                        egui::DragValue::new(&mut secs)
+                                                            .range(10..=7200),
+                                                    )
                                                     .changed()
                                                 {
                                                     *ms = secs * 1000;
@@ -1010,7 +1008,7 @@ impl SpiteApp {
                         } else {
                             ui.label(fonts::rich_regular(
                                 format!(
-                                    "Found {} duplicate(s) (exact URI or matching title/artist within ±3s).",
+                                    "Found {} duplicate(s). Spotify removes all exact copies together, so exact matches are read-only. Fuzzy matches use title, artist and duration within ±3s.",
                                     self.state.duplicate_hits.len()
                                 ),
                                 12.5,
@@ -1036,7 +1034,7 @@ impl SpiteApp {
                                             tr.artist_line(),
                                             hit.original_index + 1
                                         );
-                                        if ui.checkbox(&mut checked, label).changed() {
+                                        if ui.add_enabled(!hit.exact_uri,egui::Checkbox::new(&mut checked,label)).changed() {
                                             if checked {
                                                 self.state.duplicate_selected.insert(hit.index);
                                             } else {

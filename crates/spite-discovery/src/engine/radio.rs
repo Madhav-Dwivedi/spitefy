@@ -410,7 +410,12 @@ impl DiscoveryEngine {
             return false;
         };
         match self
-            .resolve_track_budgeted(seed_artist, seed_track_name, allow_network, searches_remaining)
+            .resolve_track_budgeted(
+                seed_artist,
+                seed_track_name,
+                allow_network,
+                searches_remaining,
+            )
             .await
         {
             Ok(Some(seed_t)) => {
@@ -471,7 +476,12 @@ impl DiscoveryEngine {
             }
 
             match self
-                .resolve_track_budgeted(&cand.artist, &cand.track, allow_network, searches_remaining)
+                .resolve_track_budgeted(
+                    &cand.artist,
+                    &cand.track,
+                    allow_network,
+                    searches_remaining,
+                )
                 .await
             {
                 Ok(Some(track)) => {

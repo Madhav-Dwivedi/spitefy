@@ -171,12 +171,20 @@ pub fn notch_ui(ui: &mut Ui, side: Side, w: f32) -> Option<Ui> {
         Side::End => {
             let right = s.right() - NOTCH_PAD_EDGE - BUTTONS_W - NOTCH_SEP - t.end;
             t.end += w + NOTCH_GAP;
-            (right - w, right, egui::Layout::right_to_left(egui::Align::Center))
+            (
+                right - w,
+                right,
+                egui::Layout::right_to_left(egui::Align::Center),
+            )
         }
         Side::Start => {
             let left = s.left() + NOTCH_PAD_EDGE + t.start;
             t.start += w + NOTCH_GAP;
-            (left, left + w, egui::Layout::left_to_right(egui::Align::Center))
+            (
+                left,
+                left + w,
+                egui::Layout::left_to_right(egui::Align::Center),
+            )
         }
     };
     ctx.data_mut(|d| d.insert_temp(Id::unique("notch-taken"), t));
@@ -297,11 +305,7 @@ fn overlap(ctx: &egui::Context, row: Rect) -> f32 {
 
 pub fn right_gap(ctx: &egui::Context, row: Rect, normal: f32) -> f32 {
     let o = overlap(ctx, row);
-    if o > 0.0 {
-        o + 10.0
-    } else {
-        normal
-    }
+    if o > 0.0 { o + 10.0 } else { normal }
 }
 
 pub fn sync(ctx: &egui::Context, _full: bool) {
@@ -383,7 +387,9 @@ fn in_search_box(ctx: &egui::Context, pos: Pos2) -> bool {
 }
 
 fn press_in_search_box(pos: Pos2, seen: Option<(Rect, u64)>, now: u64) -> bool {
-    seen.is_some_and(|(rect, pass)| now <= pass.saturating_add(SEARCH_BOX_STALE) && rect.contains(pos))
+    seen.is_some_and(|(rect, pass)| {
+        now <= pass.saturating_add(SEARCH_BOX_STALE) && rect.contains(pos)
+    })
 }
 
 fn window_button_hit(r: Rect, screen: Rect, notch_bottom: f32, close: bool) -> Rect {
@@ -413,14 +419,25 @@ pub fn window_buttons(ctx: &egui::Context) {
             for (b, side) in [(Some(body), Side::End), (start, Side::Start)] {
                 let Some(b) = b else { continue };
                 paint_notch(ui.painter(), b, side, fill);
-                drag_area(ui, b, if side == Side::End { "notch-end" } else { "notch-start" });
+                drag_area(
+                    ui,
+                    b,
+                    if side == Side::End {
+                        "notch-end"
+                    } else {
+                        "notch-start"
+                    },
+                );
             }
             let items = items_w(t.end);
             if items > 0.0 {
                 let x = screen.right() - NOTCH_PAD_EDGE - BUTTONS_W - NOTCH_SEP / 2.0;
                 let mid = screen.top() + NOTCH_TOP + NOTCH_BUTTON.y / 2.0;
-                ui.painter()
-                    .vline(x, mid - 7.0..=mid + 7.0, Stroke::new(1.0, theme::glass(0.18)));
+                ui.painter().vline(
+                    x,
+                    mid - 7.0..=mid + 7.0,
+                    Stroke::new(1.0, theme::glass(0.18)),
+                );
             }
             let left = screen.right() - NOTCH_PAD_EDGE - BUTTONS_W;
             for (i, (kind, name)) in kinds(max).into_iter().enumerate() {
@@ -435,7 +452,14 @@ pub fn window_buttons(ctx: &egui::Context) {
                 let resp = ui.interact(hit, Id::unique(("window-button", i)), Sense::click());
                 let resp = widgets::named(resp, name);
                 let snap = if kind.maximizes() {
-                    snap(ui, if max { hit } else { hit.with_min_y(screen.top() + EDGE) })
+                    snap(
+                        ui,
+                        if max {
+                            hit
+                        } else {
+                            hit.with_min_y(screen.top() + EDGE)
+                        },
+                    )
                 } else {
                     Snap::default()
                 };
@@ -475,7 +499,11 @@ fn classic_buttons(ctx: &egui::Context) {
                     r
                 };
                 let resp = widgets::named(
-                    ui.interact(hit, Id::unique(("classic-window-button", i)), Sense::click()),
+                    ui.interact(
+                        hit,
+                        Id::unique(("classic-window-button", i)),
+                        Sense::click(),
+                    ),
                     name,
                 );
                 let top = ctx.content_rect().top() + if max { 0.0 } else { EDGE };
@@ -552,15 +580,13 @@ fn snap(ui: &Ui, hit: Rect) -> Snap {
     }
 }
 
-fn paint_button(
-    ui: &Ui,
-    r: Rect,
-    kind: Kind,
-    resp: &egui::Response,
-    snap: Snap,
-    classic: bool,
-) {
-    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || snap.hovered, 0.1);
+fn paint_button(ui: &Ui, r: Rect, kind: Kind, resp: &egui::Response, snap: Snap, classic: bool) {
+    let h = theme::anim_bool(
+        ui.ctx(),
+        resp.id.with("h"),
+        resp.hovered() || snap.hovered,
+        0.1,
+    );
     let down = resp.is_pointer_button_down_on() || snap.down;
     let p = ui.painter();
     let radius = if classic { 0.0 } else { button_radius() };
@@ -630,18 +656,66 @@ pub fn resize_edges(ctx: &egui::Context) {
     let s = ctx.content_rect();
     let (l, r, t, b) = (s.left(), s.right(), s.top(), s.bottom());
     let edges = [
-        (Rect::from_min_max(pos2(l + CORNER, t), pos2(r - CORNER, t + EDGE)), ResizeDirection::North, CursorIcon::ResizeNorth),
-        (Rect::from_min_max(pos2(l + CORNER, b - EDGE), pos2(r - CORNER, b)), ResizeDirection::South, CursorIcon::ResizeSouth),
-        (Rect::from_min_max(pos2(l, t + CORNER), pos2(l + EDGE, b - CORNER)), ResizeDirection::West, CursorIcon::ResizeWest),
-        (Rect::from_min_max(pos2(r - EDGE, t + CORNER), pos2(r, b - CORNER)), ResizeDirection::East, CursorIcon::ResizeEast),
-        (Rect::from_min_max(pos2(l, t), pos2(l + CORNER, t + EDGE)), ResizeDirection::NorthWest, CursorIcon::ResizeNorthWest),
-        (Rect::from_min_max(pos2(l, t), pos2(l + EDGE, t + CORNER)), ResizeDirection::NorthWest, CursorIcon::ResizeNorthWest),
-        (Rect::from_min_max(pos2(r - CORNER, t), pos2(r, t + EDGE)), ResizeDirection::NorthEast, CursorIcon::ResizeNorthEast),
-        (Rect::from_min_max(pos2(r - EDGE, t), pos2(r, t + CORNER)), ResizeDirection::NorthEast, CursorIcon::ResizeNorthEast),
-        (Rect::from_min_max(pos2(l, b - EDGE), pos2(l + CORNER, b)), ResizeDirection::SouthWest, CursorIcon::ResizeSouthWest),
-        (Rect::from_min_max(pos2(l, b - CORNER), pos2(l + EDGE, b)), ResizeDirection::SouthWest, CursorIcon::ResizeSouthWest),
-        (Rect::from_min_max(pos2(r - CORNER, b - EDGE), pos2(r, b)), ResizeDirection::SouthEast, CursorIcon::ResizeSouthEast),
-        (Rect::from_min_max(pos2(r - EDGE, b - CORNER), pos2(r, b)), ResizeDirection::SouthEast, CursorIcon::ResizeSouthEast),
+        (
+            Rect::from_min_max(pos2(l + CORNER, t), pos2(r - CORNER, t + EDGE)),
+            ResizeDirection::North,
+            CursorIcon::ResizeNorth,
+        ),
+        (
+            Rect::from_min_max(pos2(l + CORNER, b - EDGE), pos2(r - CORNER, b)),
+            ResizeDirection::South,
+            CursorIcon::ResizeSouth,
+        ),
+        (
+            Rect::from_min_max(pos2(l, t + CORNER), pos2(l + EDGE, b - CORNER)),
+            ResizeDirection::West,
+            CursorIcon::ResizeWest,
+        ),
+        (
+            Rect::from_min_max(pos2(r - EDGE, t + CORNER), pos2(r, b - CORNER)),
+            ResizeDirection::East,
+            CursorIcon::ResizeEast,
+        ),
+        (
+            Rect::from_min_max(pos2(l, t), pos2(l + CORNER, t + EDGE)),
+            ResizeDirection::NorthWest,
+            CursorIcon::ResizeNorthWest,
+        ),
+        (
+            Rect::from_min_max(pos2(l, t), pos2(l + EDGE, t + CORNER)),
+            ResizeDirection::NorthWest,
+            CursorIcon::ResizeNorthWest,
+        ),
+        (
+            Rect::from_min_max(pos2(r - CORNER, t), pos2(r, t + EDGE)),
+            ResizeDirection::NorthEast,
+            CursorIcon::ResizeNorthEast,
+        ),
+        (
+            Rect::from_min_max(pos2(r - EDGE, t), pos2(r, t + CORNER)),
+            ResizeDirection::NorthEast,
+            CursorIcon::ResizeNorthEast,
+        ),
+        (
+            Rect::from_min_max(pos2(l, b - EDGE), pos2(l + CORNER, b)),
+            ResizeDirection::SouthWest,
+            CursorIcon::ResizeSouthWest,
+        ),
+        (
+            Rect::from_min_max(pos2(l, b - CORNER), pos2(l + EDGE, b)),
+            ResizeDirection::SouthWest,
+            CursorIcon::ResizeSouthWest,
+        ),
+        (
+            Rect::from_min_max(pos2(r - CORNER, b - EDGE), pos2(r, b)),
+            ResizeDirection::SouthEast,
+            CursorIcon::ResizeSouthEast,
+        ),
+        (
+            Rect::from_min_max(pos2(r - EDGE, b - CORNER), pos2(r, b)),
+            ResizeDirection::SouthEast,
+            CursorIcon::ResizeSouthEast,
+        ),
     ];
     egui::Area::new(Id::unique("resize-edges"))
         .order(egui::Order::Foreground)
@@ -651,7 +725,11 @@ pub fn resize_edges(ctx: &egui::Context) {
             ui.set_clip_rect(s);
             for (i, (rect, dir, cursor)) in edges.into_iter().enumerate() {
                 let resp = ui
-                    .interact(rect, Id::unique(("resize-edge", i)), Sense::CLICK | Sense::DRAG)
+                    .interact(
+                        rect,
+                        Id::unique(("resize-edge", i)),
+                        Sense::CLICK | Sense::DRAG,
+                    )
                     .on_hover_cursor(cursor);
                 if resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
                     ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
@@ -686,7 +764,12 @@ enum Strip {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn strip(gl_vendor: Option<&str>, forced: Option<&str>, windhawk: bool, fix: Option<&str>) -> Strip {
+fn strip(
+    gl_vendor: Option<&str>,
+    forced: Option<&str>,
+    windhawk: bool,
+    fix: Option<&str>,
+) -> Strip {
     match (fix, forced) {
         (Some("menu"), _) => Strip::SystemMenu,
         (_, Some("0")) => Strip::Nothing,
@@ -741,13 +824,13 @@ mod frame {
     };
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetClientRect, GetWindowLongW, GetWindowRect, HTMAXBUTTON, IsZoomed,
-        MINMAXINFO, NCCALCSIZE_PARAMS, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WINDOWPOS, WM_CANCELMODE,
-        WM_CAPTURECHANGED, WM_DPICHANGED, WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_NCACTIVATE,
-        WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-        WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCPAINT, WM_SIZE, WM_STYLECHANGING,
-        WM_WINDOWPOSCHANGING, WS_CAPTION, WS_SYSMENU,
+        GWL_STYLE, GetClientRect, GetWindowLongW, GetWindowRect, HTMAXBUTTON, IsZoomed, MINMAXINFO,
+        NCCALCSIZE_PARAMS, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowLongW, SetWindowPos, WINDOWPOS, WM_CANCELMODE, WM_CAPTURECHANGED,
+        WM_DPICHANGED, WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
+        WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
+        WM_NCMOUSEMOVE, WM_NCPAINT, WM_SIZE, WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_CAPTION,
+        WS_SYSMENU,
     };
     use windows::core::w;
 
@@ -815,7 +898,11 @@ mod frame {
                 );
             }
             if style != 0 {
-                SetWindowLongW(hwnd, GWL_STYLE, GetWindowLongW(hwnd, GWL_STYLE) & !(style as i32));
+                SetWindowLongW(
+                    hwnd,
+                    GWL_STYLE,
+                    GetWindowLongW(hwnd, GWL_STYLE) & !(style as i32),
+                );
             }
             let _ = SetWindowPos(
                 hwnd,
@@ -1045,7 +1132,12 @@ mod frame {
             let result = DefSubclassProc(hwnd, msg, wparam, lparam);
             let r = params.rgrc[0];
             if (r.left, r.right, r.top, r.bottom)
-                == (proposed.left, proposed.right, proposed.top + 1, proposed.bottom + 1)
+                == (
+                    proposed.left,
+                    proposed.right,
+                    proposed.top + 1,
+                    proposed.bottom + 1,
+                )
             {
                 params.rgrc[0] = proposed;
             }
@@ -1065,13 +1157,8 @@ mod frame {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if !unsafe {
-            GetMonitorInfoW(
-                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
-                &mut info,
-            )
-        }
-        .as_bool()
+        if !unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) }
+            .as_bool()
         {
             return;
         }

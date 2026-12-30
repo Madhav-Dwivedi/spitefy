@@ -17,12 +17,7 @@ use crate::views::{discover, widgets};
 
 const MENU_W: f32 = 228.0;
 
-pub fn draw(
-    ctx: &egui::Context,
-    state: &mut UiState,
-    accent: Color32,
-    reqs: &mut Vec<UiRequest>,
-) {
+pub fn draw(ctx: &egui::Context, state: &mut UiState, accent: Color32, reqs: &mut Vec<UiRequest>) {
     let Some(menu) = state.context_menu.clone() else {
         return;
     };
@@ -30,7 +25,11 @@ pub fn draw(
     let screen = ctx.content_rect();
     let est_h = match &menu.target {
         ContextMenuTarget::Track { playlist_ctx, .. } => {
-            if playlist_ctx.is_some() { 456.0 } else { 408.0 }
+            if playlist_ctx.is_some() {
+                456.0
+            } else {
+                408.0
+            }
         }
         ContextMenuTarget::Playlist(_) => {
             244.0 + (state.playlist_folders.len().min(8) as f32 * 28.0) + 56.0
@@ -123,8 +122,7 @@ pub fn draw(
     let menu_rect = area_resp.response.rect;
     ctx.data_mut(|d| d.insert_temp(last_h_id, menu_rect.height().max(48.0)));
     if !close && ctx.cumulative_frame_nr() > menu.opened_frame {
-        let any_click =
-            ctx.input(|i| i.pointer.primary_clicked() || i.pointer.secondary_clicked());
+        let any_click = ctx.input(|i| i.pointer.primary_clicked() || i.pointer.secondary_clicked());
         let ptr_pos = ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()));
         if any_click && ptr_pos.is_none_or(|p| !menu_rect.contains(p)) {
             close = true;
@@ -151,7 +149,16 @@ fn draw_track_menu(
     // Files on this computer have no Spotify page, playlists, likes or recommendations.
     let on_spotify = !spite_core::is_local_uri(&track.uri);
     if state.is_jam_safe_queue() {
-        if menu_item(ui, row_w, icon::LIST_PLUS, "Add to Jam Queue", false, accent).clicked() {
+        if menu_item(
+            ui,
+            row_w,
+            icon::LIST_PLUS,
+            "Add to Jam Queue",
+            false,
+            accent,
+        )
+        .clicked()
+        {
             reqs.push(UiRequest::AddToQueue(track.uri.clone()));
             close = true;
         }
@@ -197,7 +204,8 @@ fn draw_track_menu(
             close = true;
         }
     }
-    if on_spotify && menu_item(ui, row_w, icon::PLUS, "Add to Playlist…", false, accent).clicked() {
+    if on_spotify && menu_item(ui, row_w, icon::PLUS, "Add to Playlist…", false, accent).clicked()
+    {
         state.add_to_playlist_uri = Some(track.uri.clone());
         close = true;
     }
@@ -229,14 +237,14 @@ fn draw_track_menu(
     }
     if on_spotify
         && menu_item(
-        ui,
-        row_w,
-        icon::THUMBS_DOWN,
-        "Don't Recommend Track",
-        true,
-        accent,
-    )
-    .clicked()
+            ui,
+            row_w,
+            icon::THUMBS_DOWN,
+            "Don't Recommend Track",
+            true,
+            accent,
+        )
+        .clicked()
     {
         let target = if !track.id.is_empty() {
             track.id.clone()
@@ -321,7 +329,8 @@ fn draw_track_menu(
         )));
         close = true;
     }
-    if on_spotify && menu_item(ui, row_w, icon::LINK, "Copy Spotify Link", false, accent).clicked() {
+    if on_spotify && menu_item(ui, row_w, icon::LINK, "Copy Spotify Link", false, accent).clicked()
+    {
         let link = if !track.id.is_empty() {
             format!("https://open.spotify.com/track/{}", track.id)
         } else {
@@ -401,8 +410,7 @@ fn draw_playlist_menu(
             close = true;
         }
     }
-    if in_any_folder
-        && menu_item(ui, row_w, icon::X, "Remove from Folder", false, accent).clicked()
+    if in_any_folder && menu_item(ui, row_w, icon::X, "Remove from Folder", false, accent).clicked()
     {
         reqs.push(UiRequest::MovePlaylistToFolder {
             playlist_id: pl.id.clone(),

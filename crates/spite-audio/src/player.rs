@@ -224,8 +224,8 @@ type FileSource = DspSource<Decoder<BufReader<File>>>;
 /// to seek backwards, so the file must not be wrapped in a plain `BufReader`.
 fn open_source(path: &Path, dsp: &Arc<SharedDspParams>) -> Result<FileSource, String> {
     let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-    let decoder = Decoder::try_from(file)
-        .map_err(|e| format!("failed to decode {}: {e}", path.display()))?;
+    let decoder =
+        Decoder::try_from(file).map_err(|e| format!("failed to decode {}: {e}", path.display()))?;
     let track_gain_db = read_replaygain_db(path).unwrap_or(0.0);
     Ok(DspSource::new(decoder, Arc::clone(dsp), track_gain_db))
 }
@@ -253,11 +253,15 @@ fn open_sink(name: Option<&str>, lost: &Arc<AtomicBool>) -> Result<MixerDeviceSi
                 devices.find(|d| d.description().is_ok_and(|desc| desc.name() == name))
             });
         match found.map(|device| {
-            DeviceSinkBuilder::from_device(device)
-                .and_then(|b| b.with_error_callback(on_error.clone()).open_sink_or_fallback())
+            DeviceSinkBuilder::from_device(device).and_then(|b| {
+                b.with_error_callback(on_error.clone())
+                    .open_sink_or_fallback()
+            })
         }) {
             Some(Ok(sink)) => return Ok(sink),
-            Some(Err(err)) => log::warn!("could not open audio device {name}: {err}; using default"),
+            Some(Err(err)) => {
+                log::warn!("could not open audio device {name}: {err}; using default")
+            }
             None => log::warn!("audio device {name} not found; using default"),
         }
     }
@@ -331,9 +335,8 @@ fn audio_thread(
                     let target_vol = f32::from(volume) / 100.0;
                     if let Some((ref old_p, started, dur, ref mut start_vol)) = fading_out {
                         *start_vol = start_vol.min(target_vol);
-                        let frac = (started.elapsed().as_secs_f32()
-                            / dur.as_secs_f32().max(0.05))
-                        .clamp(0.0, 1.0);
+                        let frac = (started.elapsed().as_secs_f32() / dur.as_secs_f32().max(0.05))
+                            .clamp(0.0, 1.0);
                         old_p.set_volume(*start_vol * (1.0 - frac));
                     }
                     if let Some(ref p) = player {
@@ -361,8 +364,7 @@ fn audio_thread(
                     if queued_next.take().is_some()
                         && let Some(old) = player.take()
                     {
-                        let raw_pos =
-                            old.get_pos().as_millis().min(u128::from(u32::MAX)) as u32;
+                        let raw_pos = old.get_pos().as_millis().min(u128::from(u32::MAX)) as u32;
                         state.position_ms = raw_pos.saturating_sub(gapless_offset_ms);
                         gapless_offset_ms = 0;
                         old.stop();
@@ -504,9 +506,7 @@ fn audio_thread(
                         }
                         let source = open_source(&path, &dsp)?;
                         let new_player = Player::connect_new(
-                            sink.as_ref()
-                                .expect("sink initialized above")
-                                .mixer(),
+                            sink.as_ref().expect("sink initialized above").mixer(),
                         );
                         if fading_out.is_some() && crossfade_secs > 0 {
                             new_player.set_volume(0.0);
@@ -582,7 +582,8 @@ fn audio_thread(
 
         // Step crossfade ramps if active.
         if let Some((ref old_p, started, dur, start_vol)) = fading_out {
-            let frac = (started.elapsed().as_secs_f32() / dur.as_secs_f32().max(0.05)).clamp(0.0, 1.0);
+            let frac =
+                (started.elapsed().as_secs_f32() / dur.as_secs_f32().max(0.05)).clamp(0.0, 1.0);
             if frac >= 1.0 || old_p.empty() {
                 if let Some((done_p, _, _, _)) = fading_out.take() {
                     done_p.stop();
@@ -592,7 +593,8 @@ fn audio_thread(
             }
         }
         if let Some((started, dur)) = fading_in {
-            let frac = (started.elapsed().as_secs_f32() / dur.as_secs_f32().max(0.05)).clamp(0.0, 1.0);
+            let frac =
+                (started.elapsed().as_secs_f32() / dur.as_secs_f32().max(0.05)).clamp(0.0, 1.0);
             let target_vol = f32::from(volume) / 100.0;
             if let Some(ref p) = player {
                 p.set_volume(target_vol * frac);
@@ -605,7 +607,8 @@ fn audio_thread(
         // Poll progress, gapless promotion & completion while a local track is loaded.
         if let Some(ref p) = player {
             let raw_pos_ms = p.get_pos().as_millis().min(u128::from(u32::MAX)) as u32;
-            if queued_next.is_some() && p.len() <= 1 && state.status == LocalPlaybackStatus::Playing {
+            if queued_next.is_some() && p.len() <= 1 && state.status == LocalPlaybackStatus::Playing
+            {
                 if let Some(next_path) = queued_next.take() {
                     gapless_offset_ms = raw_pos_ms;
                     state.generation = state.generation.saturating_add(1);

@@ -10,6 +10,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  minimum-rust:
+    name: Check Rust 1.96 (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --workspace --all-targets
+
   windows:
     name: Clippy, Test, and Build (Windows x64)
     runs-on: windows-latest
@@ -18,18 +27,25 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check installer registration and version handling
+        shell: pwsh
+        run: ./packaging/windows/test-release.ps1
+
       - name: Run Clippy
         shell: pwsh
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run Workspace Tests
         shell: pwsh
-        run: cargo test --workspace -- --test-threads=1
+        run: cargo test --locked --workspace -- --test-threads=1
 
       - name: Build Workspace
         shell: pwsh
-        run: cargo build --workspace
+        run: cargo build --locked --workspace

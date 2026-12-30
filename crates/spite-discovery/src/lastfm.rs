@@ -243,8 +243,7 @@ fn parse_u64_flex(val: Option<&Value>) -> u64 {
 }
 
 pub fn parse_similar_tracks_json(raw: &str) -> Result<Vec<SimilarTrackHit>, LastFmError> {
-    let value: Value =
-        serde_json::from_str(raw).map_err(|e| LastFmError::Decode(e.to_string()))?;
+    let value: Value = serde_json::from_str(raw).map_err(|e| LastFmError::Decode(e.to_string()))?;
     if let Some(code) = value.get("error").and_then(Value::as_u64) {
         let msg = value
             .get("message")
@@ -284,8 +283,7 @@ pub fn parse_similar_tracks_json(raw: &str) -> Result<Vec<SimilarTrackHit>, Last
 }
 
 pub fn parse_similar_artists_json(raw: &str) -> Result<Vec<SimilarArtistHit>, LastFmError> {
-    let value: Value =
-        serde_json::from_str(raw).map_err(|e| LastFmError::Decode(e.to_string()))?;
+    let value: Value = serde_json::from_str(raw).map_err(|e| LastFmError::Decode(e.to_string()))?;
     if let Some(code) = value.get("error").and_then(Value::as_u64) {
         let msg = value
             .get("message")
@@ -321,8 +319,7 @@ pub fn parse_artist_top_tracks_json(
     raw: &str,
     fallback_artist: &str,
 ) -> Result<Vec<LastFmTopTrack>, LastFmError> {
-    let value: Value =
-        serde_json::from_str(raw).map_err(|e| LastFmError::Decode(e.to_string()))?;
+    let value: Value = serde_json::from_str(raw).map_err(|e| LastFmError::Decode(e.to_string()))?;
     if let Some(code) = value.get("error").and_then(Value::as_u64) {
         let msg = value
             .get("message")
@@ -363,8 +360,7 @@ pub fn parse_artist_top_tracks_json(
 }
 
 pub fn parse_tag_top_tracks_json(body: &str) -> Result<Vec<LastFmTopTrack>, LastFmError> {
-    let root: Value =
-        serde_json::from_str(body).map_err(|e| LastFmError::Decode(e.to_string()))?;
+    let root: Value = serde_json::from_str(body).map_err(|e| LastFmError::Decode(e.to_string()))?;
     let Some(arr) = root
         .get("tracks")
         .and_then(|v| v.get("track"))

@@ -17,7 +17,11 @@ pub(super) fn draw_history(
     reqs: &mut Vec<UiRequest>,
 ) {
     widgets::row_centered(ui, 34.0, |ui| {
-        ui.label(fonts::rich_semibold("Listening History", 13.0, theme::text_dim()));
+        ui.label(fonts::rich_semibold(
+            "Listening History",
+            13.0,
+            theme::text_dim(),
+        ));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if widgets::secondary_btn(ui, "Refresh").clicked() {
                 state.loading_history = true;
@@ -29,7 +33,9 @@ pub(super) fn draw_history(
 
     if state.loading_history && state.listening_history.is_empty() {
         widgets::row_centered(ui, 24.0, |ui| {
-            let r = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover()).0;
+            let r = ui
+                .allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover())
+                .0;
             widgets::paint_loader(ui, r.center(), 7.0, accent);
             ui.add_space(4.0);
             ui.label(fonts::rich_regular(

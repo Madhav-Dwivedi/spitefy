@@ -9,9 +9,7 @@ use spite_soloist::{
 };
 use spite_store::Store;
 
-use super::{
-    BoxFuture, LocalPlaybackBackend, PlaybackController, RouteTarget, choose_route,
-};
+use super::{BoxFuture, LocalPlaybackBackend, PlaybackController, RouteTarget, choose_route};
 use crate::model::{PlaybackTarget, TrackRef, TrackSource};
 
 fn soloist_status(logged_in: bool, is_active: bool, state: SoloistState) -> SoloistStatus {
@@ -346,9 +344,7 @@ fn context_lookahead_extends_unshuffled_playlist_queue_past_20_and_clears_on_shu
             ..Default::default()
         })
         .collect();
-    ctrl.apply_soloist_event(&SoloistEvent::QueueChanged {
-        upcoming: ten_next,
-    });
+    ctrl.apply_soloist_event(&SoloistEvent::QueueChanged { upcoming: ten_next });
 
     let q = ctrl.queue();
     assert_eq!(q.upcoming.len(), 49);
@@ -475,7 +471,13 @@ async fn local_queue_playback_next_prev_repeat_and_auto_advance_work() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn local_controller(name: &str) -> (Arc<PlaybackController>, Arc<MockLocalBackend>, std::path::PathBuf) {
+fn local_controller(
+    name: &str,
+) -> (
+    Arc<PlaybackController>,
+    Arc<MockLocalBackend>,
+    std::path::PathBuf,
+) {
     let dir = std::env::temp_dir().join(format!("spite_pb_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let paths = spite_store::AppPaths::in_dir(dir.clone());
@@ -570,7 +572,9 @@ async fn local_files_in_up_next_play_locally_and_unplayable_ones_are_skipped() {
 #[tokio::test]
 async fn repeat_one_repeats_the_track_that_came_from_up_next() {
     let (ctrl, _mock, dir) = local_controller("repeat");
-    ctrl.play_local_track_list(vec![local_file("one")], 0).await.unwrap();
+    ctrl.play_local_track_list(vec![local_file("one")], 0)
+        .await
+        .unwrap();
     ctrl.play_next(local_file("queued"));
     ctrl.next().await.unwrap();
     ctrl.set_repeat(RepeatMode::Track).await.unwrap();
@@ -583,7 +587,9 @@ async fn repeat_one_repeats_the_track_that_came_from_up_next() {
 async fn local_playback_keeps_the_volume_and_enters_play_history() {
     let (ctrl, mock, dir) = local_controller("volume");
     ctrl.restore_volume(30);
-    ctrl.play_local_track_list(vec![local_file("one")], 0).await.unwrap();
+    ctrl.play_local_track_list(vec![local_file("one")], 0)
+        .await
+        .unwrap();
     assert_eq!(*mock.volume.lock(), Some(30));
     assert_eq!(ctrl.snapshot().volume, 30);
 
@@ -608,4 +614,122 @@ async fn up_next_is_watched_while_soloist_plays_and_returns_after_a_remote_devic
     ctrl.apply_soloist_event(&soloist_playing("spotify:track:now"));
     assert!(ctrl.has_pending_handoff());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lists_over_fifty_keep_the_full_suffix() {
+    let tracks: Vec<_> = (0..60).map(|i| format!("spotify:track:{i}")).collect();
+    for start in [0, 7, 59] {
+        let suffix = super::commands::playback_suffix(&tracks, start);
+        assert_eq!(suffix, tracks[start..]);
+    }
+}
+
+#[test]
+fn conflicting_device_names_never_override_known_id() {
+    let device = |id: &str| spite_api::ConnectDevice {
+        id: Some(id.into()),
+        name: "player".into(),
+        ..Default::default()
+    };
+    for list in [[device("a"), device("b")], [device("b"), device("a")]] {
+        assert_eq!(super::soloist_id(&list, Some("b"), "player"), Some("b"));
+        assert_eq!(super::soloist_id(&list, None, "player"), None);
+        assert_eq!(super::soloist_id(&list, Some("c"), "player"), None);
+    }
+    assert_eq!(super::soloist_id(&[device("a")], None, "PLAYER"), Some("a"));
+}
+
+#[tokio::test]
+async fn catalog_refresh_preserves_local_queue_and_repeat_boundaries() {
+    let (ctrl, _, dir) = local_controller("catalog");
+    ctrl.play_local_track_list(
+        vec![local_file("one"), local_file("one"), local_file("two")],
+        0,
+    )
+    .await
+    .unwrap();
+    let before = ctrl.snapshot().generation;
+    ctrl.refresh_context_lookahead_from_store();
+    assert_eq!(ctrl.queue().upcoming.len(), 2);
+    ctrl.next().await.unwrap();
+    assert_eq!(ctrl.snapshot().current_track.unwrap().name, "one");
+    let second = ctrl.snapshot().generation;
+    assert!(second > before);
+    ctrl.set_repeat(RepeatMode::Track).await.unwrap();
+    ctrl.handle_local_audio_state(&finished(1)).await;
+    assert!(ctrl.snapshot().generation > second);
+    assert_eq!(ctrl.snapshot().current_track.unwrap().name, "one");
+    ctrl.checkpoint_listen(true);
+    let rows = ctrl.store.recent_history(5).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.listened_ms.unwrap() < 10000));
+    drop(ctrl);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn connect_idle_and_delayed_queue_responses_respect_new_session() {
+    use crate::PlaybackStatus;
+    let (ctrl, _, dir) = local_controller("late_queue");
+    ctrl.set_optimistic_remote_target("a", "player");
+    ctrl.snapshot_tx.send_modify(|s| {
+        s.status = PlaybackStatus::Playing;
+        s.current_track = Some(TrackRef {
+            uri: "spotify:track:first".into(),
+            ..Default::default()
+        });
+        s.context_uri = Some("spotify:album:album".into());
+    });
+    let request = ctrl.snapshot();
+    assert!(ctrl.guard_queue_response(&request).await.is_some());
+    ctrl.clear_idle_connect();
+    assert_eq!(ctrl.snapshot().status, PlaybackStatus::Idle);
+    assert!(ctrl.snapshot().current_track.is_none());
+    assert!(ctrl.snapshot().context_uri.is_none());
+    assert!(ctrl.guard_queue_response(&request).await.is_none());
+    ctrl.snapshot_tx.send_replace(request.clone());
+    ctrl.set_optimistic_remote_target("b", "player");
+    assert!(ctrl.guard_queue_response(&request).await.is_none());
+    ctrl.play_local_track_list(vec![local_file("one"), local_file("two")], 0)
+        .await
+        .unwrap();
+    ctrl.clear_idle_connect();
+    assert!(ctrl.guard_queue_response(&request).await.is_none());
+    assert_eq!(ctrl.snapshot().target, PlaybackTarget::Local);
+    assert_eq!(ctrl.queue().upcoming[0].name, "two");
+    drop(ctrl);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn consecutive_spotify_entries_keep_soloist_until_local_resumes() {
+    let (ctrl, _, dir) = local_controller("bridge");
+    let spotify = |uri: &str| TrackRef {
+        uri: uri.to_owned(),
+        ..Default::default()
+    };
+    let a = spotify("spotify:track:a");
+    let b = spotify("spotify:track:b");
+    *ctrl.local_queue.lock() = (
+        vec![
+            local_file("first"),
+            a.clone(),
+            b.clone(),
+            local_file("last"),
+        ],
+        1,
+    );
+    ctrl.apply_soloist_event(&soloist_playing(&a.uri));
+    *ctrl.local_list_bridge.lock() = Some(a.uri);
+    ctrl.extend_local_list_bridge(&b.uri);
+    ctrl.apply_soloist_event(&soloist_playing(&b.uri));
+    assert!(ctrl.is_inside_local_list());
+    assert!(!ctrl.left_soloist_after_step());
+    ctrl.local_queue.lock().1 = 2;
+    ctrl.continue_local_list().await.unwrap();
+    assert!(ctrl.left_soloist_after_step());
+    assert_eq!(ctrl.snapshot().current_track.unwrap().name, "last");
+    drop(ctrl);
+    let _ = std::fs::remove_dir_all(dir);
 }

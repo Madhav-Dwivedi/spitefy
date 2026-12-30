@@ -7,6 +7,10 @@ use super::local::local_track_from_uri;
 use super::{PlaybackController, PlaybackError, RouteTarget, is_local_uri};
 use crate::model::{PlaybackStatus, PlaybackTarget, TrackRef};
 
+pub(super) fn playback_suffix(uris: &[String], start: usize) -> Vec<&str> {
+    uris.iter().skip(start).map(String::as_str).collect()
+}
+
 impl PlaybackController {
     pub async fn play(&self) -> Result<(), PlaybackError> {
         let _cmd = self.cmd_lock.lock().await;
@@ -151,11 +155,10 @@ impl PlaybackController {
                     self.soloist
                         .send_command(SoloistCommand::PlayUri(fallback_uris[idx].clone()))
                         .await?;
-                    for uri in fallback_uris[idx + 1..].iter().take(49) {
-                        let _ = self
-                            .soloist
+                    for uri in fallback_uris[idx + 1..].iter() {
+                        self.soloist
                             .send_command(SoloistCommand::AddToQueue(uri.clone()))
-                            .await;
+                            .await?;
                     }
                     return Ok(());
                 }
@@ -216,16 +219,9 @@ impl PlaybackController {
             let tracks = uris.iter().map(|u| self.known_track(u)).collect();
             return self.play_local_track_list(tracks, idx).await;
         }
-        let (window_start, rel_pos) = if uris.len() <= 50 {
-            (0_usize, PlayOffset::Position(idx as u32))
-        } else {
-            (idx, PlayOffset::Position(0))
-        };
-        let window_refs: Vec<&str> = uris[window_start..]
-            .iter()
-            .take(50)
-            .map(String::as_str)
-            .collect();
+        // The Personal play endpoint accepts an array of URIs. Its offset is
+        // for album/playlist contexts only. Send the entire requested suffix.
+        let list = playback_suffix(uris, idx);
 
         let _cmd = self.cmd_lock.lock().await;
         self.wait_if_soloist_starting().await;
@@ -239,13 +235,7 @@ impl PlaybackController {
                 if let Some(dev_id) = self.verified_soloist_device_id().await {
                     match self
                         .api
-                        .remote_play_with_offset(
-                            Some(&dev_id),
-                            None,
-                            Some(&window_refs),
-                            Some(&rel_pos),
-                            None,
-                        )
+                        .remote_play_with_offset(Some(&dev_id), None, Some(&list), None, None)
                         .await
                     {
                         Ok(()) => return Ok(()),
@@ -259,24 +249,17 @@ impl PlaybackController {
                 self.soloist
                     .send_command(SoloistCommand::PlayUri(uris[idx].clone()))
                     .await?;
-                for uri in uris[idx + 1..].iter().take(49) {
-                    let _ = self
-                        .soloist
+                for uri in uris[idx + 1..].iter() {
+                    self.soloist
                         .send_command(SoloistCommand::AddToQueue(uri.clone()))
-                        .await;
+                        .await?;
                 }
                 Ok(())
             }
             RouteTarget::RemoteConnect { device_id } => {
                 self.stop_local_if_active().await;
                 self.api
-                    .remote_play_with_offset(
-                        device_id.as_deref(),
-                        None,
-                        Some(&window_refs),
-                        Some(&rel_pos),
-                        None,
-                    )
+                    .remote_play_with_offset(device_id.as_deref(), None, Some(&list), None, None)
                     .await?;
                 Ok(())
             }

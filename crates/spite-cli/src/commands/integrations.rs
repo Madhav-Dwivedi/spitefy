@@ -35,18 +35,40 @@ pub fn cmd_status(engine: &AppEngine) -> Result<(), String> {
     println!("Spotify Soloist:");
     println!("  supported:    {}", state.soloist.supported);
     println!("  installed:    {}", state.soloist.installed);
-    println!("  version:      {}", if state.soloist.version.is_empty() { "<unknown>" } else { &state.soloist.version });
+    println!(
+        "  version:      {}",
+        if state.soloist.version.is_empty() {
+            "<unknown>"
+        } else {
+            &state.soloist.version
+        }
+    );
     println!("  has_api_key:  {}", state.soloist.has_api_key);
     println!("  state:        {:?}", state.soloist.state);
     println!("  device_name:  {}", state.soloist.device_name);
     println!();
     println!("SQLite Store Stats:");
     println!("  api_cache:         {}", state.store_stats.api_cache_rows);
-    println!("  playlist_snaps:    {}", state.store_stats.playlist_snapshots);
-    println!("  play_history:      {}", state.store_stats.play_history_rows);
-    println!("  artist_releases:   {}", state.store_stats.artist_releases_rows);
-    println!("  discovery_map:     {}", state.store_stats.discovery_mappings);
-    println!("  blocklist_entries: {}", state.store_stats.blocklist_entries);
+    println!(
+        "  playlist_snaps:    {}",
+        state.store_stats.playlist_snapshots
+    );
+    println!(
+        "  play_history:      {}",
+        state.store_stats.play_history_rows
+    );
+    println!(
+        "  artist_releases:   {}",
+        state.store_stats.artist_releases_rows
+    );
+    println!(
+        "  discovery_map:     {}",
+        state.store_stats.discovery_mappings
+    );
+    println!(
+        "  blocklist_entries: {}",
+        state.store_stats.blocklist_entries
+    );
     Ok(())
 }
 
@@ -58,7 +80,10 @@ pub async fn cmd_auth(engine: &Arc<AppEngine>, client_id: &str) -> Result<(), St
     let started = engine.start_auth().await.map_err(|e| e.to_string())?;
     println!("Open this URL to authorize spitefy:\n{}\n", started.url);
     open_browser(&started.url);
-    println!("Waiting for Spotify callback on {} (Ctrl+C to cancel)...", spite_api::REDIRECT_URI);
+    println!(
+        "Waiting for Spotify callback on {} (Ctrl+C to cancel)...",
+        spite_api::REDIRECT_URI
+    );
 
     let mut rx = engine.auth().subscribe_status();
     loop {
@@ -89,7 +114,6 @@ pub async fn cmd_auth(engine: &Arc<AppEngine>, client_id: &str) -> Result<(), St
     }
 }
 
-
 pub fn cmd_scrobble(engine: &AppEngine, args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     match sub {
@@ -116,7 +140,9 @@ pub fn cmd_scrobble(engine: &AppEngine, args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        other => Err(format!("unknown scrobble subcommand '{other}' (expected status)")),
+        other => Err(format!(
+            "unknown scrobble subcommand '{other}' (expected status)"
+        )),
     }
 }
 
@@ -138,10 +164,11 @@ pub fn cmd_discord(engine: &AppEngine, args: &[String]) -> Result<(), String> {
             println!("  status:    {:?}", s.discord);
             Ok(())
         }
-        other => Err(format!("unknown discord subcommand '{other}' (expected status)")),
+        other => Err(format!(
+            "unknown discord subcommand '{other}' (expected status)"
+        )),
     }
 }
-
 
 pub async fn cmd_update(engine: &AppEngine, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str).unwrap_or("check") {
@@ -153,7 +180,8 @@ pub async fn cmd_update(engine: &AppEngine, args: &[String]) -> Result<(), Strin
                     println!("Asset: {}", rel.zip_filename);
                     Ok(())
                 }
-                Ok(spite_core::UpdateState::UpToDate { .. }) | Ok(spite_core::UpdateState::Idle) => {
+                Ok(spite_core::UpdateState::UpToDate { .. })
+                | Ok(spite_core::UpdateState::Idle) => {
                     println!("spitefy is up to date.");
                     Ok(())
                 }
@@ -164,6 +192,8 @@ pub async fn cmd_update(engine: &AppEngine, args: &[String]) -> Result<(), Strin
                 Err(err) => Err(err.to_string()),
             }
         }
-        other => Err(format!("unknown update subcommand '{other}'. Usage: spite-cli update check")),
+        other => Err(format!(
+            "unknown update subcommand '{other}'. Usage: spite-cli update check"
+        )),
     }
 }

@@ -41,7 +41,7 @@ impl AppPaths {
         if let Some(legacy_proj) = ProjectDirs::from("", "spite-fy", "spite-fy") {
             let legacy_config = legacy_proj.config_dir();
             let legacy_data = legacy_proj.data_local_dir();
-            migrate_legacy_files(legacy_config, legacy_data, &paths);
+            migrate_legacy_files(legacy_config, legacy_data, &paths)?;
         }
         Ok(paths)
     }
@@ -74,7 +74,7 @@ fn migrate_legacy_files(
     legacy_config: &std::path::Path,
     legacy_data: &std::path::Path,
     target: &AppPaths,
-) {
+) -> std::io::Result<()> {
     if !target.settings_path.exists() {
         let src_settings = legacy_config.join("settings_v2.json");
         if src_settings.is_file() {
@@ -85,28 +85,63 @@ fn migrate_legacy_files(
         }
     }
 
-    if !target.db_path.exists() {
-        let src_db = legacy_data.join("spite_v2.db");
-        if src_db.is_file() {
-            if let Some(parent) = target.db_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if std::fs::copy(&src_db, &target.db_path).is_ok() {
-                for suffix in ["-wal", "-shm"] {
-                    let src_sidecar = legacy_data.join(format!("spite_v2.db{suffix}"));
-                    if src_sidecar.is_file() {
-                        let dst_sidecar = target.data_dir.join(format!("spite_v2.db{suffix}"));
-                        if !dst_sidecar.exists() {
-                            let _ = std::fs::copy(&src_sidecar, &dst_sidecar);
-                        }
-                    }
-                }
-            }
-        }
+    let src_db = legacy_data.join("spite_v2.db");
+    if !target.db_path.try_exists()? && src_db.try_exists()? {
+        std::fs::create_dir_all(&target.data_dir)?;
+        migrate_database(&src_db, &target.db_path)?;
     }
 
     let _ = copy_dir_missing(&legacy_data.join("soloist"), &target.soloist_root);
     let _ = copy_dir_missing(&legacy_data.join("themes"), &target.themes_dir);
+    Ok(())
+}
+
+fn migrate_database(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    use rusqlite::{Connection, DatabaseName, OpenFlags};
+    use std::{
+        fs,
+        io::Error,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dest.with_extension("migration.lock"))?;
+    lock.lock()?;
+    if dest.try_exists()? {
+        return Ok(());
+    }
+    let source =
+        Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(Error::other)?;
+    let tmp = loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dest.with_extension(format!("{}.{}.migrating", std::process::id(), seq));
+        match fs::File::create_new(&path) {
+            Ok(_) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = (|| {
+        source
+            .backup(DatabaseName::Main, &tmp, None)
+            .map_err(Error::other)?;
+        let check = Connection::open(&tmp).map_err(Error::other)?;
+        let status: String = check
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))
+            .map_err(Error::other)?;
+        if status != "ok" {
+            return Err(Error::other("Legacy database failed validation"));
+        }
+        check.close().map_err(|(_, e)| Error::other(e))?;
+        fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+        fs::rename(&tmp, dest)
+    })();
+    let _ = fs::remove_file(tmp);
+    result
 }
 
 /// Recursively copies files from `src` into `dst` without overwriting any
@@ -146,7 +181,17 @@ mod tests {
         legacy.ensure_dirs().unwrap();
         std::fs::create_dir_all(legacy.soloist_root.join("bin")).unwrap();
         std::fs::write(&legacy.settings_path, br#"{"theme_id":"midnight"}"#).unwrap();
-        std::fs::write(&legacy.db_path, b"sqlite-legacy").unwrap();
+        std::fs::write(&legacy.db_path, b"broken").unwrap();
+        assert!(migrate_legacy_files(&legacy.config_dir, &legacy.data_dir, &target).is_err());
+        assert!(!target.db_path.exists());
+        std::fs::remove_file(&legacy.db_path).unwrap();
+        let db = rusqlite::Connection::open(&legacy.db_path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+           CREATE TABLE demo(id INTEGER); INSERT INTO demo VALUES(42)",
+        )
+        .unwrap();
+        assert!(legacy.db_path.with_extension("db-wal").exists());
         std::fs::write(legacy.soloist_root.join("bin").join("soloist.exe"), b"bin").unwrap();
         std::fs::write(legacy.themes_dir.join("custom.theme"), b"accent = #112233").unwrap();
 
@@ -154,13 +199,23 @@ mod tests {
         target.ensure_dirs().unwrap();
         std::fs::write(target.themes_dir.join("custom.theme"), b"accent = #ffffff").unwrap();
 
-        migrate_legacy_files(&legacy.config_dir, &legacy.data_dir, &target);
+        migrate_legacy_files(&legacy.config_dir, &legacy.data_dir, &target).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(&target.settings_path).unwrap(),
             r#"{"theme_id":"midnight"}"#
         );
-        assert_eq!(std::fs::read(&target.db_path).unwrap(), b"sqlite-legacy");
+        db.execute_batch("INSERT INTO demo VALUES(55)").unwrap();
+        migrate_legacy_files(&legacy.config_dir, &legacy.data_dir, &target).unwrap();
+        let migrated = rusqlite::Connection::open(&target.db_path).unwrap();
+        assert_eq!(
+            migrated
+                .query_row("SELECT sum(id) FROM demo", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            42
+        );
+        drop(migrated);
+        drop(db);
         assert_eq!(
             std::fs::read(target.soloist_root.join("bin").join("soloist.exe")).unwrap(),
             b"bin"

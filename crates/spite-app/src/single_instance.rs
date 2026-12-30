@@ -75,7 +75,10 @@ mod imp {
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::core::PCWSTR;
 
-    use super::{AcquireResult, EGUI_CTX, INCOMING, extract_spotify_uri_arg, is_qa_env, parse_instance_message};
+    use super::{
+        AcquireResult, EGUI_CTX, INCOMING, extract_spotify_uri_arg, is_qa_env,
+        parse_instance_message,
+    };
 
     const MUTEX_NAME: &str = "Local\\spitefy_v2_single_instance_mutex";
     const PIPE_NAME: &str = "\\\\.\\pipe\\spitefy_v2_ipc";
@@ -262,7 +265,10 @@ mod tests {
     #[test]
     fn parses_show_and_uri_ipc_messages() {
         assert_eq!(parse_instance_message("SHOW"), Some(InstanceMessage::Show));
-        assert_eq!(parse_instance_message(" show \n"), Some(InstanceMessage::Show));
+        assert_eq!(
+            parse_instance_message(" show \n"),
+            Some(InstanceMessage::Show)
+        );
         assert_eq!(
             parse_instance_message("URI:spotify:track:12345"),
             Some(InstanceMessage::OpenUri("spotify:track:12345".to_owned()))

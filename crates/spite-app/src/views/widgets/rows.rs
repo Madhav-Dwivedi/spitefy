@@ -272,10 +272,8 @@ fn track_row_inner(
         let mut x = rect.left() + look.pad;
         let show_pause = is_current && is_playing;
         if let Some(idx) = index {
-            let num_rect = Rect::from_center_size(
-                pos2(x + 12.0, rect.center().y),
-                vec2(24.0, 24.0),
-            );
+            let num_rect =
+                Rect::from_center_size(pos2(x + 12.0, rect.center().y), vec2(24.0, 24.0));
             if hovered {
                 p.text(
                     num_rect.center(),
@@ -285,7 +283,11 @@ fn track_row_inner(
                     if is_current { accent_fg } else { theme::text() },
                 );
             } else {
-                let num_col = if is_current { accent_fg } else { theme::text_faint() };
+                let num_col = if is_current {
+                    accent_fg
+                } else {
+                    theme::text_faint()
+                };
                 p.text(
                     num_rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -312,7 +314,11 @@ fn track_row_inner(
                 false,
                 if is_current { 1.0 } else { h },
                 look.image_zoom,
-                if is_current || hovered { look.image_dim } else { 0.0 },
+                if is_current || hovered {
+                    look.image_dim
+                } else {
+                    0.0
+                },
                 Color32::WHITE,
             );
             if (hovered || is_current) && index.is_none() {
@@ -333,7 +339,8 @@ fn track_row_inner(
         // Right-side controls: [duration] [heart] [3-dot menu]
         let mut right_x = rect.right() - look.pad;
         if !look.hover_menu || h > 0.05 {
-            let menu_r = Rect::from_center_size(pos2(right_x - 14.0, rect.center().y), vec2(28.0, 28.0));
+            let menu_r =
+                Rect::from_center_size(pos2(right_x - 14.0, rect.center().y), vec2(28.0, 28.0));
             let m_resp = ui.interact(menu_r, id.with("menu"), Sense::click());
             if m_resp.hovered() {
                 p.circle_filled(menu_r.center(), 13.0, theme::glass(0.10));
@@ -354,7 +361,8 @@ fn track_row_inner(
         right_x -= 34.0;
 
         if show_like {
-            let heart_r = Rect::from_center_size(pos2(right_x - 14.0, rect.center().y), vec2(28.0, 28.0));
+            let heart_r =
+                Rect::from_center_size(pos2(right_x - 14.0, rect.center().y), vec2(28.0, 28.0));
             let l_resp = ui.interact(heart_r, id.with("like"), Sense::click());
             if l_resp.hovered() {
                 p.circle_filled(heart_r.center(), 13.0, theme::glass(0.10));
@@ -397,7 +405,11 @@ fn track_row_inner(
 
         // Title + Artist (+ optional Album column on wide rows)
         let show_album = album.is_some_and(|a| !a.is_empty()) && width > 620.0;
-        let album_w = if show_album { (width * 0.24).clamp(110.0, 220.0) } else { 0.0 };
+        let album_w = if show_album {
+            (width * 0.24).clamp(110.0, 220.0)
+        } else {
+            0.0
+        };
         let main_w = (right_x - text_left - album_w - 12.0).max(80.0);
 
         let title_col = if is_current {
@@ -410,11 +422,9 @@ fn track_row_inner(
             theme::text()
         };
 
-        let title_galley =
-            truncate_to_width(p, title, fonts::semibold(14.0), title_col, main_w);
+        let title_galley = truncate_to_width(p, title, fonts::semibold(14.0), title_col, main_w);
         let byline_col = theme::with_alpha(theme::text_dim(), look.byline_alpha);
-        let artist_galley =
-            truncate_to_width(p, artist, fonts::regular(12.5), byline_col, main_w);
+        let artist_galley = truncate_to_width(p, artist, fonts::regular(12.5), byline_col, main_w);
         let title_h = title_galley.size().y;
         let artist_h = artist_galley.size().y;
         let gap = 2.0;
@@ -450,13 +460,8 @@ fn track_row_inner(
             && show_album
         {
             let alb_x = text_left + main_w + 10.0;
-            let alb_galley = truncate_to_width(
-                p,
-                alb,
-                fonts::regular(12.5),
-                theme::text_dim(),
-                album_w,
-            );
+            let alb_galley =
+                truncate_to_width(p, alb, fonts::regular(12.5), theme::text_dim(), album_w);
             let alb_h = alb_galley.size().y;
             let alb_rect = Rect::from_min_size(
                 pos2(alb_x, rect.center().y - alb_h * 0.5),
@@ -487,7 +492,8 @@ fn track_row_inner(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    if resp.clicked() && !out.menu && !out.toggle_save && !out.artist_clicked && !out.album_clicked {
+    if resp.clicked() && !out.menu && !out.toggle_save && !out.artist_clicked && !out.album_clicked
+    {
         out.play = true;
     }
     if resp.secondary_clicked() {
@@ -611,10 +617,8 @@ pub fn compact_track_row(
 
         let mut right_x = rect.right() - pad;
         if !look.hover_menu || h > 0.05 {
-            let menu_r = Rect::from_center_size(
-                pos2(right_x - 12.0, rect.center().y),
-                vec2(24.0, 24.0),
-            );
+            let menu_r =
+                Rect::from_center_size(pos2(right_x - 12.0, rect.center().y), vec2(24.0, 24.0));
             let m_resp = ui.interact(menu_r, id.with("menu"), Sense::click());
             if m_resp.hovered() {
                 p.circle_filled(menu_r.center(), 11.5, theme::glass(0.10));
@@ -635,10 +639,8 @@ pub fn compact_track_row(
         right_x -= 28.0;
 
         if is_saved || hovered {
-            let heart_r = Rect::from_center_size(
-                pos2(right_x - 12.0, rect.center().y),
-                vec2(24.0, 24.0),
-            );
+            let heart_r =
+                Rect::from_center_size(pos2(right_x - 12.0, rect.center().y), vec2(24.0, 24.0));
             let l_resp = ui.interact(heart_r, id.with("like"), Sense::click());
             if l_resp.hovered() {
                 p.circle_filled(heart_r.center(), 11.5, theme::glass(0.10));
@@ -665,11 +667,9 @@ pub fn compact_track_row(
         let text_left = thumb_rect.right() + 10.0;
         let main_w = (right_x - text_left - 6.0).max(60.0);
         let title_col = if is_current { accent_fg } else { theme::text() };
-        let title_galley =
-            truncate_to_width(p, title, fonts::semibold(13.5), title_col, main_w);
+        let title_galley = truncate_to_width(p, title, fonts::semibold(13.5), title_col, main_w);
         let byline_col = theme::with_alpha(theme::text_dim(), look.byline_alpha);
-        let artist_galley =
-            truncate_to_width(p, artist, fonts::regular(12.0), byline_col, main_w);
+        let artist_galley = truncate_to_width(p, artist, fonts::regular(12.0), byline_col, main_w);
         let title_h = title_galley.size().y;
         let artist_h = artist_galley.size().y;
         let gap = 1.5;
@@ -717,4 +717,3 @@ pub fn compact_track_row(
     }
     out
 }
-

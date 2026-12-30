@@ -94,7 +94,10 @@ fn table_bench() {
         state.local_tracks = (0..10_000).map(local_track).collect::<Vec<_>>().into();
         state.playlist_detail = Some(playlist(2_000).into());
     }
-    for (label, sort) in [("default", TrackSort::Default), ("by title", TrackSort::Title)] {
+    for (label, sort) in [
+        ("default", TrackSort::Default),
+        ("by title", TrackSort::Title),
+    ] {
         state.local_sort = sort;
         let t = time_frames(|ui| {
             super::library::draw(ui, &mut state, &mut covers, accent, &mut Vec::new());
@@ -103,7 +106,12 @@ fn table_bench() {
         state.playlist_sort = sort;
         let t = time_frames(|ui| {
             super::detail::draw_playlist(
-                ui, "bench", &mut state, &mut covers, accent, &mut Vec::new(),
+                ui,
+                "bench",
+                &mut state,
+                &mut covers,
+                accent,
+                &mut Vec::new(),
             );
         });
         println!("playlist, 2000 tracks, {label}: {t:?} per frame");

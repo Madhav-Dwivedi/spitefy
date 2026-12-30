@@ -123,7 +123,17 @@ mod imp {
             }
         }
 
-        let icon = unsafe { CreateIcon(None, W as i32, H as i32, 1, 32, and_mask.as_ptr(), xor_bgra.as_ptr()) };
+        let icon = unsafe {
+            CreateIcon(
+                None,
+                W as i32,
+                H as i32,
+                1,
+                32,
+                and_mask.as_ptr(),
+                xor_bgra.as_ptr(),
+            )
+        };
         icon.ok().filter(|h| !h.is_invalid())
     }
 
@@ -361,7 +371,12 @@ mod imp {
             dwInfoFlags: NIIF_INFO,
             ..Default::default()
         };
-        for (dst, ch) in nid.szInfoTitle.iter_mut().take(63).zip(title.encode_utf16()) {
+        for (dst, ch) in nid
+            .szInfoTitle
+            .iter_mut()
+            .take(63)
+            .zip(title.encode_utf16())
+        {
             *dst = ch;
         }
         for (dst, ch) in nid.szInfo.iter_mut().take(255).zip(body.encode_utf16()) {

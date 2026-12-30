@@ -6,7 +6,10 @@ use spite_soloist::{SoloistCommand, SoloistEvent};
 
 pub async fn cmd_soloist(engine: &Arc<AppEngine>, args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err("usage: spite-cli soloist <save-key|status|trace|play|pause|next|prev|activate>".to_owned());
+        return Err(
+            "usage: spite-cli soloist <save-key|status|trace|play|pause|next|prev|activate>"
+                .to_owned(),
+        );
     };
     match sub {
         "save-key" => {
@@ -18,7 +21,10 @@ pub async fn cmd_soloist(engine: &Arc<AppEngine>, args: &[String]) -> Result<(),
                 .save_api_key(key)
                 .await
                 .map_err(|e| e.to_string())?;
-            println!("Soloist API key saved. state={:?}, installed={}", st.state, st.installed);
+            println!(
+                "Soloist API key saved. state={:?}, installed={}",
+                st.state, st.installed
+            );
             Ok(())
         }
         "status" => {
@@ -30,7 +36,10 @@ pub async fn cmd_soloist(engine: &Arc<AppEngine>, args: &[String]) -> Result<(),
             let mut status_rx = engine.soloist().subscribe_status();
             let mut ev_rx = engine.soloist().subscribe_events();
             let st = engine.soloist().start().await;
-            println!("Soloist started: state={:?}, has_key={}, installed={}", st.state, st.has_api_key, st.installed);
+            println!(
+                "Soloist started: state={:?}, has_key={}, installed={}",
+                st.state, st.has_api_key, st.installed
+            );
             println!("Streaming Soloist events (Ctrl+C to stop)...");
             loop {
                 tokio::select! {
@@ -54,7 +63,10 @@ pub async fn cmd_soloist(engine: &Arc<AppEngine>, args: &[String]) -> Result<(),
         }
         "play" | "pause" | "next" | "prev" | "activate" => {
             let st = engine.soloist().start().await;
-            println!("Waiting for Soloist WebSocket connection (state={:?})...", st.state);
+            println!(
+                "Waiting for Soloist WebSocket connection (state={:?})...",
+                st.state
+            );
             wait_for_soloist_ready(engine).await?;
             let cmd = match sub {
                 "play" => match args.get(1) {
@@ -104,20 +116,30 @@ async fn wait_for_soloist_ready(engine: &AppEngine) -> Result<(), String> {
     }
 }
 
-
 pub async fn cmd_queue(engine: &AppEngine) -> Result<(), String> {
     let queue = engine.load_queue().await.map_err(|e| e.to_string())?;
     match queue.currently_playing {
         Some(ref t) => {
             let artists: Vec<&str> = t.artists.iter().map(|a| a.name.as_str()).collect();
-            println!("Now Playing: {} — {} ({})", t.name, artists.join(", "), t.uri);
+            println!(
+                "Now Playing: {} — {} ({})",
+                t.name,
+                artists.join(", "),
+                t.uri
+            );
         }
         None => println!("Now Playing: <nothing>"),
     }
     println!("Up Next ({}):", queue.queue.len());
     for (idx, t) in queue.queue.iter().take(15).enumerate() {
         let artists: Vec<&str> = t.artists.iter().map(|a| a.name.as_str()).collect();
-        println!("  {:>2}. {} — {} ({})", idx + 1, t.name, artists.join(", "), t.uri);
+        println!(
+            "  {:>2}. {} — {} ({})",
+            idx + 1,
+            t.name,
+            artists.join(", "),
+            t.uri
+        );
     }
     Ok(())
 }

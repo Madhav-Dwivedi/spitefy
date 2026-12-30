@@ -30,8 +30,10 @@ pub(super) async fn handle(
         UiRequest::LoadMadeForYou { force_refresh } => {
             match engine.load_made_for_you_mixes(force_refresh).await {
                 Ok(mixes) => {
-                    let combined: Vec<TrackRef> =
-                        mixes.iter().flat_map(|m| m.tracks.iter().cloned()).collect();
+                    let combined: Vec<TrackRef> = mixes
+                        .iter()
+                        .flat_map(|m| m.tracks.iter().cloned())
+                        .collect();
                     check_saved_batch(engine, &combined, tx).await;
                     let _ = tx.send(UiResponse::MadeForYouLoaded(mixes));
                 }
@@ -102,7 +104,6 @@ pub(super) async fn handle(
                 let _ = tx.send(UiResponse::PlaylistMutated {
                     playlist_id: pl.id,
                     msg: format!("Saved radio mix as \"{}\".", pl.name),
-                    snapshot_id: None,
                 });
             }
             Err(err) => {

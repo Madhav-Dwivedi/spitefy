@@ -26,6 +26,9 @@ impl SpiteApp {
         reqs: &mut Vec<UiRequest>,
     ) -> Option<UiResponse> {
         match resp {
+            UiResponse::SetupFinished { offline, result } => {
+                super::setup::finish_setup(&mut self.state, reqs, offline, result)
+            }
             UiResponse::StateChanged(next) => {
                 let was_connected = self.state.app.auth.connected;
                 let prev_soloist_state = self.state.app.soloist.state;
@@ -82,12 +85,10 @@ impl SpiteApp {
                     reqs.push(UiRequest::LoadLibrary);
                     reqs.push(UiRequest::LoadPlaylistFolders);
                     reqs.push(UiRequest::RefreshDevices);
-                    if self.state.route == Route::Setup {
-                        if self.state.app.settings.setup_completed {
-                            self.state.navigate(Route::Home);
-                        } else if self.state.setup_step == SetupStep::Spotify {
-                            self.state.setup_step = SetupStep::Soloist;
-                        }
+                    if self.state.route == Route::Setup
+                        && self.state.setup_step == SetupStep::Spotify
+                    {
+                        self.state.setup_step = SetupStep::default_for(&self.state.app);
                     }
                 }
                 if self.state.route == Route::Setup
@@ -151,8 +152,12 @@ impl SpiteApp {
         reqs: &mut Vec<UiRequest>,
     ) -> Option<UiResponse> {
         match resp {
-            UiResponse::HomeLoaded { top_range, mut dash } => {
-                if top_range != self.state.top_tracks_range && !self.state.home.top_tracks.is_empty()
+            UiResponse::HomeLoaded {
+                top_range,
+                mut dash,
+            } => {
+                if top_range != self.state.top_tracks_range
+                    && !self.state.home.top_tracks.is_empty()
                 {
                     dash.top_tracks = self.state.home.top_tracks.clone();
                 }
@@ -335,6 +340,7 @@ impl SpiteApp {
                 if let Some(pl) = self.state.playlist_detail.as_mut()
                     && pl.id == id
                     && let Some(existing) = Arc::make_mut(pl).items.as_mut()
+                    && existing.items.len() == page.offset as usize
                 {
                     existing.items.extend(page.items);
                     existing.total = page.total;
@@ -343,8 +349,13 @@ impl SpiteApp {
                     existing.limit = page.limit;
                 }
             }
-            UiResponse::SavedTracksMoreLoaded(page) => {
+            UiResponse::SavedTracksMoreLoaded { offset, page } => {
                 self.state.loading_more = false;
+                if offset == 0 {
+                    self.state.saved_tracks = Arc::default();
+                } else if offset as usize != self.state.saved_tracks.len() {
+                    return None;
+                }
                 let tracks = Arc::make_mut(&mut self.state.saved_tracks);
                 for tr in page.items {
                     if !tr.id.is_empty() {
@@ -359,7 +370,13 @@ impl SpiteApp {
             UiResponse::SavedAlbumsMoreLoaded(page) => {
                 self.state.loading_more = false;
                 for alb in page.items {
-                    if !self.state.library.saved_albums.iter().any(|a| a.id == alb.id) {
+                    if !self
+                        .state
+                        .library
+                        .saved_albums
+                        .iter()
+                        .any(|a| a.id == alb.id)
+                    {
                         self.state.library.saved_albums.push(alb);
                     }
                 }
@@ -429,11 +446,24 @@ impl SpiteApp {
                     }
                 }
             }
-            UiResponse::PlaylistMutated {
+            UiResponse::PlaylistEditFinished {
                 playlist_id,
-                msg,
-                snapshot_id,
+                result,
             } => {
+                self.state.finish_playlist_edit(&playlist_id);
+                match result {
+                    Ok(msg) => {
+                        self.state.set_toast(msg);
+                        reqs.push(UiRequest::RefreshPlaylists);
+                    }
+                    Err(err) => self.state.set_error(err),
+                }
+                if matches!(&self.state.route, Route::Playlist(id) if id == &playlist_id) {
+                    self.state.loading_detail = true;
+                    reqs.push(UiRequest::LoadPlaylist(playlist_id));
+                }
+            }
+            UiResponse::PlaylistMutated { playlist_id, msg } => {
                 self.state.set_toast(msg);
                 reqs.push(UiRequest::RefreshPlaylists);
                 let open = self
@@ -441,11 +471,7 @@ impl SpiteApp {
                     .playlist_detail
                     .as_mut()
                     .filter(|p| p.id == playlist_id);
-                if let Some(snapshot_id) = snapshot_id {
-                    if let Some(playlist) = open {
-                        Arc::make_mut(playlist).snapshot_id = snapshot_id;
-                    }
-                } else if open.is_some()
+                if open.is_some()
                     || matches!(&self.state.route, Route::Playlist(id) if *id == playlist_id)
                 {
                     reqs.push(UiRequest::LoadPlaylist(playlist_id));
@@ -470,9 +496,13 @@ impl SpiteApp {
             UiResponse::TrackSaveToggled { id, saved } => {
                 if saved {
                     self.state.saved_track_ids.insert(id);
+                    if self.state.library_loaded {
+                        self.state.loading_more = true;
+                        reqs.push(UiRequest::LoadSavedTracksMore { offset: 0 });
+                    }
                     self.state.set_toast("Saved track to Liked Songs.");
                 } else {
-                    self.state.saved_track_ids.remove(&id);
+                    self.state.remove_liked_track(&id);
                     self.state.set_toast("Removed track from Liked Songs.");
                 }
             }
@@ -506,6 +536,11 @@ impl SpiteApp {
                     crate::request_relaunch_on_exit(relaunch_exe.clone());
                 }
                 self.state.update_state = st;
+            }
+            UiResponse::HistoryImported => {
+                reqs.push(UiRequest::LoadListeningStats(
+                    self.state.refresh_stats_after_import(),
+                ));
             }
             UiResponse::ListeningStatsLoaded { range, stats } => {
                 if range == self.state.stats_range {

@@ -66,14 +66,6 @@ fn is_video_history_filename(name: &str) -> bool {
     lower.contains("streaming_history_video") || lower.contains("video_history")
 }
 
-#[derive(Default)]
-struct FeedbackDelta {
-    completed: u32,
-    skips: u32,
-    last_played: i64,
-    last_skipped: i64,
-}
-
 /// Imports Spotify Extended Streaming History (or Standard Account Data) from a `.json`
 /// file, a `.zip` archive, or a directory containing `.json` files.
 pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImportSummary, String> {
@@ -158,48 +150,13 @@ pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImpor
         }
     }
 
-    let mut feedback_deltas: HashMap<String, FeedbackDelta> = HashMap::new();
-    if !history_rows.is_empty() {
-        let (newly_inserted, dupes) = store
-            .insert_history_batch_returning_new(&history_rows)
-            .map_err(|e| format!("SQLite history import failed: {e}"))?;
-        summary.imported_plays = newly_inserted.len();
-        summary.duplicates_skipped = dupes;
-        for (uri, played_at) in newly_inserted {
-            let delta = feedback_deltas.entry(uri).or_default();
-            delta.completed = delta.completed.saturating_add(1);
-            delta.last_played = delta.last_played.max(played_at);
-        }
-    }
-
-    let existing_fb = store.list_track_feedback().unwrap_or_default();
-    for (uri, mut timestamps) in skip_events {
-        timestamps.sort_unstable();
-        timestamps.dedup();
-        let prev_last_skip = existing_fb.get(&uri).map_or(0, |f| f.last_skipped_at);
-        let new_skips: Vec<i64> = timestamps
-            .into_iter()
-            .filter(|&ts| ts > prev_last_skip)
-            .collect();
-        if !new_skips.is_empty() {
-            let delta = feedback_deltas.entry(uri).or_default();
-            delta.skips = delta.skips.saturating_add(new_skips.len() as u32);
-            if let Some(&max_ts) = new_skips.last() {
-                delta.last_skipped = delta.last_skipped.max(max_ts);
-            }
-        }
-    }
-
-    for (uri, delta) in feedback_deltas {
-        let _ = store.upsert_track_feedback_counts(
-            &uri,
-            delta.completed,
-            delta.skips,
-            delta.last_played,
-            delta.last_skipped,
-        );
-    }
-
+    (
+        summary.imported_plays,
+        summary.duplicates_skipped,
+        summary.skips_recorded,
+    ) = store
+        .import_history(&history_rows, &skip_events)
+        .map_err(|e| format!("SQLite history import failed: {e}"))?;
     Ok(summary)
 }
 
@@ -256,10 +213,7 @@ fn ingest_json_array(
                 track_name.to_lowercase()
             ),
         };
-        let id = uri
-            .strip_prefix("spotify:track:")
-            .unwrap_or("")
-            .to_owned();
+        let id = uri.strip_prefix("spotify:track:").unwrap_or("").to_owned();
 
         let ts_raw = obj
             .get("ts")
@@ -285,7 +239,6 @@ fn ingest_json_array(
             .to_owned();
 
         if ms_played < MIN_VALID_PLAY_MS {
-            summary.skips_recorded += 1;
             skip_events.entry(uri).or_default().push(played_at);
             continue;
         }
@@ -369,11 +322,17 @@ mod tests {
             let f = std::fs::File::create(&zip_path).unwrap();
             let mut zip = zip::ZipWriter::new(f);
             let opts = zip::write::SimpleFileOptions::default();
-            zip.start_file("Spotify Extended Streaming History/Streaming_History_Audio_2024.json", opts)
-                .unwrap();
+            zip.start_file(
+                "Spotify Extended Streaming History/Streaming_History_Audio_2024.json",
+                opts,
+            )
+            .unwrap();
             zip.write_all(sample_json.as_bytes()).unwrap();
-            zip.start_file("Spotify Extended Streaming History/Streaming_History_Video_2024.json", opts)
-                .unwrap();
+            zip.start_file(
+                "Spotify Extended Streaming History/Streaming_History_Video_2024.json",
+                opts,
+            )
+            .unwrap();
             zip.write_all(sample_json.as_bytes()).unwrap();
             zip.finish().unwrap();
         }
@@ -388,10 +347,14 @@ mod tests {
         // Re-importing the same archive is idempotent for both play_history and track_feedback.
         let second = import_spotify_history(&store, &zip_path).unwrap();
         assert_eq!(second.imported_plays, 0);
+        assert_eq!(second.skips_recorded, 0);
         assert_eq!(second.duplicates_skipped, 1);
 
         let fb = store.list_track_feedback().unwrap();
-        assert_eq!(fb["spotify:track:7MXVkk9YMctZqd1Srtv4MB"].completed_plays, 1);
+        assert_eq!(
+            fb["spotify:track:7MXVkk9YMctZqd1Srtv4MB"].completed_plays,
+            1
+        );
         assert_eq!(fb["spotify:track:4uLU6hMCjMI75M1A2tKUQC"].skip_count, 1);
 
         let _ = std::fs::remove_dir_all(&dir);

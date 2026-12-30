@@ -1862,7 +1862,10 @@ pub fn get(id: &str) -> &'static Preset {
         "" | "default" | "obsidian" | "spite-fy" => DEFAULT_ID,
         other => other,
     };
-    all().iter().find(|p| p.id == canonical).unwrap_or(&all()[0])
+    all()
+        .iter()
+        .find(|p| p.id == canonical)
+        .unwrap_or(&all()[0])
 }
 
 static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1895,8 +1898,7 @@ mod tests {
     fn all_embedded_presets_parse_cleanly() {
         let mut ids = std::collections::HashSet::new();
         for (file, json) in FILES {
-            let p: Preset =
-                serde_json::from_str(json).unwrap_or_else(|e| panic!("{file}: {e}"));
+            let p: Preset = serde_json::from_str(json).unwrap_or_else(|e| panic!("{file}: {e}"));
             assert_eq!(p.id, *file, "{file}: id differs from file name");
             assert!(ids.insert(p.id.clone()), "duplicate id {}", p.id);
             assert!(

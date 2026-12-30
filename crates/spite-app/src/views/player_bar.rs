@@ -4,8 +4,8 @@
 use std::f32::consts::TAU;
 
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Layout, Rect, Sense, Stroke, StrokeKind,
-    Ui, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Layout, Rect, Sense, Stroke, StrokeKind, Ui, pos2,
+    vec2,
 };
 use spite_core::{JamRole, PlaybackTarget};
 use spite_soloist::RepeatMode;
@@ -30,11 +30,21 @@ pub fn bar_height(floating: bool) -> f32 {
 }
 
 pub fn effective_floating(state: &UiState) -> bool {
-    match state.app.settings.player_bar_mode.trim().to_ascii_lowercase().as_str() {
+    match state
+        .app
+        .settings
+        .player_bar_mode
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "floating" => true,
         "docked" => false,
         "theme" => preset::active().chrome.player_bar == PlayerBar::Floating,
-        _ => preset::active().chrome.player_bar == PlayerBar::Floating || state.app.settings.floating_player_bar,
+        _ => {
+            preset::active().chrome.player_bar == PlayerBar::Floating
+                || state.app.settings.floating_player_bar
+        }
     }
 }
 
@@ -46,7 +56,10 @@ pub fn floating_capsule_rect(screen: Rect) -> Rect {
     let w = (screen.width() - pad_x * 2.0).min(target_w).max(380.0);
     let h = ch.bar_height.max(66.0);
     Rect::from_center_size(
-        pos2(screen.center().x, screen.bottom() - ch.bar_margin[1].max(10.0) - h * 0.5),
+        pos2(
+            screen.center().x,
+            screen.bottom() - ch.bar_margin[1].max(10.0) - h * 0.5,
+        ),
         vec2(w, h),
     )
 }
@@ -86,7 +99,9 @@ pub fn draw(
 
     if floating && let Some([y_off, blur, a]) = ch.bar_shadow {
         painter.rect_filled(
-            bar_rect.translate(vec2(0.0, y_off * 0.4)).expand(blur * 0.05),
+            bar_rect
+                .translate(vec2(0.0, y_off * 0.4))
+                .expand(blur * 0.05),
             bar_r,
             theme::shade(a * 0.4),
         );
@@ -190,7 +205,11 @@ pub fn draw(
 
     let mut content_rect = bar_rect.shrink2(vec2(16.0, 6.0));
     if ch.progress_at == ProgressAt::Top {
-        let inset = if floating { ch.progress_inset.max(12.0) } else { 0.0 };
+        let inset = if floating {
+            ch.progress_inset.max(12.0)
+        } else {
+            0.0
+        };
         let scrub_y = if floating {
             bar_rect.top() - 4.0
         } else {
@@ -224,7 +243,11 @@ pub fn draw(
             content_rect = content_rect.with_min_y(bar_rect.top() + 8.0);
         }
     } else if ch.progress_at == ProgressAt::Bottom {
-        let inset = if floating { ch.progress_inset.max(14.0) } else { 12.0 };
+        let inset = if floating {
+            ch.progress_inset.max(14.0)
+        } else {
+            12.0
+        };
         let scrub_rect = Rect::from_min_size(
             pos2(bar_rect.left() + inset, bar_rect.bottom() - 11.0),
             vec2((bar_rect.width() - inset * 2.0).max(40.0), 10.0),
@@ -271,7 +294,10 @@ pub fn draw(
             let (left_rect, mid_rect, right_rect) = if right_w <= side_max {
                 let mid_x0 = content_rect.center().x - mid_w * 0.5;
                 (
-                    Rect::from_min_max(content_rect.min, pos2(mid_x0 - 10.0, content_rect.bottom())),
+                    Rect::from_min_max(
+                        content_rect.min,
+                        pos2(mid_x0 - 10.0, content_rect.bottom()),
+                    ),
                     Rect::from_min_max(
                         pos2(mid_x0, content_rect.top()),
                         pos2(mid_x0 + mid_w, content_rect.bottom()),
@@ -285,8 +311,17 @@ pub fn draw(
                 let r_x0 = content_rect.right() - right_w;
                 let m_x0 = (r_x0 - 8.0 - mid_w).max(content_rect.left() + 120.0);
                 (
-                    Rect::from_min_max(content_rect.min, pos2((m_x0 - 8.0).max(content_rect.left() + 80.0), content_rect.bottom())),
-                    Rect::from_min_max(pos2(m_x0, content_rect.top()), pos2(r_x0 - 8.0, content_rect.bottom())),
+                    Rect::from_min_max(
+                        content_rect.min,
+                        pos2(
+                            (m_x0 - 8.0).max(content_rect.left() + 80.0),
+                            content_rect.bottom(),
+                        ),
+                    ),
+                    Rect::from_min_max(
+                        pos2(m_x0, content_rect.top()),
+                        pos2(r_x0 - 8.0, content_rect.bottom()),
+                    ),
                     Rect::from_min_max(pos2(r_x0, content_rect.top()), content_rect.max),
                 )
             };
@@ -381,7 +416,14 @@ pub fn draw(
                     .layout(Layout::left_to_right(Align::Center)),
             );
             mid_ui.set_clip_rect(ui.clip_rect().intersect(track_inner));
-            draw_track_block(&mut mid_ui, state, covers, accent, track_inner.width(), reqs);
+            draw_track_block(
+                &mut mid_ui,
+                state,
+                covers,
+                accent,
+                track_inner.width(),
+                reqs,
+            );
 
             let mut right_ui = ui.new_child(
                 egui::UiBuilder::new()
@@ -430,9 +472,7 @@ fn draw_track_block(
     };
     let (thumb_rect, thumb_resp) = ui.allocate_exact_size(vec2(thumb_sz, thumb_sz), Sense::click());
     if ui.is_rect_visible(thumb_rect) {
-        if is_disc
-            && let Some(tex) = covers.get(ui.ctx(), &track.cover_url)
-        {
+        if is_disc && let Some(tex) = covers.get(ui.ctx(), &track.cover_url) {
             let (pos_ms, _, is_playing) = state.playback_progress();
             let secs = ch.thumb_disc_secs.unwrap_or(20.0).max(4.0);
             let angle = if is_playing {
@@ -479,18 +519,27 @@ fn draw_track_block(
     info_ui.spacing_mut().item_spacing.y = 2.0;
 
     let title_font = fonts::weighted(ch.bar_title_weight, ch.bar_title_px);
-    let title_galley =
-        widgets::truncate_to_width(info_ui.painter(), &track.name, title_font, theme::text(), info_w);
+    let title_galley = widgets::truncate_to_width(
+        info_ui.painter(),
+        &track.name,
+        title_font,
+        theme::text(),
+        info_w,
+    );
     let title_h = title_galley.size().y.max(18.0);
     let est_byline_h = ch.bar_byline_px * 1.25 + 2.0;
     let pad_y = ((thumb_sz - (title_h + 2.0 + est_byline_h)) * 0.5).max(0.0);
     if pad_y > 0.5 {
         info_ui.add_space(pad_y);
     }
-    let (t_rect, title_resp) =
-        info_ui.allocate_exact_size(vec2(title_galley.size().x.min(info_w), title_h), Sense::click());
+    let (t_rect, title_resp) = info_ui.allocate_exact_size(
+        vec2(title_galley.size().x.min(info_w), title_h),
+        Sense::click(),
+    );
     if info_ui.is_rect_visible(t_rect) {
-        info_ui.painter().galley(t_rect.min, title_galley, theme::text());
+        info_ui
+            .painter()
+            .galley(t_rect.min, title_galley, theme::text());
     }
     if title_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -519,8 +568,10 @@ fn draw_track_block(
             artist_col,
             info_w,
         );
-        let (a_rect, _) =
-            info_ui.allocate_exact_size(vec2(art_galley.size().x.min(info_w), art_galley.size().y), Sense::hover());
+        let (a_rect, _) = info_ui.allocate_exact_size(
+            vec2(art_galley.size().x.min(info_w), art_galley.size().y),
+            Sense::hover(),
+        );
         if info_ui.is_rect_visible(a_rect) {
             info_ui.painter().galley(a_rect.min, art_galley, artist_col);
         }
@@ -544,7 +595,11 @@ fn draw_track_block(
             30.0,
             heart_col,
             accent,
-            if saved { "Remove from Liked Songs" } else { "Save to Liked Songs" },
+            if saved {
+                "Remove from Liked Songs"
+            } else {
+                "Save to Liked Songs"
+            },
         )
         .clicked()
         {
@@ -620,9 +675,7 @@ fn draw_transport_center(
                 prog_fill,
                 prog_fill,
                 thumb_px,
-                state.app.playback.current_track.is_some()
-                    && duration_ms > 0
-                    && !seek_locked,
+                state.app.playback.current_track.is_some() && duration_ms > 0 && !seek_locked,
             );
             paint_hover_time_tip(ui, &scrub);
             if let Some(seek_to) = scrub.committed {
@@ -867,7 +920,11 @@ fn draw_right_actions(
         icon::MINIMIZE_2,
         15.0,
         30.0,
-        if state.mini_player { accent_fg } else { theme::text_dim() },
+        if state.mini_player {
+            accent_fg
+        } else {
+            theme::text_dim()
+        },
         theme::text(),
         "Mini Player (Ctrl+M)",
     )
@@ -887,9 +944,17 @@ fn draw_right_actions(
         np_glyph,
         15.5,
         30.0,
-        if state.now_playing_open { accent_fg } else { theme::text_dim() },
+        if state.now_playing_open {
+            accent_fg
+        } else {
+            theme::text_dim()
+        },
         theme::text(),
-        if state.now_playing_open { "Exit Now Playing (Esc)" } else { "Now Playing (L)" },
+        if state.now_playing_open {
+            "Exit Now Playing (Esc)"
+        } else {
+            "Now Playing (L)"
+        },
     )
     .clicked()
     {
@@ -905,7 +970,8 @@ fn draw_right_actions(
         let (sl_rect, sl_resp) = ui.allocate_exact_size(vec2(76.0, 20.0), Sense::click_and_drag());
         let drag_id = sl_resp.id.with("drag_v");
         let mut vol_f = if sl_resp.dragged() || sl_resp.drag_stopped() {
-            ui.data(|d| d.get_temp::<f32>(drag_id)).unwrap_or(vol as f32)
+            ui.data(|d| d.get_temp::<f32>(drag_id))
+                .unwrap_or(vol as f32)
         } else {
             vol as f32
         };
@@ -997,7 +1063,10 @@ fn draw_right_actions(
         &route_tip,
     );
     if (state.app.jam.is_active() || is_remote) && ui.is_rect_visible(speaker_resp.rect) {
-        let dot_pos = pos2(speaker_resp.rect.right() - 5.0, speaker_resp.rect.top() + 5.0);
+        let dot_pos = pos2(
+            speaker_resp.rect.right() - 5.0,
+            speaker_resp.rect.top() + 5.0,
+        );
         ui.painter().circle_filled(dot_pos, 2.5, accent_fg);
     }
     if speaker_resp.clicked() {
@@ -1011,7 +1080,11 @@ fn draw_right_actions(
         icon::MIC_VOCAL,
         15.5,
         30.0,
-        if lyr_active { accent_fg } else { theme::text_dim() },
+        if lyr_active {
+            accent_fg
+        } else {
+            theme::text_dim()
+        },
         theme::text(),
         "Lyrics drawer",
     )
@@ -1027,7 +1100,11 @@ fn draw_right_actions(
         icon::LIST_MUSIC,
         16.0,
         30.0,
-        if q_active { accent_fg } else { theme::text_dim() },
+        if q_active {
+            accent_fg
+        } else {
+            theme::text_dim()
+        },
         theme::text(),
         "Queue",
     )
@@ -1166,7 +1243,8 @@ fn draw_sleep_timer_popover(
                     ];
                     for (label, secs_opt, end_track, active) in options {
                         let (r, resp) = ui.allocate_exact_size(vec2(row_w, 28.0), Sense::click());
-                        let hv = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.08);
+                        let hv =
+                            theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.08);
                         if ui.is_rect_visible(r) {
                             if active {
                                 ui.painter().rect_filled(
@@ -1203,6 +1281,7 @@ fn draw_sleep_timer_popover(
                             if end_track {
                                 state.sleep_timer.end_time_secs = None;
                                 state.sleep_timer.after_current_track = true;
+                                state.sleep_timer.last_generation = state.app.playback.generation;
                                 state.sleep_timer.last_track_uri = state
                                     .app
                                     .playback
@@ -1263,12 +1342,25 @@ fn paint_hover_time_tip(ui: &Ui, scrub: &widgets::ScrubberResult) {
             Stroke::new(1.0, theme::glass(0.14)),
             StrokeKind::Inside,
         );
-        p.galley(tip_rect.center() - galley.size() * 0.5, galley, theme::text());
+        p.galley(
+            tip_rect.center() - galley.size() * 0.5,
+            galley,
+            theme::text(),
+        );
     }
 }
 
-fn is_play_pause_locked(role: JamRole, dis: &spite_api::ConnectDisallows, is_playing: bool) -> bool {
-    role == JamRole::Participant && if is_playing { dis.pausing } else { dis.resuming }
+fn is_play_pause_locked(
+    role: JamRole,
+    dis: &spite_api::ConnectDisallows,
+    is_playing: bool,
+) -> bool {
+    role == JamRole::Participant
+        && if is_playing {
+            dis.pausing
+        } else {
+            dis.resuming
+        }
 }
 
 fn paint_rotated_disc(ui: &Ui, rect: Rect, tex_id: egui::TextureId, angle: f32) {
@@ -1448,10 +1540,7 @@ fn draw_eq_popover(
                     widgets::row_centered(ui, 26.0, |ui| {
                         ui.label(fonts::rich_regular("Preamp:", 12.0, theme::text_dim()));
                         if ui
-                            .add(
-                                egui::Slider::new(&mut cfg.preamp_db, -12.0..=12.0)
-                                    .suffix(" dB"),
-                            )
+                            .add(egui::Slider::new(&mut cfg.preamp_db, -12.0..=12.0).suffix(" dB"))
                             .changed()
                         {
                             changed = true;
@@ -1497,10 +1586,30 @@ mod tests {
             resuming: true,
             ..Default::default()
         };
-        assert!(!is_play_pause_locked(JamRole::HostOutput, &host_locked, true));
-        assert!(!is_play_pause_locked(JamRole::HostOutput, &host_locked, false));
-        assert!(!is_play_pause_locked(JamRole::default(), &host_locked, true));
-        assert!(is_play_pause_locked(JamRole::Participant, &host_locked, true));
-        assert!(is_play_pause_locked(JamRole::Participant, &host_locked, false));
+        assert!(!is_play_pause_locked(
+            JamRole::HostOutput,
+            &host_locked,
+            true
+        ));
+        assert!(!is_play_pause_locked(
+            JamRole::HostOutput,
+            &host_locked,
+            false
+        ));
+        assert!(!is_play_pause_locked(
+            JamRole::default(),
+            &host_locked,
+            true
+        ));
+        assert!(is_play_pause_locked(
+            JamRole::Participant,
+            &host_locked,
+            true
+        ));
+        assert!(is_play_pause_locked(
+            JamRole::Participant,
+            &host_locked,
+            false
+        ));
     }
 }

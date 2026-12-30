@@ -1,6 +1,6 @@
 //! Local Listening Stats & "Wrapped" aggregations built from SQLite `play_history`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -69,72 +69,95 @@ pub struct ListeningStats {
 }
 
 pub fn compute_listening_stats(records: &[HistoryRecord], top_limit: usize) -> ListeningStats {
-    let mut stats = ListeningStats::default();
-    let mut track_counts: HashMap<String, (TrackRef, u64)> = HashMap::new();
-    let mut artist_counts: HashMap<String, u64> = HashMap::new();
-    let mut album_counts: HashMap<String, u64> = HashMap::new();
-    let mut unique_uris: HashSet<String> = HashSet::new();
+    let mut totals = StatsAccumulator::default();
+    totals.add(records);
+    totals.finish(top_limit)
+}
 
-    for rec in records {
-        let Ok(track) = serde_json::from_str::<TrackRef>(&rec.track_json) else {
-            continue;
-        };
-        stats.total_plays += 1;
-        stats.total_ms += u64::from(track.duration_ms);
-        match track.source {
-            TrackSource::Local(_) => stats.local_plays += 1,
-            TrackSource::Spotify => stats.spotify_plays += 1,
-        }
-        let hour = ((rec.played_at.rem_euclid(86_400)) / 3600) as usize;
-        // 1970-01-01 was Thursday (index 3 in Mon=0..Sun=6).
-        let weekday = ((rec.played_at.div_euclid(86_400) + 3).rem_euclid(7)) as usize;
-        if hour < 24 {
-            stats.hourly_counts[hour] = stats.hourly_counts[hour].saturating_add(1);
-            if weekday < 7 {
-                stats.weekday_hour_counts[weekday][hour] =
-                    stats.weekday_hour_counts[weekday][hour].saturating_add(1);
-            }
-        }
+#[derive(Default)]
+pub(crate) struct StatsAccumulator {
+    stats: ListeningStats,
+    track_counts: HashMap<String, (TrackRef, u64)>,
+    artist_counts: HashMap<String, u64>,
+    album_counts: HashMap<String, u64>,
+}
 
-        if !track.uri.is_empty() {
-            unique_uris.insert(track.uri.clone());
-            track_counts
-                .entry(track.uri.clone())
-                .and_modify(|e| e.1 += 1)
-                .or_insert((track.clone(), 1));
-        }
-        for art in &track.artists {
-            let trimmed = art.trim();
-            if !trimmed.is_empty() {
-                *artist_counts.entry(trimmed.to_owned()).or_insert(0) += 1;
+impl StatsAccumulator {
+    pub(crate) fn add(&mut self, records: &[HistoryRecord]) {
+        let Self {
+            stats,
+            track_counts,
+            artist_counts,
+            album_counts,
+        } = self;
+        for rec in records {
+            let Ok(track) = serde_json::from_str::<TrackRef>(&rec.track_json) else {
+                continue;
+            };
+            stats.total_plays += 1;
+            stats.total_ms += rec.listened_ms.unwrap_or(u64::from(track.duration_ms));
+            match track.source {
+                TrackSource::Local(_) => stats.local_plays += 1,
+                TrackSource::Spotify => stats.spotify_plays += 1,
             }
-        }
-        if !track.album_name.trim().is_empty() {
-            *album_counts
-                .entry(track.album_name.trim().to_owned())
-                .or_insert(0) += 1;
+            let hour = ((rec.played_at.rem_euclid(86_400)) / 3600) as usize;
+            // 1970-01-01 was Thursday (index 3 in Mon=0..Sun=6).
+            let weekday = ((rec.played_at.div_euclid(86_400) + 3).rem_euclid(7)) as usize;
+            if hour < 24 {
+                stats.hourly_counts[hour] = stats.hourly_counts[hour].saturating_add(1);
+                if weekday < 7 {
+                    stats.weekday_hour_counts[weekday][hour] =
+                        stats.weekday_hour_counts[weekday][hour].saturating_add(1);
+                }
+            }
+
+            if !track.uri.is_empty() {
+                track_counts
+                    .entry(track.uri.clone())
+                    .and_modify(|e| e.1 += 1)
+                    .or_insert_with(|| (track.clone(), 1));
+            }
+            for art in &track.artists {
+                let trimmed = art.trim();
+                if !trimmed.is_empty() {
+                    *artist_counts.entry(trimmed.to_owned()).or_insert(0) += 1;
+                }
+            }
+            if !track.album_name.trim().is_empty() {
+                *album_counts
+                    .entry(track.album_name.trim().to_owned())
+                    .or_insert(0) += 1;
+            }
         }
     }
 
-    stats.unique_tracks = unique_uris.len();
-    stats.unique_artists = artist_counts.len();
+    pub(crate) fn finish(self, top_limit: usize) -> ListeningStats {
+        let Self {
+            mut stats,
+            track_counts,
+            artist_counts,
+            album_counts,
+        } = self;
+        stats.unique_tracks = track_counts.len();
+        stats.unique_artists = artist_counts.len();
 
-    let mut tracks_vec: Vec<(TrackRef, u64)> = track_counts.into_values().collect();
-    tracks_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
-    tracks_vec.truncate(top_limit);
-    stats.top_tracks = tracks_vec;
+        let mut tracks_vec: Vec<(TrackRef, u64)> = track_counts.into_values().collect();
+        tracks_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
+        tracks_vec.truncate(top_limit);
+        stats.top_tracks = tracks_vec;
 
-    let mut artists_vec: Vec<(String, u64)> = artist_counts.into_iter().collect();
-    artists_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    artists_vec.truncate(top_limit);
-    stats.top_artists = artists_vec;
+        let mut artists_vec: Vec<(String, u64)> = artist_counts.into_iter().collect();
+        artists_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        artists_vec.truncate(top_limit);
+        stats.top_artists = artists_vec;
 
-    let mut albums_vec: Vec<(String, u64)> = album_counts.into_iter().collect();
-    albums_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    albums_vec.truncate(top_limit);
-    stats.top_albums = albums_vec;
+        let mut albums_vec: Vec<(String, u64)> = album_counts.into_iter().collect();
+        albums_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        albums_vec.truncate(top_limit);
+        stats.top_albums = albums_vec;
 
-    stats
+        stats
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +192,7 @@ mod tests {
                 uri: t1.uri.clone(),
                 track_json: serde_json::to_string(&t1).unwrap(),
                 context_uri: None,
+                listened_ms: Some(2500),
                 played_at: 3600 * 14,
             },
             HistoryRecord {
@@ -176,6 +200,7 @@ mod tests {
                 uri: t1.uri.clone(),
                 track_json: serde_json::to_string(&t1).unwrap(),
                 context_uri: None,
+                listened_ms: Some(2500),
                 played_at: 3600 * 14 + 300,
             },
             HistoryRecord {
@@ -183,12 +208,14 @@ mod tests {
                 uri: t2.uri.clone(),
                 track_json: serde_json::to_string(&t2).unwrap(),
                 context_uri: None,
+                listened_ms: Some(2500),
                 played_at: 3600 * 22,
             },
         ];
 
         let stats = compute_listening_stats(&recs, 5);
         assert_eq!(stats.total_plays, 3);
+        assert_eq!(stats.total_ms, 7500);
         assert_eq!(stats.spotify_plays, 2);
         assert_eq!(stats.local_plays, 1);
         assert_eq!(stats.unique_tracks, 2);

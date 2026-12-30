@@ -85,10 +85,11 @@ async fn run_command(engine: &Arc<AppEngine>, args: &[String]) -> Result<(), Str
         "update" => cmd_update(engine, &args[1..]).await,
         "stats" => cmd_stats(engine, &args[1..]),
         "history" => cmd_history(engine, &args[1..]),
-        other => Err(format!("unknown command '{other}'. Run 'spite-cli --help'.")),
+        other => Err(format!(
+            "unknown command '{other}'. Run 'spite-cli --help'."
+        )),
     }
 }
-
 
 pub(crate) fn open_browser(url: &str) {
     #[cfg(windows)]
@@ -158,37 +159,54 @@ fn print_usage() {
     println!("spite-cli — spitefy v2 Phase 1 backend smoke harness");
     println!();
     println!("Commands:");
-    println!("  status                             Show paths, Web API auth, Soloist status, DB stats");
-    println!("  auth [client_id]                   Run PKCE browser OAuth flow (reads SPOTIFY_CLIENT_ID from env/.env)");
+    println!(
+        "  status                             Show paths, Web API auth, Soloist status, DB stats"
+    );
+    println!(
+        "  auth [client_id]                   Run PKCE browser OAuth flow (reads SPOTIFY_CLIENT_ID from env/.env)"
+    );
     println!("  soloist save-key <api_key>         Save Soloist API key into OS credential vault");
     println!("  soloist status                     Show Soloist status");
-    println!("  soloist trace                      Launch Soloist and stream WS status/events until Ctrl+C");
+    println!(
+        "  soloist trace                      Launch Soloist and stream WS status/events until Ctrl+C"
+    );
     println!("  soloist play [uri] | pause | next | prev | activate");
     println!("  search <query>                     Search Spotify Web API");
-    println!("  library                            List user playlists, saved albums, followed artists");
+    println!(
+        "  library                            List user playlists, saved albums, followed artists"
+    );
     println!("  playlist <playlist_id>             Fetch playlist metadata and tracks");
     println!("  queue                              Show Spotify Connect current track and queue");
     println!("  devices                            List Spotify Connect devices");
-    println!("  jam status|queue <uri>|devices     Inspect Connect Jam status, queue tracks, list device flags");
+    println!(
+        "  jam status|queue <uri>|devices     Inspect Connect Jam status, queue tracks, list device flags"
+    );
     println!("  discover fresh | radar | mixes | radio <artist>");
-    println!("  radio <artist <name> | song <track> --artist <artist>> [--popularity mainstream|balanced|deep]");
-    println!("  lyrics fetch <title> --artist <artist> [--album <album>] [--duration-ms <ms>] [--key <track_key>]");
+    println!(
+        "  radio <artist <name> | song <track> --artist <artist>> [--popularity mainstream|balanced|deep]"
+    );
+    println!(
+        "  lyrics fetch <title> --artist <artist> [--album <album>] [--duration-ms <ms>] [--key <track_key>]"
+    );
     println!("  lyrics offset <track_key> <offset_ms>");
-    println!("  blocklist [list|add-track <uri> [name]|add-artist <name>|remove <kind> <key>|clear]");
-    println!("  local scan [dir]                   Scan configured folders or [dir] for local audio");
+    println!(
+        "  blocklist [list|add-track <uri> [name]|add-artist <name>|remove <kind> <key>|clear]"
+    );
+    println!(
+        "  local scan [dir]                   Scan configured folders or [dir] for local audio"
+    );
     println!("  scrobble status                    Show ListenBrainz / Last.fm scrobbling status");
     println!("  discord status                     Show Discord Rich Presence status");
-    println!("  update check                       Check GitHub Releases for a newer spitefy build");
+    println!(
+        "  update check                       Check GitHub Releases for a newer spitefy build"
+    );
     println!("  stats [7d|30d|year|all]            Show Local Wrapped listening statistics");
 }
 
-
 #[cfg(test)]
 mod tests {
+    use super::{parse_dotenv_var, resolve_client_id};
     use crate::commands::library::{parse_lyrics_fetch_args, parse_lyrics_offset_args};
-    use super::{
-        parse_dotenv_var,  resolve_client_id,
-    };
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|v| (*v).to_owned()).collect()
@@ -206,7 +224,11 @@ SPOTIFY_CLIENT_ID = "0123456789abcdef0123456789abcdef"
             Some("0123456789abcdef0123456789abcdef")
         );
         assert_eq!(
-            parse_dotenv_var("export SPOTIFY_CLIENT_ID='abcdef0123456789abcdef0123456789'", "SPOTIFY_CLIENT_ID").as_deref(),
+            parse_dotenv_var(
+                "export SPOTIFY_CLIENT_ID='abcdef0123456789abcdef0123456789'",
+                "SPOTIFY_CLIENT_ID"
+            )
+            .as_deref(),
             Some("abcdef0123456789abcdef0123456789")
         );
         assert!(parse_dotenv_var("OTHER=1", "SPOTIFY_CLIENT_ID").is_none());
@@ -266,8 +288,12 @@ SPOTIFY_CLIENT_ID = "0123456789abcdef0123456789abcdef"
             parse_lyrics_fetch_args(&s(&["Papercut", "--artist", "LP", "--duration-ms", "nope"]))
                 .is_err()
         );
-        assert!(parse_lyrics_fetch_args(&s(&["Papercut", "--artist", "LP", "--bogus", "1"])).is_err());
-        assert!(parse_lyrics_fetch_args(&s(&["Papercut", "--artist", "LP", "--key", "  "])).is_err());
+        assert!(
+            parse_lyrics_fetch_args(&s(&["Papercut", "--artist", "LP", "--bogus", "1"])).is_err()
+        );
+        assert!(
+            parse_lyrics_fetch_args(&s(&["Papercut", "--artist", "LP", "--key", "  "])).is_err()
+        );
 
         let (k, ms) =
             parse_lyrics_offset_args(&s(&["track:1", "-250"])).expect("valid negative offset");

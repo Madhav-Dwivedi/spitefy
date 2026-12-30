@@ -62,7 +62,9 @@ pub fn choose_route(
                 device_id: Some(id),
             };
         }
-        if !prefer_soloist_takeover && matches!(current_target, PlaybackTarget::RemoteConnect { .. }) {
+        if !prefer_soloist_takeover
+            && matches!(current_target, PlaybackTarget::RemoteConnect { .. })
+        {
             let dev = remote_device_fallback(current_target, preferred_remote_device_id);
             return RouteTarget::RemoteConnect { device_id: dev };
         }
@@ -86,6 +88,28 @@ pub fn choose_route(
     RouteTarget::Unavailable(
         "No active playback target. Enable and pair Soloist or select a Spotify Connect device.",
     )
+}
+
+/// Never substitute a similarly named device for a known id.
+pub(crate) fn soloist_id<'a>(
+    devices: &'a [spite_api::ConnectDevice],
+    known: Option<&str>,
+    name: &str,
+) -> Option<&'a str> {
+    if let Some(id) = known {
+        return devices
+            .iter()
+            .find_map(|d| d.id.as_deref().filter(|s| *s == id));
+    }
+    if name.is_empty() {
+        return None;
+    }
+    let mut matches = devices.iter().filter(|d| d.name.eq_ignore_ascii_case(name));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    first.id.as_deref().filter(|id| !id.is_empty())
 }
 
 impl PlaybackController {
@@ -117,15 +141,9 @@ impl PlaybackController {
         let target_name = self.soloist.status().device_name;
         for attempt in 0..2_u8 {
             if let Ok(devices) = self.api.devices().await
-                && let Some(found) = devices.into_iter().find(|d| {
-                    local_id
-                        .as_deref()
-                        .is_some_and(|lid| d.id.as_deref() == Some(lid))
-                        || (!target_name.is_empty() && d.name.eq_ignore_ascii_case(&target_name))
-                })
-                && let Some(id) = found.id
+                && let Some(id) = soloist_id(&devices, local_id.as_deref(), &target_name)
             {
-                return Some(id);
+                return Some(id.to_owned());
             }
             if attempt == 0 {
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -178,10 +196,7 @@ impl PlaybackController {
         if dev_id.is_none()
             && let Ok(devices) = self.api.devices().await
         {
-            dev_id = devices
-                .into_iter()
-                .find(|d| d.name.eq_ignore_ascii_case(&target_name))
-                .and_then(|d| d.id);
+            dev_id = soloist_id(&devices, None, &target_name).map(str::to_owned);
         }
         if let Some(id) = dev_id {
             let mut status_rx = self.soloist.subscribe_status();

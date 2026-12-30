@@ -6,8 +6,8 @@ use spite_api::{ApiError, Image, SearchType, SimpleAlbum, SimpleArtist, Track};
 
 use super::{
     BlocklistFilter, CREATED_FOR_CACHE_TTL_SECS, DiscoveryEngine, DiscoveryError,
-    JSPF_CACHE_TTL_SECS, MBID_CACHE_TTL_SECS, NEGATIVE_URI_MAPPING_TTL_SECS,
-    RADIO_CACHE_TTL_SECS, ResolvedLbPlaylist, URI_MAPPING_TTL_SECS,
+    JSPF_CACHE_TTL_SECS, MBID_CACHE_TTL_SECS, NEGATIVE_URI_MAPPING_TTL_SECS, RADIO_CACHE_TTL_SECS,
+    ResolvedLbPlaylist, URI_MAPPING_TTL_SECS,
 };
 use crate::listenbrainz::{
     CreatedForPlaylist, CreatedForTrack, FreshRelease, LbRadioTrack, SimilarArtist,
@@ -153,18 +153,13 @@ impl DiscoveryEngine {
             return Ok(None);
         }
         let query = format!("album:\"{clean_album}\" artist:\"{clean_artist}\"");
-        let search = self
-            .api
-            .search(&query, &[SearchType::Album], 3, 0)
-            .await?;
+        let search = self.api.search(&query, &[SearchType::Album], 3, 0).await?;
         let matched = search.albums.and_then(|p| {
-            p.items
-                .into_iter()
-                .find(|a| album_matches_query(&release.artist_credit_name, &release.release_name, a))
+            p.items.into_iter().find(|a| {
+                album_matches_query(&release.artist_credit_name, &release.release_name, a)
+            })
         });
-        let json = matched
-            .as_ref()
-            .and_then(|a| serde_json::to_string(a).ok());
+        let json = matched.as_ref().and_then(|a| serde_json::to_string(a).ok());
         self.store.set_discovery_mapping(
             &key,
             matched.as_ref().map(|a| a.uri.as_str()),
@@ -243,18 +238,13 @@ impl DiscoveryEngine {
             return Ok(None);
         }
         let query = format!("track:\"{clean_track}\" artist:\"{clean_artist}\"");
-        let search = self
-            .api
-            .search(&query, &[SearchType::Track], 3, 0)
-            .await?;
+        let search = self.api.search(&query, &[SearchType::Track], 3, 0).await?;
         let matched = search.tracks.and_then(|p| {
             p.items
                 .into_iter()
                 .find(|t| track_matches_query(artist_name, track_name, t))
         });
-        let json = matched
-            .as_ref()
-            .and_then(|t| serde_json::to_string(t).ok());
+        let json = matched.as_ref().and_then(|t| serde_json::to_string(t).ok());
         self.store.set_discovery_mapping(
             &key,
             matched.as_ref().map(|t| t.uri.as_str()),

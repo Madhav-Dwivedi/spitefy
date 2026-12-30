@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Image, Layout, Rect, Sense, Slider,
-    Stroke, StrokeKind, Ui, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Image, Layout, Rect, Sense, Slider, Stroke,
+    StrokeKind, Ui, pos2, vec2,
 };
 
 use crate::bridge::UiRequest;
@@ -197,7 +197,11 @@ pub(super) fn draw_appearance(
 
         widgets::row_wrapped_centered(ui, 34.0, |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            ui.label(fonts::rich_regular("Accent Source:", 13.5, theme::text_dim()));
+            ui.label(fonts::rich_regular(
+                "Accent Source:",
+                13.5,
+                theme::text_dim(),
+            ));
             let cur_src = AccentSource::from_key(&state.app.settings.accent_source);
             for src in AccentSource::ALL {
                 if widgets::chip(ui, src.label(), cur_src == src, accent).clicked() {
@@ -216,7 +220,9 @@ pub(super) fn draw_appearance(
                     Ok(()) => {
                         theme::open_in_editor(&conf);
                         state.app.settings.accent_source = AccentSource::File.key().to_owned();
-                        reqs.push(UiRequest::SetAccentSource(AccentSource::File.key().to_owned()));
+                        reqs.push(UiRequest::SetAccentSource(
+                            AccentSource::File.key().to_owned(),
+                        ));
                         state.set_toast("Opened theme.conf in editor.");
                     }
                     Err(e) => state.set_error(format!("Could not create theme.conf: {e}")),
@@ -273,7 +279,6 @@ pub(super) fn draw_appearance(
         });
     });
 }
-
 
 pub(super) fn draw_window(
     ui: &mut Ui,
@@ -450,11 +455,7 @@ pub(super) fn draw_window(
                 13.5,
                 theme::text_dim(),
             ));
-            for (key, label) in [
-                ("off", "Off"),
-                ("open", "Open"),
-                ("minimized", "Minimized"),
-            ] {
+            for (key, label) in [("off", "Off"), ("open", "Open"), ("minimized", "Minimized")] {
                 let sel = state.app.settings.startup_mode.eq_ignore_ascii_case(key);
                 if widgets::chip(ui, label, sel, accent).clicked() {
                     state.app.settings.startup_mode = key.to_owned();
@@ -467,7 +468,11 @@ pub(super) fn draw_window(
     ui.add_space(16.0);
 
     section_card(ui, |ui| {
-        ui.label(fonts::rich_semibold("Display & Density", 16.5, theme::text()));
+        ui.label(fonts::rich_semibold(
+            "Display & Density",
+            16.5,
+            theme::text(),
+        ));
         ui.add_space(12.0);
 
         widgets::row_wrapped_centered(ui, 34.0, |ui| {

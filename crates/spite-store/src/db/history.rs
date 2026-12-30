@@ -9,28 +9,42 @@ impl Store {
         since_epoch: i64,
         limit: usize,
     ) -> Result<Vec<HistoryRecord>, StoreError> {
+        self.history_page_before(since_epoch, (i64::MAX, i64::MAX), limit)
+    }
+
+    /// Page by (timestamp, row id) so equal timestamps and inserts at the
+    /// head cannot move the next page while statistics are being computed.
+    pub fn history_page_before(
+        &self,
+        since_epoch: i64,
+        before: (i64, i64),
+        limit: usize,
+    ) -> Result<Vec<HistoryRecord>, StoreError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, uri, track_json, context_uri, played_at
+            "SELECT id, uri, track_json, context_uri, played_at, listened_ms
              FROM play_history
-             WHERE played_at >= ?1
+             WHERE played_at >= ?1 AND (played_at,id) < (?3,?4)
              ORDER BY played_at DESC, id DESC
              LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![since_epoch, limit as i64], |r| {
-                Ok(HistoryRecord {
-                    id: r.get(0)?,
-                    uri: r.get(1)?,
-                    track_json: r.get(2)?,
-                    context_uri: r.get(3)?,
-                    played_at: r.get(4)?,
-                })
-            })?
+            .query_map(
+                params![since_epoch, limit as i64, before.0, before.1],
+                |r| {
+                    Ok(HistoryRecord {
+                        id: r.get(0)?,
+                        uri: r.get(1)?,
+                        track_json: r.get(2)?,
+                        context_uri: r.get(3)?,
+                        played_at: r.get(4)?,
+                        listened_ms: r.get(5)?,
+                    })
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
-
 
     // -----------------------------------------------------------------------
     // Local Play History
@@ -79,6 +93,25 @@ impl Store {
             "INSERT INTO play_history (uri, track_json, context_uri, played_at)
              VALUES (?1, ?2, ?3, ?4)",
             params![uri, track_json, context_uri, played_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn begin_listen(
+        &self,
+        uri: &str,
+        json: &str,
+        context: Option<&str>,
+    ) -> Result<i64, StoreError> {
+        let db = self.conn.lock();
+        db.execute("INSERT INTO play_history(uri,track_json,context_uri,played_at,listened_ms) VALUES (?1,?2,?3,?4,0)",params![uri,json,context,now_epoch_secs()])?;
+        Ok(db.last_insert_rowid())
+    }
+
+    pub fn update_listened_ms(&self, id: i64, ms: u64) -> Result<(), StoreError> {
+        self.conn.lock().execute(
+            "UPDATE play_history SET listened_ms=?2 WHERE id=?1",
+            params![id, ms],
         )?;
         Ok(())
     }
@@ -141,7 +174,7 @@ impl Store {
     ) -> Result<Vec<HistoryRecord>, StoreError> {
         let guard = self.conn.lock();
         let mut stmt = guard.prepare(
-            "SELECT id, uri, track_json, context_uri, played_at
+            "SELECT id, uri, track_json, context_uri, played_at, listened_ms
              FROM play_history
              WHERE uri LIKE ?1
              ORDER BY played_at DESC, id DESC
@@ -155,12 +188,12 @@ impl Store {
                     track_json: r.get(2)?,
                     context_uri: r.get(3)?,
                     played_at: r.get(4)?,
+                    listened_ms: r.get(5)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
-
 
     // -----------------------------------------------------------------------
     // Audio features cache & track feedback (Discovery v2)
@@ -265,7 +298,11 @@ impl Store {
         Ok(())
     }
 
-    pub fn record_track_completion(&self, track_uri: &str, played_at: i64) -> Result<(), StoreError> {
+    pub fn record_track_completion(
+        &self,
+        track_uri: &str,
+        played_at: i64,
+    ) -> Result<(), StoreError> {
         self.upsert_track_feedback_counts(track_uri, 1, 0, played_at, 0)
     }
 
@@ -356,17 +393,54 @@ impl Store {
         &self,
         rows: &[(String, String, Option<String>, i64)],
     ) -> Result<(Vec<(String, i64)>, usize), StoreError> {
-        if rows.is_empty() {
-            return Ok((Vec::new(), 0));
-        }
         let mut guard = self.conn.lock();
         let tx = guard.transaction()?;
+        let outcome = Self::insert_rows(&tx, rows)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    pub fn import_history(
+        &self,
+        rows: &[(String, String, Option<String>, i64)],
+        skips: &std::collections::HashMap<String, Vec<i64>>,
+    ) -> Result<(usize, usize, usize), StoreError> {
+        let mut db = self.conn.lock();
+        let tx = db.transaction()?;
+        let (inserted, dupes) = Self::insert_rows(&tx, rows)?;
+        let mut count = 0;
+        {
+            let mut update=tx.prepare("INSERT INTO track_feedback(track_uri,completed_plays,skip_count,last_played_at,last_skipped_at)
+              VALUES (?1,?2,?3,?4,?5) ON CONFLICT(track_uri) DO UPDATE SET
+              completed_plays=completed_plays+excluded.completed_plays,skip_count=skip_count+excluded.skip_count,
+              last_played_at=max(last_played_at,excluded.last_played_at),last_skipped_at=max(last_skipped_at,excluded.last_skipped_at)")?;
+            for (uri, at) in &inserted {
+                update.execute(params![uri, 1, 0, at, 0])?;
+            }
+            let mut skip =
+                tx.prepare("INSERT OR IGNORE INTO imported_skips(uri, skipped_at) VALUES (?1,?2)")?;
+            for (uri, times) in skips {
+                for at in times {
+                    if skip.execute(params![uri, at])? == 1 {
+                        update.execute(params![uri, 0, 1, 0, at])?;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((inserted.len(), dupes, count))
+    }
+
+    fn insert_rows(
+        tx: &rusqlite::Transaction<'_>,
+        rows: &[(String, String, Option<String>, i64)],
+    ) -> Result<(Vec<(String, i64)>, usize), StoreError> {
         let mut newly_inserted = Vec::new();
         let mut duplicates = 0_usize;
         {
-            let mut exists_stmt = tx.prepare(
-                "SELECT 1 FROM play_history WHERE uri = ?1 AND played_at = ?2 LIMIT 1",
-            )?;
+            let mut exists_stmt =
+                tx.prepare("SELECT 1 FROM play_history WHERE uri = ?1 AND played_at = ?2 LIMIT 1")?;
             let mut insert_stmt = tx.prepare(
                 "INSERT INTO play_history (uri, track_json, context_uri, played_at)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -384,8 +458,6 @@ impl Store {
                 }
             }
         }
-        tx.commit()?;
         Ok((newly_inserted, duplicates))
     }
-
 }

@@ -172,8 +172,8 @@ pub fn validate_proxy_config(mode: &str, url: &str) -> Result<(), String> {
             if trimmed.chars().any(char::is_whitespace) {
                 return Err("Proxy URL must not contain spaces.".to_owned());
             }
-            let parsed = url::Url::parse(trimmed)
-                .map_err(|err| format!("Invalid proxy URL: {err}"))?;
+            let parsed =
+                url::Url::parse(trimmed).map_err(|err| format!("Invalid proxy URL: {err}"))?;
             if parsed.host_str().is_none_or(|h| h.is_empty()) {
                 return Err("Proxy URL must include a valid host (e.g. 127.0.0.1:8080).".to_owned());
             }

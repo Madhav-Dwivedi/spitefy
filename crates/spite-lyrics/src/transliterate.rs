@@ -256,7 +256,9 @@ mod tests {
     #[test]
     fn romanizes_japanese_kanji_and_kana() {
         let r = romanize_line("東京の夜").expect("japanese romaji");
-        assert!(r.to_ascii_lowercase().contains("toukyou") || r.to_ascii_lowercase().contains("tokyo"));
+        assert!(
+            r.to_ascii_lowercase().contains("toukyou") || r.to_ascii_lowercase().contains("tokyo")
+        );
         assert!(r.to_ascii_lowercase().contains("yoru"));
     }
 

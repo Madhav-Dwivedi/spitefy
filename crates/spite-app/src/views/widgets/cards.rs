@@ -86,8 +86,7 @@ pub fn media_card(
 
     let id = ui.make_persistent_id(&id_salt);
     let (alloc_rect, resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
-    let hover_raw = resp.hovered()
-        || ui.rect_contains_pointer(alloc_rect);
+    let hover_raw = resp.hovered() || ui.rect_contains_pointer(alloc_rect);
     let h = theme::anim_bool(ui.ctx(), id.with("h"), hover_raw, 0.14);
     let lift = look.lift_px * h;
     let rect = alloc_rect.translate(vec2(0.0, -lift));
@@ -219,7 +218,10 @@ pub fn media_card(
 
             let glyph_col = if !look.play_glyph_color.is_empty() {
                 preset::paint(&look.play_glyph_color, accent)
-            } else if is_playing || (look.play_hover_accent && ph > 0.1) || look.play_color == "accent" {
+            } else if is_playing
+                || (look.play_hover_accent && ph > 0.1)
+                || look.play_color == "accent"
+            {
                 theme::on_fill(accent)
             } else {
                 Color32::WHITE
@@ -248,11 +250,7 @@ pub fn media_card(
             );
             let menu_resp = ui.interact(menu_r, id.with("menu"), Sense::click());
             let mh = theme::anim_bool(ui.ctx(), id.with("mh"), menu_resp.hovered(), 0.1);
-            p.circle_filled(
-                menu_r.center(),
-                13.0,
-                theme::shade((0.55 + 0.2 * mh) * h),
-            );
+            p.circle_filled(menu_r.center(), 13.0, theme::shade((0.55 + 0.2 * mh) * h));
             p.text(
                 menu_r.center(),
                 egui::Align2::CENTER_CENTER,
@@ -377,8 +375,8 @@ pub fn horizontal_shelf(
 pub fn song_grid_col_metrics(available_w: f32, gap: f32) -> (usize, f32) {
     let avail = available_w.max(240.0);
     let visible_cols = (((avail + gap) / (290.0 + gap)).floor() as usize).clamp(1, 4);
-    let col_w = ((avail - gap * (visible_cols.saturating_sub(1) as f32)) / visible_cols as f32)
-        .max(220.0);
+    let col_w =
+        ((avail - gap * (visible_cols.saturating_sub(1) as f32)) / visible_cols as f32).max(220.0);
     (visible_cols, col_w)
 }
 
@@ -431,8 +429,16 @@ pub fn song_grid_shelf(
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let can_left = last_x > 1.0;
                 let can_right = last_x < max_scroll - 1.0;
-                let right_col = if can_right { theme::text_dim() } else { theme::text_faint() };
-                let left_col = if can_left { theme::text_dim() } else { theme::text_faint() };
+                let right_col = if can_right {
+                    theme::text_dim()
+                } else {
+                    theme::text_faint()
+                };
+                let left_col = if can_left {
+                    theme::text_dim()
+                } else {
+                    theme::text_faint()
+                };
                 let btn_right = ghost_icon_btn_colored(
                     ui,
                     icon::CHEVRON_RIGHT,
@@ -497,4 +503,3 @@ pub fn song_grid_shelf(
     let clamped = scroll.state.clamped_offset().x.clamp(0.0, max_scroll);
     ui.data_mut(|d| d.insert_temp(offset_id, clamped));
 }
-

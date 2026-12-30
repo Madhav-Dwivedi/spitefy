@@ -1,4 +1,6 @@
-use egui::{Align, Color32, CornerRadius, Frame, Key, Layout, Margin, ScrollArea, Stroke, Ui, vec2};
+use egui::{
+    Align, Color32, CornerRadius, Frame, Key, Layout, Margin, ScrollArea, Stroke, Ui, vec2,
+};
 use spite_core::JamRole;
 
 use crate::bridge::UiRequest;

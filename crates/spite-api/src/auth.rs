@@ -123,34 +123,41 @@ enum VaultMode {
 impl VaultMode {
     async fn load(&self) -> Result<Option<StoredGrant>, String> {
         match self {
-            Self::Keyring => vault_blocking("could not read Spotify OAuth grant", || {
-                match vault()?.get_password() {
-                    Ok(raw) => serde_json::from_str(&raw).map(Some).map_err(|_| {
-                        "stored Spotify OAuth grant is damaged; disconnect to clear it".to_owned()
-                    }),
-                    Err(keyring::Error::NoEntry) => {
-                        match legacy_vault()?.get_password() {
+            Self::Keyring => {
+                vault_blocking("could not read Spotify OAuth grant", || {
+                    match vault()?.get_password() {
+                        Ok(raw) => serde_json::from_str(&raw).map(Some).map_err(|_| {
+                            "stored Spotify OAuth grant is damaged; disconnect to clear it"
+                                .to_owned()
+                        }),
+                        Err(keyring::Error::NoEntry) => match legacy_vault()?.get_password() {
                             Ok(raw) => {
                                 let grant: StoredGrant = serde_json::from_str(&raw).map_err(|_| {
-                                    "stored Spotify OAuth grant is damaged; disconnect to clear it".to_owned()
-                                })?;
-                                let _ = vault().and_then(|v| v.set_password(&raw).map_err(|_| String::new()));
+                                "stored Spotify OAuth grant is damaged; disconnect to clear it"
+                                    .to_owned()
+                            })?;
+                                let _ = vault()
+                                    .and_then(|v| v.set_password(&raw).map_err(|_| String::new()));
                                 Ok(Some(grant))
                             }
                             Err(keyring::Error::NoEntry) => Ok(None),
                             Err(err) => {
-                                log::warn!("failed to read legacy Spotify OAuth grant from keyring: {err}");
-                                Err("could not read Spotify OAuth grant from credential store".to_owned())
+                                log::warn!(
+                                    "failed to read legacy Spotify OAuth grant from keyring: {err}"
+                                );
+                                Err("could not read Spotify OAuth grant from credential store"
+                                    .to_owned())
                             }
+                        },
+                        Err(err) => {
+                            log::warn!("failed to read Spotify OAuth grant from keyring: {err}");
+                            Err("could not read Spotify OAuth grant from credential store"
+                                .to_owned())
                         }
                     }
-                    Err(err) => {
-                        log::warn!("failed to read Spotify OAuth grant from keyring: {err}");
-                        Err("could not read Spotify OAuth grant from credential store".to_owned())
-                    }
-                }
-            })
-            .await,
+                })
+                .await
+            }
             #[cfg(test)]
             Self::Memory(slot) => {
                 let raw = slot.lock().clone();
@@ -168,13 +175,15 @@ impl VaultMode {
         let serialized = serde_json::to_string(grant)
             .map_err(|_| "could not serialize Spotify OAuth grant".to_owned())?;
         match self {
-            Self::Keyring => vault_blocking("could not save Spotify OAuth grant", move || {
-                vault()?.set_password(&serialized).map_err(|err| {
-                    log::warn!("failed to save Spotify OAuth grant to keyring: {err}");
-                    "could not save Spotify OAuth grant to credential store".to_owned()
+            Self::Keyring => {
+                vault_blocking("could not save Spotify OAuth grant", move || {
+                    vault()?.set_password(&serialized).map_err(|err| {
+                        log::warn!("failed to save Spotify OAuth grant to keyring: {err}");
+                        "could not save Spotify OAuth grant to credential store".to_owned()
+                    })
                 })
-            })
-            .await,
+                .await
+            }
             #[cfg(test)]
             Self::Memory(slot) => {
                 *slot.lock() = Some(serialized);
@@ -185,19 +194,22 @@ impl VaultMode {
 
     async fn erase(&self) -> Result<(), String> {
         match self {
-            Self::Keyring => vault_blocking("could not erase Spotify OAuth grant", || {
-                if let Ok(legacy) = legacy_vault() {
-                    let _ = legacy.delete_credential();
-                }
-                match vault()?.delete_credential() {
-                    Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                    Err(err) => {
-                        log::warn!("failed to erase Spotify OAuth grant from keyring: {err}");
-                        Err("could not erase Spotify OAuth grant from credential store".to_owned())
+            Self::Keyring => {
+                vault_blocking("could not erase Spotify OAuth grant", || {
+                    if let Ok(legacy) = legacy_vault() {
+                        let _ = legacy.delete_credential();
                     }
-                }
-            })
-            .await,
+                    match vault()?.delete_credential() {
+                        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                        Err(err) => {
+                            log::warn!("failed to erase Spotify OAuth grant from keyring: {err}");
+                            Err("could not erase Spotify OAuth grant from credential store"
+                                .to_owned())
+                        }
+                    }
+                })
+                .await
+            }
             #[cfg(test)]
             Self::Memory(slot) => {
                 *slot.lock() = None;
@@ -503,8 +515,8 @@ impl SpotifyAuth {
         let verifier = random_urlsafe(64);
         let challenge = pkce_challenge(&verifier);
         let state = random_urlsafe(24);
-        let mut url = Url::parse(AUTH_ENDPOINT)
-            .map_err(|_| "invalid Spotify authorize URL".to_owned())?;
+        let mut url =
+            Url::parse(AUTH_ENDPOINT).map_err(|_| "invalid Spotify authorize URL".to_owned())?;
         url.query_pairs_mut()
             .append_pair("client_id", &client_id)
             .append_pair("response_type", "code")
@@ -977,7 +989,9 @@ async fn read_callback_request(stream: &mut TcpStream, expected_state: &str) -> 
     }
     let Ok(url) = Url::parse(&format!("http://127.0.0.1:5589{target}")) else {
         let _ = stream
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .await;
         return CallbackOutcome::Ignore;
     };
@@ -1016,7 +1030,11 @@ async fn write_callback_html(
     message: &str,
 ) -> std::io::Result<()> {
     let status = if ok { "200 OK" } else { "400 Bad Request" };
-    let title = if ok { "spitefy Signed In" } else { "spitefy Sign-In Failed" };
+    let title = if ok {
+        "spitefy Signed In"
+    } else {
+        "spitefy Sign-In Failed"
+    };
     let safe_msg = message
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1077,7 +1095,10 @@ mod tests {
 
         // Immediately binding the same callback port must succeed with zero delay.
         let probe = TcpListener::bind("127.0.0.1:5589").await;
-        assert!(probe.is_ok(), "callback port 5589 was still occupied after cancel");
+        assert!(
+            probe.is_ok(),
+            "callback port 5589 was still occupied after cancel"
+        );
     }
 
     #[tokio::test]

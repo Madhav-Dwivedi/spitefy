@@ -145,8 +145,7 @@ impl CoverCache {
                 Ok(image) => {
                     uploaded += 1;
                     self.failed.remove(&key);
-                    let handle =
-                        ctx.load_texture(key.clone(), image, egui::TextureOptions::LINEAR);
+                    let handle = ctx.load_texture(key.clone(), image, egui::TextureOptions::LINEAR);
                     self.static_textures.insert(key, handle);
                 }
                 Err(()) => {

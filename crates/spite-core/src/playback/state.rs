@@ -12,6 +12,10 @@ impl PlaybackController {
     pub fn refresh_context_lookahead_from_store(&self) {
         const MAX_QUEUE_DEPTH: usize = 85;
         let snap = self.snapshot_tx.borrow().clone();
+        if snap.target == PlaybackTarget::Local {
+            self.rebuild_local_queue_snapshot();
+            return;
+        }
         let (head, head_count) = {
             let s_base = self.soloist_base_queue.lock().clone();
             let r_base = self.remote_base_queue.lock().clone();
@@ -30,26 +34,25 @@ impl PlaybackController {
         }
 
         let ctx_uri = snap.context_uri.as_deref().unwrap_or("");
-        let context_tracks: Vec<TrackRef> =
-            if let Some(pid) = ctx_uri.strip_prefix("spotify:playlist:") {
-                self.store
-                    .get_playlist_tracks(pid)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|raw| serde_json::from_str::<TrackRef>(&raw).ok())
-                    .collect()
-            } else if let Some(aid) = ctx_uri.strip_prefix("spotify:album:") {
-                self.store
-                    .get_api_cache(&format!("album_tracks:{aid}"))
-                    .ok()
-                    .flatten()
-                    .and_then(|entry| {
-                        serde_json::from_str::<Vec<TrackRef>>(&entry.payload_json).ok()
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+        let context_tracks: Vec<TrackRef> = if let Some(pid) =
+            ctx_uri.strip_prefix("spotify:playlist:")
+        {
+            self.store
+                .get_playlist_tracks(pid)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|raw| serde_json::from_str::<TrackRef>(&raw).ok())
+                .collect()
+        } else if let Some(aid) = ctx_uri.strip_prefix("spotify:album:") {
+            self.store
+                .get_api_cache(&format!("album_tracks:{aid}"))
+                .ok()
+                .flatten()
+                .and_then(|entry| serde_json::from_str::<Vec<TrackRef>>(&entry.payload_json).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let mut lookahead = Vec::new();
         if !context_tracks.is_empty() {
@@ -202,11 +205,11 @@ impl PlaybackController {
         if track.name.trim().is_empty() || !matches!(track.source, TrackSource::Spotify) {
             return;
         }
-        if let Ok(json) = serde_json::to_string(track)
-            && let Err(err) = self.store.record_play(&track.uri, &json, context_uri)
-        {
-            log::debug!("failed to record play history: {err}");
-        }
+        self.begin_listen(
+            track,
+            context_uri,
+            self.snapshot().status == PlaybackStatus::Playing,
+        );
     }
 
     pub(super) fn record_local_queued_uri(&self, uri: &str) {
@@ -253,6 +256,9 @@ impl PlaybackController {
         currently_playing: Option<&ApiTrack>,
         queue: &[ApiTrack],
     ) {
+        if self.is_local_session() {
+            return;
+        }
         let cur_api = currently_playing.map(TrackRef::from_api_track);
         let queue_refs: Vec<TrackRef> = queue
             .iter()
@@ -360,6 +366,9 @@ impl PlaybackController {
                     if snap.is_active {
                         cur.target = PlaybackTarget::Soloist;
                     }
+                    if new_track.is_some() || restarted(cur, snap.position.position_ms) {
+                        cur.generation = cur.generation.wrapping_add(1);
+                    }
                     cur.status = PlaybackStatus::from_soloist(&snap.status);
                     cur.current_track = maybe_track.clone();
                     cur.context_uri =
@@ -386,6 +395,7 @@ impl PlaybackController {
                     new_track = Some(t.clone());
                 }
                 self.snapshot_tx.send_modify(|cur| {
+                    cur.generation = cur.generation.wrapping_add(1);
                     cur.current_track = maybe_track;
                     cur.position = SoloistPosition {
                         position_ms: 0,
@@ -414,6 +424,9 @@ impl PlaybackController {
                     return None;
                 }
                 self.snapshot_tx.send_modify(|cur| {
+                    if restarted(cur, position.position_ms) {
+                        cur.generation = cur.generation.wrapping_add(1);
+                    }
                     cur.position = *position;
                 });
             }
@@ -549,34 +562,63 @@ impl PlaybackController {
         new_track
     }
 
+    pub(crate) async fn guard_queue_response(
+        &self,
+        request: &crate::PlaybackSnapshot,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.cmd_lock.lock().await;
+        let current = self.snapshot();
+        (current.target == request.target
+            && current.target != PlaybackTarget::Local
+            && current.generation == request.generation
+            && current.status == request.status
+            && current.current_track.as_ref().map(|t| &t.uri)
+                == request.current_track.as_ref().map(|t| &t.uri))
+        .then_some(guard)
+    }
+
+    pub(super) fn clear_idle_connect(&self) {
+        if self.soloist.status().is_active
+            || !matches!(self.snapshot().target, PlaybackTarget::RemoteConnect { .. })
+        {
+            return;
+        }
+        self.clear_connect_meta();
+        self.snapshot_tx.send_modify(|s| {
+            s.status = PlaybackStatus::Idle;
+            s.current_track = None;
+            s.position = Default::default();
+            s.context_uri = None;
+            s.context_name = None;
+        });
+        self.set_remote_upcoming(Vec::new(), Vec::new());
+    }
+
     pub async fn refresh_connect_state(&self) -> Result<(), PlaybackError> {
         // `/me/player` reports the last Spotify device even when it is idle, so applying it
         // here would point the controls at that device while the local file keeps playing.
         if self.is_local_session() {
             return Ok(());
         }
-        let Some(state) = self.api.player_state().await? else {
-            self.clear_connect_meta();
-            return Ok(());
-        };
-        // A local file may have been started while the request was running.
-        if self.is_local_session() {
+        let before = self.snapshot();
+        let result = self.api.player_state().await?;
+        let _guard = self.cmd_lock.lock().await;
+        let now = self.snapshot();
+        if self.is_local_session()
+            || before.target != now.target
+            || before.generation != now.generation
+        {
             return Ok(());
         }
+        let Some(state) = result else {
+            self.clear_idle_connect();
+            return Ok(());
+        };
         let soloist_status = self.soloist.status();
         let soloist_dev_id = self.soloist.device_id();
-        let is_soloist_dev = soloist_dev_id
-            .as_deref()
-            .is_some_and(|sid| state.device.id.as_deref() == Some(sid))
-            || (!soloist_status.device_name.is_empty()
-                && state
-                    .device
-                    .name
-                    .eq_ignore_ascii_case(&soloist_status.device_name));
+        let is_soloist_dev = soloist_dev_id.is_some() && soloist_dev_id == state.device.id;
 
-        if !is_soloist_dev
-            && let Some(dev_id) = state.device.id.clone()
-        {
+        if !is_soloist_dev && let Some(dev_id) = state.device.id.clone() {
             *self.preferred_remote_device_id.lock() = Some(dev_id);
         }
 
@@ -652,6 +694,11 @@ impl PlaybackController {
                 None => PlaybackTarget::None,
             };
             self.snapshot_tx.send_modify(|cur| {
+                if track.as_ref().map(|t| &t.uri) != prev_track_uri.as_ref()
+                    || restarted(cur, state.progress_ms.unwrap_or(u32::MAX))
+                {
+                    cur.generation = cur.generation.wrapping_add(1);
+                }
                 cur.target = target;
                 cur.status = if state.is_playing {
                     PlaybackStatus::Playing
@@ -708,6 +755,20 @@ impl PlaybackController {
         }
         Ok(())
     }
+}
+
+// Connect does not supply a play-instance id. Infer a repeated URI only
+// across an observed end-to-start transition, allowing for the poll interval.
+fn restarted(cur: &crate::PlaybackSnapshot, next_ms: u32) -> bool {
+    let duration = cur
+        .current_track
+        .as_ref()
+        .map_or(0, |track| track.duration_ms);
+    let window = (duration / 3).min(12000);
+    cur.status == PlaybackStatus::Playing
+        && window > 0
+        && next_ms < window
+        && cur.position.position_ms >= duration - window
 }
 
 fn extract_extended_connect_tail(base: &[TrackRef], connect_queue: &[TrackRef]) -> Vec<TrackRef> {

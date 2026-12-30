@@ -199,10 +199,16 @@ impl ReccoBeatsClient {
             query.push(("tempo".to_owned(), format!("{:.1}", bpm.clamp(40.0, 240.0))));
         }
         if let Some(energy) = params.target_energy {
-            query.push(("energy".to_owned(), format!("{:.3}", energy.clamp(0.0, 1.0))));
+            query.push((
+                "energy".to_owned(),
+                format!("{:.3}", energy.clamp(0.0, 1.0)),
+            ));
         }
         if let Some(valence) = params.target_valence {
-            query.push(("valence".to_owned(), format!("{:.3}", valence.clamp(0.0, 1.0))));
+            query.push((
+                "valence".to_owned(),
+                format!("{:.3}", valence.clamp(0.0, 1.0)),
+            ));
         }
         if let Some(dance) = params.target_danceability {
             query.push((
@@ -288,9 +294,7 @@ pub fn is_valid_spotify_id(raw: &str) -> bool {
 
 pub fn extract_spotify_id_from_uri(uri_or_id: &str) -> Option<String> {
     let trimmed = uri_or_id.trim();
-    let candidate = trimmed
-        .strip_prefix("spotify:track:")
-        .unwrap_or(trimmed);
+    let candidate = trimmed.strip_prefix("spotify:track:").unwrap_or(trimmed);
     is_valid_spotify_id(candidate).then(|| candidate.to_owned())
 }
 

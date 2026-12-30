@@ -6,7 +6,6 @@ use tokio::sync::Mutex as TokioMutex;
 
 use super::{UiRequest, UiResponse};
 
-
 pub(super) async fn handle(
     engine: &Arc<AppEngine>,
     mutation_lock: &TokioMutex<()>,
@@ -133,7 +132,7 @@ async fn handle_catalog(
             match engine.load_saved_tracks_page(30, offset).await {
                 Ok(page) => {
                     check_saved_batch(engine, &page.items, tx).await;
-                    let _ = tx.send(UiResponse::SavedTracksMoreLoaded(page));
+                    let _ = tx.send(UiResponse::SavedTracksMoreLoaded { offset, page });
                 }
                 Err(err) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
@@ -347,7 +346,6 @@ async fn handle_folders_and_playlists(
                     let _ = tx.send(UiResponse::PlaylistMutated {
                         playlist_id: created.id,
                         msg: format!("Created playlist \"{}\".", created.name),
-                        snapshot_id: None,
                     });
                 }
                 Err(err) => {
@@ -370,7 +368,6 @@ async fn handle_folders_and_playlists(
                     let _ = tx.send(UiResponse::PlaylistMutated {
                         playlist_id: id,
                         msg: "Updated playlist details.".to_owned(),
-                        snapshot_id: None,
                     });
                 }
                 Err(err) => {
@@ -392,7 +389,6 @@ async fn handle_folders_and_playlists(
                             1 => "Added track to playlist.".to_owned(),
                             n => format!("Added {n} tracks to playlist."),
                         },
-                        snapshot_id: None,
                     });
                 }
                 Err(err) => {
@@ -407,7 +403,7 @@ async fn handle_folders_and_playlists(
             snapshot_id,
         } => {
             let _guard = mutation_lock.lock().await;
-            match engine
+            let result = engine
                 .remove_playlist_entries(
                     &playlist_id,
                     &entries,
@@ -415,22 +411,12 @@ async fn handle_folders_and_playlists(
                     snapshot_id.as_deref(),
                 )
                 .await
-            {
-                Ok(snapshot_id) => {
-                    let _ = tx.send(UiResponse::PlaylistMutated {
-                        playlist_id,
-                        msg: match entries.len() {
-                            1 => "Removed track from playlist.".to_owned(),
-                            n => format!("Removed {n} tracks from playlist."),
-                        },
-                        snapshot_id: Some(snapshot_id),
-                    });
-                }
-                Err(err) => {
-                    let _ = tx.send(UiResponse::Error(err.to_string()));
-                    reload_playlist(engine, &playlist_id, tx).await;
-                }
-            }
+                .map(|_| format!("Removed {} track(s) from playlist.", entries.len()))
+                .map_err(|err| err.to_string());
+            let _ = tx.send(UiResponse::PlaylistEditFinished {
+                playlist_id,
+                result,
+            });
         }
         UiRequest::ReorderPlaylistItems {
             playlist_id,
@@ -440,7 +426,7 @@ async fn handle_folders_and_playlists(
             snapshot_id,
         } => {
             let _guard = mutation_lock.lock().await;
-            match engine
+            let result = engine
                 .reorder_playlist_items(
                     &playlist_id,
                     range_start,
@@ -449,19 +435,12 @@ async fn handle_folders_and_playlists(
                     snapshot_id.as_deref(),
                 )
                 .await
-            {
-                Ok(snapshot_id) => {
-                    let _ = tx.send(UiResponse::PlaylistMutated {
-                        playlist_id,
-                        msg: "Reordered playlist tracks.".to_owned(),
-                        snapshot_id: Some(snapshot_id),
-                    });
-                }
-                Err(err) => {
-                    let _ = tx.send(UiResponse::Error(err.to_string()));
-                    reload_playlist(engine, &playlist_id, tx).await;
-                }
-            }
+                .map(|_| "Reordered playlist tracks.".to_owned())
+                .map_err(|err| err.to_string());
+            let _ = tx.send(UiResponse::PlaylistEditFinished {
+                playlist_id,
+                result,
+            });
         }
         other => return Some(other),
     }
@@ -586,11 +565,21 @@ async fn handle_saved_stats_and_smart(
             };
             let slug: String = name
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
                 .collect::<String>()
                 .trim_matches('-')
                 .to_owned();
-            let slug = if slug.is_empty() { "playlist".to_owned() } else { slug };
+            let slug = if slug.is_empty() {
+                "playlist".to_owned()
+            } else {
+                slug
+            };
             let dir = std::env::var_os("USERPROFILE")
                 .map(|p| std::path::PathBuf::from(p).join("Downloads"))
                 .unwrap_or_else(std::env::temp_dir);
@@ -615,16 +604,6 @@ async fn handle_saved_stats_and_smart(
 }
 
 /// Shows what Spotify has after a change that was already on screen failed.
-async fn reload_playlist(engine: &AppEngine, id: &str, tx: &mpsc::Sender<UiResponse>) {
-    if let Ok(playlist) = engine.load_playlist(id).await {
-        let following = engine.check_following_playlist(id).await.unwrap_or(false);
-        let _ = tx.send(UiResponse::PlaylistLoaded {
-            playlist: Box::new(playlist),
-            following,
-        });
-    }
-}
-
 pub(super) async fn check_saved_batch(
     engine: &AppEngine,
     tracks: &[TrackRef],

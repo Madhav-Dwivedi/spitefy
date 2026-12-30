@@ -15,7 +15,10 @@ fn windows_resources() {
     res.set_icon("assets/spitefy.ico")
         .set("ProductName", "spitefy")
         .set("FileDescription", "spitefy - Native Desktop Spotify Client")
-        .set("LegalCopyright", "Copyright (c) 2026 Madhav Dwivedi (GPL-3.0-only)")
+        .set(
+            "LegalCopyright",
+            "Copyright (c) 2026 Madhav Dwivedi (GPL-3.0-only)",
+        )
         .set("OriginalFilename", "spitefy.exe")
         .set("InternalName", "spitefy");
     res.compile()
@@ -39,7 +42,10 @@ fn theme_presets() {
     for p in entries {
         println!("cargo:rerun-if-changed={}", p.display());
         let id = p.file_stem().unwrap().to_string_lossy();
-        out += &format!("    ({id:?}, include_str!({:?})),\n", p.display().to_string());
+        out += &format!(
+            "    ({id:?}, include_str!({:?})),\n",
+            p.display().to_string()
+        );
     }
     out += "]\n";
     std::fs::write(

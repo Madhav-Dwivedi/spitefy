@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use eframe::egui_wgpu::{Callback, CallbackResources, CallbackTrait, RenderState, ScreenDescriptor};
+use eframe::egui_wgpu::{
+    Callback, CallbackResources, CallbackTrait, RenderState, ScreenDescriptor,
+};
 use eframe::glow::{self, HasContext};
 use egui::Rect;
 use parking_lot::Mutex;
@@ -777,7 +779,11 @@ impl CallbackTrait for WgpuPaint {
         let Some(s) = resources.get::<Wgpu>() else {
             return;
         };
-        let grid = if self.p.intensity.abs() < 1e-4 { 1 } else { GRID };
+        let grid = if self.p.intensity.abs() < 1e-4 {
+            1
+        } else {
+            GRID
+        };
         pass.set_pipeline(&s.pipeline);
         let draw = &s.draws[self.draw.load(Ordering::Relaxed)];
         pass.set_bind_group(0, &draw.groups[s.cur], &[]);
@@ -1070,7 +1076,16 @@ pub fn frost(painter: &egui::Painter, rect: Rect, f: Frost) {
 
 #[allow(dead_code)]
 pub fn frost_contained(painter: &egui::Painter, rect: Rect, f: Frost, feather: f32) {
-    frost_with(painter, rect, f, 1.0, Edges { contained: true, feather });
+    frost_with(
+        painter,
+        rect,
+        f,
+        1.0,
+        Edges {
+            contained: true,
+            feather,
+        },
+    );
 }
 
 #[allow(dead_code)]
@@ -1116,11 +1131,7 @@ unsafe fn draw_frost(
     unsafe {
         let [sw, sh] = info.screen_size_px.map(|v| v as i32);
         let vp = info.viewport_in_pixels();
-        if sw <= 0
-            || sh <= 0
-            || vp.width_px < 2
-            || vp.height_px < 2
-            || crate::win_backdrop::shows()
+        if sw <= 0 || sh <= 0 || vp.width_px < 2 || vp.height_px < 2 || crate::win_backdrop::shows()
         {
             return;
         }
@@ -1167,12 +1178,7 @@ unsafe fn draw_frost(
             let d = (y1 >> (i + 1)).max(b + 1).min(th);
             (a, b, c, d)
         };
-        let tex_size = |i: usize| {
-            (
-                (sw >> (i + 1)).max(1) as f32,
-                (sh >> (i + 1)).max(1) as f32,
-            )
-        };
+        let tex_size = |i: usize| ((sw >> (i + 1)).max(1) as f32, (sh >> (i + 1)).max(1) as f32);
         let src_box = |i: usize| {
             let (a, b, c, d) = lv(i);
             let (w, h) = tex_size(i);
@@ -1257,7 +1263,12 @@ unsafe fn draw_frost(
             gl.viewport(a, b, c - a, d - b);
             gl.bind_texture(glow::TEXTURE_2D, Some(g.tex[i - 1]));
             let (w, h) = tex_size(i - 1);
-            set(&g.down, src_box(i - 1), lim(i - 1), [offset / w, offset / h]);
+            set(
+                &g.down,
+                src_box(i - 1),
+                lim(i - 1),
+                [offset / w, offset / h],
+            );
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
         for i in (0..n.saturating_sub(1)).rev() {
@@ -1284,7 +1295,12 @@ unsafe fn draw_frost(
         gl.enable(glow::BLEND);
         gl.enable(glow::SCISSOR_TEST);
         let clip = info.clip_rect_in_pixels();
-        gl.scissor(clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px);
+        gl.scissor(
+            clip.left_px,
+            clip.from_bottom_px,
+            clip.width_px,
+            clip.height_px,
+        );
         gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
         gl.bind_texture(glow::TEXTURE_2D, Some(g.tex[0]));
         let (w, h) = tex_size(0);
@@ -1294,15 +1310,18 @@ unsafe fn draw_frost(
             (vp.left_px + vp.width_px) as f32 * 0.5 / w,
             (vp.from_bottom_px + vp.height_px) as f32 * 0.5 / h,
         ];
-        set(
-            &g.show,
-            src,
-            lim(0),
-            [0.0, 0.0],
-        );
+        set(&g.show, src, lim(0), [0.0, 0.0]);
         let ppp = info.pixels_per_point;
-        let [size, radius, opacity, saturate, contrast, fade, brightness, feather] =
-            g.show_loc.each_ref();
+        let [
+            size,
+            radius,
+            opacity,
+            saturate,
+            contrast,
+            fade,
+            brightness,
+            feather,
+        ] = g.show_loc.each_ref();
         gl.uniform_2_f32(size.as_ref(), vp.width_px as f32, vp.height_px as f32);
         gl.uniform_1_f32(
             radius.as_ref(),

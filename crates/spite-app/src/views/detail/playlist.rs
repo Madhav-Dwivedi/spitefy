@@ -129,7 +129,11 @@ fn draw_playlist_header(
                     .filter_map(|(i, item)| Some((i, TrackRef::from_api_track(item.track()?))))
                     .unzip();
                 let hits = spite_core::find_playlist_duplicates(&tracks);
-                state.duplicate_selected = hits.iter().map(|h| h.index).collect();
+                state.duplicate_selected = hits
+                    .iter()
+                    .filter(|h| !h.exact_uri)
+                    .map(|h| h.index)
+                    .collect();
                 state.duplicate_hits = hits;
                 state.duplicate_tracks_ref = tracks;
                 state.duplicate_playlist_id = pl.id.clone();
@@ -189,12 +193,7 @@ fn draw_edit_playlist_panel(
                         ui.label(fonts::rich_regular("Name", 13.0, theme::text_dim()));
                     },
                 );
-                widgets::text_input(
-                    ui,
-                    &mut state.edit_playlist_name,
-                    input_w,
-                    "Playlist name",
-                );
+                widgets::text_input(ui, &mut state.edit_playlist_name, input_w, "Playlist name");
             });
             ui.add_space(6.0);
             widgets::row_centered(ui, 36.0, |ui| {
@@ -242,6 +241,20 @@ fn draw_edit_playlist_panel(
         });
 }
 
+fn playlist_fallback(pl: &Playlist, selected: usize) -> (Vec<String>, usize) {
+    let mut uris = Vec::new();
+    let mut start = 0;
+    for (index, entry) in pl.item_list().iter().enumerate() {
+        if let Some(track) = entry.track() {
+            if index == selected {
+                start = uris.len();
+            }
+            uris.push(track.uri.clone());
+        }
+    }
+    (uris, start)
+}
+
 fn draw_playlist_tracks(
     ui: &mut Ui,
     pl: &Arc<Playlist>,
@@ -270,7 +283,10 @@ fn draw_playlist_tracks(
     let is_playing = state.app.playback.status == PlaybackStatus::Playing;
     let snap = (!pl.snapshot_id.is_empty()).then_some(pl.snapshot_id.as_str());
     let filter = state.page_filter();
-    let can_reorder = is_owner && filter.is_empty() && state.playlist_sort == TrackSort::Default;
+    let can_reorder = is_owner
+        && !state.pending_playlist_edits.contains(&pl.id)
+        && filter.is_empty()
+        && state.playlist_sort == TrackSort::Default;
     widgets::track_sort_chips(ui, &mut state.playlist_sort, accent);
     ui.add_space(6.0);
 
@@ -336,22 +352,24 @@ fn draw_playlist_tracks(
                 state
                     .track_selection
                     .handle_click(disp_idx, mod_ctrl, mod_shift);
-            } else if is_cur {
+            } else if is_cur
+                && items
+                    .iter()
+                    .filter_map(|item| item.track())
+                    .filter(|t| t.uri == tr.uri)
+                    .nth(1)
+                    .is_none()
+            {
                 reqs.push(if is_playing {
                     UiRequest::Pause
                 } else {
                     UiRequest::Play
                 });
             } else {
-                let all_uris: Vec<String> = pl
-                    .item_list()
-                    .iter()
-                    .filter_map(|item| item.track().map(|t| t.uri.clone()))
-                    .collect();
-                let fallback_index = all_uris.iter().position(|u| u == &tr.uri).unwrap_or(0);
+                let (all_uris, fallback_index) = playlist_fallback(pl, idx);
                 reqs.push(UiRequest::PlayContextWithFallback {
                     context_uri: pl.uri.clone(),
-                    offset: Some(PlayOffset::Uri(tr.uri.clone())),
+                    offset: Some(PlayOffset::Position(idx as u32)),
                     fallback_uris: all_uris,
                     start_index: fallback_index,
                 });
@@ -463,13 +481,14 @@ fn handle_playlist_drag_overlay(
     if !ui.input(|i| i.pointer.primary_down()) {
         state.playlist_drag = None;
         if ptr_pos.is_some()
-            && let Some(pl_mut) = state
-            .playlist_detail
-            .as_mut()
-            .filter(|p| p.id == drag.playlist_id)
-            && let Some(paging) = Arc::make_mut(pl_mut).items.as_mut()
+            && let Some(pl) = state
+                .playlist_detail
+                .as_ref()
+                .filter(|p| p.id == drag.playlist_id)
+            && drag.snapshot_id.as_deref() == Some(&pl.snapshot_id)
             && let Some((range_start, insert_before)) =
-                apply_playlist_reorder(&mut paging.items, drag.from_idx, drop_slot)
+                reorder_indices(pl.item_list().len(), drag.from_idx, drop_slot)
+            && state.begin_playlist_edit(&drag.playlist_id)
         {
             reqs.push(UiRequest::ReorderPlaylistItems {
                 playlist_id: drag.playlist_id,
@@ -482,31 +501,48 @@ fn handle_playlist_drag_overlay(
     }
 }
 
-/// Applies a drag-reorder from `from_idx` to gap slot `drop_slot` (`0..=len`)
-/// and returns `Some((range_start, insert_before))` matching Spotify's
-/// `PUT /playlists/{id}/items` semantics, or `None` if it is a no-op.
-pub fn apply_playlist_reorder<T>(
-    items: &mut Vec<T>,
-    from_idx: usize,
-    drop_slot: usize,
-) -> Option<(u32, u32)> {
-    let len = items.len();
+fn reorder_indices(len: usize, from_idx: usize, drop_slot: usize) -> Option<(u32, u32)> {
     if from_idx >= len || drop_slot > len || drop_slot == from_idx || drop_slot == from_idx + 1 {
         return None;
     }
-    let item = items.remove(from_idx);
-    let dest = if drop_slot > from_idx {
-        drop_slot - 1
-    } else {
-        drop_slot
-    };
-    items.insert(dest.min(items.len()), item);
     Some((from_idx as u32, drop_slot as u32))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::apply_playlist_reorder;
+    #[test]
+    fn fallback_uses_clicked_copy_even_with_missing_rows() {
+        let list = spite_api::Playlist {
+            items: Some(spite_api::Paging {
+                items: ["a", "", "b", "a", "c"]
+                    .iter()
+                    .map(|u| spite_api::PlaylistTrackItem {
+                        item: (!u.is_empty()).then(|| spite_api::Track {
+                            uri: u.to_string(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (uris, start) = super::playlist_fallback(&list, 3);
+        assert_eq!(start, 2);
+        assert_eq!(uris[start..], ["a", "c"]);
+    }
+
+    fn apply_playlist_reorder<T>(
+        items: &mut Vec<T>,
+        from: usize,
+        slot: usize,
+    ) -> Option<(u32, u32)> {
+        let indices = super::reorder_indices(items.len(), from, slot)?;
+        let item = items.remove(from);
+        items.insert(slot - usize::from(slot > from), item);
+        Some(indices)
+    }
 
     #[test]
     fn playlist_reorder_computes_spotify_indices_correctly() {

@@ -30,11 +30,7 @@ pub(super) fn draw_spotify_and_soloist(
                 if state.app.auth.connected {
                     theme::status_pill(ui, "Connected", accent);
                 } else if state.app.auth.authorization_pending {
-                    theme::status_pill(
-                        ui,
-                        "Waiting for Browser…",
-                        Color32::from_rgb(240, 185, 65),
-                    );
+                    theme::status_pill(ui, "Waiting for Browser…", Color32::from_rgb(240, 185, 65));
                 } else {
                     theme::status_pill(ui, "Signed Out", Color32::from_rgb(240, 185, 65));
                 }
@@ -65,10 +61,18 @@ pub(super) fn draw_spotify_and_soloist(
                 vec2(label_w, 30.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.label(fonts::rich_regular("Redirect URI:", 13.0, theme::text_dim()));
+                    ui.label(fonts::rich_regular(
+                        "Redirect URI:",
+                        13.0,
+                        theme::text_dim(),
+                    ));
                 },
             );
-            ui.label(fonts::rich_mono(spite_api::REDIRECT_URI, 12.5, theme::text()));
+            ui.label(fonts::rich_mono(
+                spite_api::REDIRECT_URI,
+                12.5,
+                theme::text(),
+            ));
             if widgets::secondary_btn(ui, "Copy").clicked() {
                 ui.ctx().copy_text(spite_api::REDIRECT_URI.to_owned());
                 state.set_toast("Copied Redirect URI.");
@@ -137,13 +141,8 @@ pub(super) fn draw_spotify_and_soloist(
                 state.settings_overlay_open = false;
                 state.navigate(Route::Setup);
             }
-            if widgets::link_label(
-                ui,
-                "Spotify Dashboard",
-                theme::accent_fg(accent),
-                12.5,
-            )
-            .clicked()
+            if widgets::link_label(ui, "Spotify Dashboard", theme::accent_fg(accent), 12.5)
+                .clicked()
                 && let Err(err) = crate::bridge::open_browser(DASHBOARD_URL)
             {
                 state.set_error(err);
@@ -177,7 +176,9 @@ pub(super) fn draw_spotify_and_soloist(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (label, color) = match state.app.soloist.state {
                     SoloistState::Ready => ("Ready", accent),
-                    SoloistState::NeedsPairing => ("Needs Pairing", Color32::from_rgb(240, 185, 65)),
+                    SoloistState::NeedsPairing => {
+                        ("Needs Pairing", Color32::from_rgb(240, 185, 65))
+                    }
                     SoloistState::Error => ("Error", Color32::from_rgb(235, 95, 95)),
                     SoloistState::Starting => ("Starting", theme::text_faint()),
                     SoloistState::Downloading => ("Downloading", theme::text_faint()),
@@ -293,8 +294,10 @@ pub(super) fn draw_spotify_and_soloist(
             if widgets::secondary_btn(ui, "Save Key").clicked()
                 && !state.soloist_key_input.trim().is_empty()
             {
-                reqs.push(UiRequest::SaveSoloistKey(state.soloist_key_input.clone()));
-                state.soloist_key_input.clear();
+                reqs.push(UiRequest::SaveSoloistKey {
+                    key: std::mem::take(&mut state.soloist_key_input),
+                    enable: false,
+                });
             }
             if widgets::secondary_btn(ui, "Get API Key").clicked()
                 && let Err(err) = crate::bridge::open_browser(SOLOIST_KEY_URL)

@@ -20,7 +20,10 @@ use crate::shader::{Background, Params};
 use crate::state::{ContextMenuTarget, NowPlayingTab, Route, SettingsCategory, UiState};
 use crate::theme;
 
-use super::{karaoke::{self, KaraokeState}, titlebar, widgets};
+use super::{
+    karaoke::{self, KaraokeState},
+    titlebar, widgets,
+};
 
 /// Paints the seamless backdrop behind the entire window for browse pages.
 #[allow(clippy::too_many_arguments)]
@@ -37,14 +40,17 @@ pub fn paint_page_backdrop(
     let bkg = &p.background;
 
     let brightness_mul = state.app.settings.bg_brightness.clamp(0.3, 1.5);
-    let dim_val = app.page_dim.unwrap_or(bkg.page_dim) * brightness_mul * art::readable_dim(state.art_brightness);
+    let dim_val = app.page_dim.unwrap_or(bkg.page_dim)
+        * brightness_mul
+        * art::readable_dim(state.art_brightness);
 
     match app.page_bg {
         PageBg::Solid => {
             if !crate::win_backdrop::shows() {
                 ui.painter().rect_filled(rect, 0.0, p.solid());
             } else {
-                ui.painter().rect_filled(rect, 0.0, theme::with_alpha(p.solid(), 0.35));
+                ui.painter()
+                    .rect_filled(rect, 0.0, theme::with_alpha(p.solid(), 0.35));
             }
         }
         PageBg::Accent => {
@@ -94,11 +100,19 @@ pub fn paint_page_backdrop(
                         contrast: app.page_contrast,
                         dither: bkg.dither,
                         rotate: time * 0.015,
-                        alpha: if crate::win_backdrop::shows() { 0.55 } else { 1.0 },
+                        alpha: if crate::win_backdrop::shows() {
+                            0.55
+                        } else {
+                            1.0
+                        },
                     },
                 );
                 if theme::light() {
-                    let light_alpha = if crate::win_backdrop::shows() { 0.72 } else { 0.86 };
+                    let light_alpha = if crate::win_backdrop::shows() {
+                        0.72
+                    } else {
+                        0.86
+                    };
                     ui.painter()
                         .rect_filled(rect, 0.0, theme::with_alpha(p.solid(), light_alpha));
                 }
@@ -114,7 +128,8 @@ pub fn paint_page_backdrop(
         };
         let a = ((alpha_top + alpha_bot) * 0.5).clamp(0.0, 0.45);
         if a > 0.005 {
-            ui.painter().rect_filled(rect, 0.0, theme::with_alpha(col, a));
+            ui.painter()
+                .rect_filled(rect, 0.0, theme::with_alpha(col, a));
         }
     }
 }
@@ -143,9 +158,8 @@ pub fn draw(
     stage.set_clip_rect(rect);
 
     let (_, _, is_playing) = state.playback_progress();
-    let is_animated_bg = matches!(bkg.mode, BgMode::Kawarp)
-        && state.app.settings.bg_speed > 0.0
-        && bkg.speed > 0.0;
+    let is_animated_bg =
+        matches!(bkg.mode, BgMode::Kawarp) && state.app.settings.bg_speed > 0.0 && bkg.speed > 0.0;
     let is_spinning = cov.shape == Shape::Record && (is_playing || cov.spin_when_paused);
     let is_karaoke = state.now_playing_tab == NowPlayingTab::Lyrics && is_playing;
     if bg.is_crossfading() || is_spinning || is_karaoke || (is_animated_bg && is_playing) {
@@ -165,14 +179,17 @@ pub fn draw(
     stage.painter().rect_filled(rect, 0.0, base_solid);
 
     let brightness_mul = state.app.settings.bg_brightness.clamp(0.3, 1.5);
-    let dim_val = (bkg.np_dim * brightness_mul * art::readable_dim(state.art_brightness)).clamp(0.12, 0.85);
+    let dim_val =
+        (bkg.np_dim * brightness_mul * art::readable_dim(state.art_brightness)).clamp(0.12, 0.85);
 
     match bkg.mode {
         BgMode::Solid => {}
         BgMode::AccentGradient => {
-            stage
-                .painter()
-                .rect_filled(rect, 0.0, theme::with_alpha(accent, 0.24 * brightness_mul));
+            stage.painter().rect_filled(
+                rect,
+                0.0,
+                theme::with_alpha(accent, 0.24 * brightness_mul),
+            );
         }
         BgMode::CoverFullbleed => {
             if let Some(track) = state.app.playback.current_track.clone()
@@ -219,7 +236,10 @@ pub fn draw(
 
     for ov in &bkg.overlays {
         let col = preset::paint(&ov.color, accent);
-        let center = pos2(rect.left() + rect.width() * ov.x, rect.top() + rect.height() * ov.y);
+        let center = pos2(
+            rect.left() + rect.width() * ov.x,
+            rect.top() + rect.height() * ov.y,
+        );
         let r = rect.width().max(rect.height()) * ov.rx.max(ov.ry) * 0.5;
         stage
             .painter()
@@ -330,7 +350,10 @@ pub fn draw(
             let left_w = ((body_rect.width() - gap) * frac).clamp(260.0, 440.0);
             let left_rect = Rect::from_min_size(body_rect.min, vec2(left_w, body_h));
             let right_rect = Rect::from_min_max(
-                pos2((left_rect.right() + gap).min(body_rect.right()), body_rect.top()),
+                pos2(
+                    (left_rect.right() + gap).min(body_rect.right()),
+                    body_rect.top(),
+                ),
                 body_rect.max,
             );
 
@@ -350,7 +373,9 @@ pub fn draw(
             );
             right_ui.set_clip_rect(content.clip_rect().intersect(right_rect));
             match state.now_playing_tab {
-                NowPlayingTab::Queue => draw_stage_queue(&mut right_ui, state, covers, accent, reqs),
+                NowPlayingTab::Queue => {
+                    draw_stage_queue(&mut right_ui, state, covers, accent, reqs)
+                }
                 NowPlayingTab::Lyrics | NowPlayingTab::Art => {
                     karaoke::draw(
                         &mut right_ui,
@@ -398,7 +423,12 @@ fn draw_cover_and_meta(
             ui.painter().rect_filled(
                 art_rect.expand(4.0).translate(vec2(0.0, 10.0)),
                 sh_r,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (cov.shadow * 165.0).clamp(40.0, 190.0) as u8),
+                Color32::from_rgba_unmultiplied(
+                    0,
+                    0,
+                    0,
+                    (cov.shadow * 165.0).clamp(40.0, 190.0) as u8,
+                ),
             );
         }
 
@@ -409,7 +439,15 @@ fn draw_cover_and_meta(
             } else {
                 0.0
             };
-            draw_spinning_record(ui, covers, &track.cover_url, art_rect, angle, cov.record_details, accent);
+            draw_spinning_record(
+                ui,
+                covers,
+                &track.cover_url,
+                art_rect,
+                angle,
+                cov.record_details,
+                accent,
+            );
         } else {
             let radius = cov
                 .radius_pct
@@ -436,14 +474,33 @@ fn draw_cover_and_meta(
                     } else {
                         CornerRadius::same(radius as u8)
                     },
-                    Stroke::new(cov.outline[0], Color32::from_rgba_unmultiplied(255, 255, 255, (cov.outline[1] * 255.0) as u8)),
+                    Stroke::new(
+                        cov.outline[0],
+                        Color32::from_rgba_unmultiplied(
+                            255,
+                            255,
+                            255,
+                            (cov.outline[1] * 255.0) as u8,
+                        ),
+                    ),
                     StrokeKind::Inside,
                 );
             }
         }
     } else {
         let (art_rect, _) = ui.allocate_exact_size(vec2(art_dim, art_dim), Sense::hover());
-        widgets::paint_cover(ui, covers, "", art_rect, 14.0, false, 0.0, 0.0, 0.0, Color32::WHITE);
+        widgets::paint_cover(
+            ui,
+            covers,
+            "",
+            art_rect,
+            14.0,
+            false,
+            0.0,
+            0.0,
+            0.0,
+            Color32::WHITE,
+        );
     }
 
     if np.show_title {
@@ -451,7 +508,11 @@ fn draw_cover_and_meta(
         let ctrl_w = art_dim.clamp(220.0, 380.0);
         if let Some(track) = &track_opt {
             let title_font = if np.title_lyric_font {
-                fonts::lyric_font(&p.lyrics.font, np.title_weight, np.title_px.clamp(16.0, 28.0))
+                fonts::lyric_font(
+                    &p.lyrics.font,
+                    np.title_weight,
+                    np.title_px.clamp(16.0, 28.0),
+                )
             } else {
                 fonts::weighted(np.title_weight, np.title_px.clamp(16.0, 28.0))
             };
@@ -464,13 +525,8 @@ fn draw_cover_and_meta(
             } else {
                 track.name.as_str()
             };
-            let t_gal = widgets::truncate_to_width(
-                ui.painter(),
-                title_text,
-                title_font,
-                title_col,
-                text_w,
-            );
+            let t_gal =
+                widgets::truncate_to_width(ui.painter(), title_text, title_font, title_col, text_w);
             let meta_h = (t_gal.size().y + 3.0 + art_px * 1.35).max(40.0);
             let (meta_rect, _) = ui.allocate_exact_size(vec2(ctrl_w, meta_h), Sense::hover());
 
@@ -528,7 +584,11 @@ fn draw_cover_and_meta(
                     icon::HEART,
                     19.0,
                     34.0,
-                    if is_saved { accent } else { Color32::from_gray(215) },
+                    if is_saved {
+                        accent
+                    } else {
+                        Color32::from_gray(215)
+                    },
                     accent,
                     if is_saved {
                         "Remove from Liked Songs"
@@ -548,7 +608,11 @@ fn draw_cover_and_meta(
                     .max_rect(meta_rect)
                     .layout(Layout::left_to_right(Align::Center)),
             );
-            empty_ui.label(fonts::rich_semibold("Nothing playing", 20.0, Color32::WHITE));
+            empty_ui.label(fonts::rich_semibold(
+                "Nothing playing",
+                20.0,
+                Color32::WHITE,
+            ));
         }
     }
 }
@@ -589,11 +653,7 @@ fn draw_stage_queue(
 
     let items: Vec<spite_core::TrackRef> = if !state.app.queue.upcoming.is_empty() {
         state.app.queue.upcoming.clone()
-    } else if let Some(cq) = state
-        .connect_queue
-        .as_ref()
-        .filter(|q| !q.queue.is_empty())
-    {
+    } else if let Some(cq) = state.connect_queue.as_ref().filter(|q| !q.queue.is_empty()) {
         cq.queue
             .iter()
             .map(spite_core::TrackRef::from_api_track)
@@ -762,7 +822,10 @@ fn draw_spinning_record(
             let (st, ct) = theta.sin_cos();
             mesh.vertices.push(egui::epaint::Vertex {
                 pos: pos2(center.x + label_r * ct, center.y + label_r * st),
-                uv: pos2(0.5 + 0.5 * (ct * cos_a - st * sin_a), 0.5 + 0.5 * (ct * sin_a + st * cos_a)),
+                uv: pos2(
+                    0.5 + 0.5 * (ct * cos_a - st * sin_a),
+                    0.5 + 0.5 * (ct * sin_a + st * cos_a),
+                ),
                 color: Color32::WHITE,
             });
         }
@@ -797,7 +860,8 @@ fn stage_btn(ui: &mut Ui, glyph: Option<char>, label: &str, active: bool) -> egu
         .painter()
         .layout_no_wrap(label.to_owned(), fonts::semibold(13.0), fg);
     let extra = if glyph.is_some() { 20.0 } else { 0.0 };
-    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 26.0 + extra, 32.0), Sense::click());
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(galley.size().x + 26.0 + extra, 32.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let fill = if active {
             Color32::from_rgba_unmultiplied(255, 255, 255, 42)
@@ -827,20 +891,14 @@ fn stage_btn(ui: &mut Ui, glyph: Option<char>, label: &str, active: bool) -> egu
     resp
 }
 
-fn stage_segmented<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    items: &[(T, &str)],
-    current: T,
-) -> Option<T> {
+fn stage_segmented<T: Copy + PartialEq>(ui: &mut Ui, items: &[(T, &str)], current: T) -> Option<T> {
     let mut picked = None;
     let mut segs = Vec::with_capacity(items.len());
     let mut total_w = 6.0_f32;
     for (idx, &(val, label)) in items.iter().enumerate() {
-        let galley = ui.painter().layout_no_wrap(
-            label.to_owned(),
-            fonts::semibold(12.5),
-            Color32::WHITE,
-        );
+        let galley =
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), fonts::semibold(12.5), Color32::WHITE);
         let seg_w = galley.size().x + 22.0;
         total_w += seg_w;
         if idx > 0 {

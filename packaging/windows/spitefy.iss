@@ -49,7 +49,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "spotifyuri"; Description: "Handle spotify: links with spitefy (current user)"; GroupDescription: "System Integration:"; Flags: unchecked
+Name: "spotifyuri"; Description: "Register spitefy for spotify: links in Windows Default Apps"; GroupDescription: "System Integration:"; Flags: unchecked
 
 [Files]
 Source: "{#DistDir}\spitefy.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -63,10 +63,14 @@ Name: "{autoprograms}\spitefy"; Filename: "{app}\spitefy.exe"
 Name: "{autodesktop}\spitefy"; Filename: "{app}\spitefy.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Classes\spotify"; ValueType: string; ValueName: ""; ValueData: "URL:Spotify Protocol"; Flags: uninsdeletekey; Tasks: spotifyuri
-Root: HKCU; Subkey: "Software\Classes\spotify"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: spotifyuri
-Root: HKCU; Subkey: "Software\Classes\spotify\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\spitefy.exe"",0"; Tasks: spotifyuri
-Root: HKCU; Subkey: "Software\Classes\spotify\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\spitefy.exe"" ""%1"""; Tasks: spotifyuri
+; Register a private ProgID. Windows owns the user's choice of default app.
+Root: HKCU; Subkey: "Software\Classes\spitefy.Spotify"; ValueType: string; ValueName: ""; ValueData: "URL:spitefy Spotify Protocol"; Flags: uninsdeletekey; Tasks: spotifyuri
+Root: HKCU; Subkey: "Software\Classes\spitefy.Spotify"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: spotifyuri
+Root: HKCU; Subkey: "Software\Classes\spitefy.Spotify\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\spitefy.exe"",0"; Tasks: spotifyuri
+Root: HKCU; Subkey: "Software\Classes\spitefy.Spotify\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\spitefy.exe"" ""%1"""; Tasks: spotifyuri
+Root: HKCU; Subkey: "Software\spitefy\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "spitefy music player"; Flags: uninsdeletekey; Tasks: spotifyuri
+Root: HKCU; Subkey: "Software\spitefy\Capabilities\URLAssociations"; ValueType: string; ValueName: "spotify"; ValueData: "spitefy.Spotify"; Tasks: spotifyuri
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "spitefy"; ValueData: "Software\spitefy\Capabilities"; Flags: uninsdeletevalue; Tasks: spotifyuri
 
 [UninstallDelete]
 Type: files; Name: "{app}\spitefy.exe.old"

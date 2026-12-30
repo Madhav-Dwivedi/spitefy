@@ -52,7 +52,9 @@ mod imp {
         let hwnd = HWND(raw_hwnd as *mut _);
         TASKBAR_HWND.store(raw_hwnd as usize, Ordering::Relaxed);
 
-        let Ok(list) = (unsafe { CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER) }) else {
+        let Ok(list) = (unsafe {
+            CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        }) else {
             log::debug!("ITaskbarList3 unavailable");
             return;
         };
@@ -107,7 +109,9 @@ mod imp {
             return;
         }
         let hwnd = HWND(raw as *mut _);
-        let Ok(list) = (unsafe { CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER) }) else {
+        let Ok(list) = (unsafe {
+            CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        }) else {
             return;
         };
         unsafe {
@@ -115,10 +119,8 @@ mod imp {
             if dur_ms == 0 {
                 let _ = list.SetProgressState(hwnd, TBPF_NOPROGRESS);
             } else {
-                let _ = list.SetProgressState(
-                    hwnd,
-                    if is_playing { TBPF_NORMAL } else { TBPF_PAUSED },
-                );
+                let _ =
+                    list.SetProgressState(hwnd, if is_playing { TBPF_NORMAL } else { TBPF_PAUSED });
                 let _ = list.SetProgressValue(hwnd, u64::from(pos_ms), u64::from(dur_ms));
             }
         }
@@ -167,6 +169,6 @@ mod imp {
     }
 }
 
-pub use imp::{drain_actions, init, set_egui_ctx, update_progress};
 #[cfg(windows)]
 pub use imp::handle_window_message;
+pub use imp::{drain_actions, init, set_egui_ctx, update_progress};

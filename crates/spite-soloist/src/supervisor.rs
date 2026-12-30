@@ -187,12 +187,7 @@ pub struct SoloistStatus {
 }
 
 impl SoloistStatus {
-    fn initial(
-        supported: bool,
-        installed: bool,
-        has_api_key: bool,
-        device_name: String,
-    ) -> Self {
+    fn initial(supported: bool, installed: bool, has_api_key: bool, device_name: String) -> Self {
         Self {
             supported,
             enabled: false,
@@ -291,11 +286,7 @@ impl SoloistManager {
             binary_install: Arc::new(AsyncMutex::new(())),
             cache_limit_mb: AtomicU64::new(config.cache_limit_mb),
             initial_volume: AtomicU8::new(config.initial_volume.min(100)),
-            audio_device_id: Mutex::new(
-                config
-                    .audio_device_id
-                    .filter(|s| !s.trim().is_empty()),
-            ),
+            audio_device_id: Mutex::new(config.audio_device_id.filter(|s| !s.trim().is_empty())),
             vault,
         })
     }
@@ -566,14 +557,14 @@ impl SoloistManager {
         self.stop_locked().await;
         let bin = self.paths.binary.clone();
         let data_dir = self.paths.data_dir.clone();
-        let _ = tokio::task::spawn_blocking(move || cleanup_stale_soloist_sync(&bin, &data_dir))
-            .await;
+        let _ =
+            tokio::task::spawn_blocking(move || cleanup_stale_soloist_sync(&bin, &data_dir)).await;
         let vault = Arc::clone(&self.vault);
         vault_blocking("Soloist credential store task failed", move || {
             vault.erase()
         })
-            .await
-            .map_err(SoloistError::Failed)?;
+        .await
+        .map_err(SoloistError::Failed)?;
         if self.paths.data_dir.exists() {
             let _ = tokio::fs::remove_dir_all(&self.paths.data_dir).await;
         }
@@ -626,8 +617,8 @@ impl SoloistManager {
         self.stop_locked().await;
         let bin = self.paths.binary.clone();
         let data_dir = self.paths.data_dir.clone();
-        let _ = tokio::task::spawn_blocking(move || cleanup_stale_soloist_sync(&bin, &data_dir))
-            .await;
+        let _ =
+            tokio::task::spawn_blocking(move || cleanup_stale_soloist_sync(&bin, &data_dir)).await;
         if self.paths.data_dir.exists()
             && let Err(err) = tokio::fs::remove_dir_all(&self.paths.data_dir).await
         {
@@ -665,9 +656,7 @@ impl SoloistManager {
         Ok(self.status())
     }
 
-    pub async fn check_for_update(
-        self: &Arc<Self>,
-    ) -> Result<SoloistUpdateOutcome, SoloistError> {
+    pub async fn check_for_update(self: &Arc<Self>) -> Result<SoloistUpdateOutcome, SoloistError> {
         let _op = self.op_lock.lock().await;
         let build = platform_build().ok_or_else(|| {
             SoloistError::Unsupported(
@@ -764,7 +753,8 @@ impl SoloistManager {
                 Err(err) => {
                     rename_err = Some(err);
                     if attempt < 4 {
-                        tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt + 1))).await;
+                        tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt + 1)))
+                            .await;
                     }
                 }
             }
@@ -1233,8 +1223,7 @@ impl SoloistManager {
                     let exit_code = self.wait_for_child_exit().await;
                     if let Some(code) = exit_code {
                         if let Some(handle) = stderr_handle {
-                            let _ =
-                                tokio::time::timeout(Duration::from_millis(250), handle).await;
+                            let _ = tokio::time::timeout(Duration::from_millis(250), handle).await;
                         }
                         if code == Some(EXPIRED_EXIT_CODE) && !updated_for_expiry {
                             log::info!("Spotify Soloist build expired; updating automatically");

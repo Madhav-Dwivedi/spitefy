@@ -172,8 +172,8 @@ pub fn extract_binary_from_archive(
             break;
         }
     }
-    let index = found
-        .ok_or_else(|| format!("Spotify Soloist archive did not contain {binary_name}"))?;
+    let index =
+        found.ok_or_else(|| format!("Spotify Soloist archive did not contain {binary_name}"))?;
     let mut entry = archive
         .by_index(index)
         .map_err(|e| format!("could not open {binary_name} in archive: {e}"))?;
@@ -373,10 +373,8 @@ mod tests {
 
     #[test]
     fn extracts_binary_from_synthetic_zip() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "spite_soloist_extract_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("spite_soloist_extract_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let mut buf = Cursor::new(Vec::new());
         {

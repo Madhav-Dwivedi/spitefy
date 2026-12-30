@@ -105,12 +105,7 @@ pub fn draw(
     }
 }
 
-fn draw_home_header(
-    ui: &mut Ui,
-    state: &mut UiState,
-    accent: Color32,
-    reqs: &mut Vec<UiRequest>,
-) {
+fn draw_home_header(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Vec<UiRequest>) {
     widgets::row_centered(ui, 34.0, |ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.label(fonts::rich_bold("Home", 22.0, theme::text()));
@@ -774,8 +769,8 @@ pub fn draw_made_for_you_shelf(
         |ui| {
             for mix in filtered {
                 let art_url = mix.cover_urls.first().map(String::as_str).unwrap_or("");
-                let is_playing = !current_uri.is_empty()
-                    && mix.tracks.iter().any(|t| t.uri == current_uri);
+                let is_playing =
+                    !current_uri.is_empty() && mix.tracks.iter().any(|t| t.uri == current_uri);
                 let card = widgets::media_card(
                     ui,
                     covers,

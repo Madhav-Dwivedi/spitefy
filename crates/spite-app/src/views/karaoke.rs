@@ -84,9 +84,7 @@ pub fn draw(
         None if loading => {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
-                    let r = ui
-                        .allocate_exact_size(vec2(28.0, 28.0), Sense::hover())
-                        .0;
+                    let r = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover()).0;
                     widgets::paint_loader(ui, r.center(), 10.0, accent);
                     ui.add_space(8.0);
                     ui.label(fonts::rich_regular(
@@ -189,7 +187,10 @@ fn draw_loaded_lyrics(
         theme::text()
     };
     let dim_a = style.dim_alpha.clamp(0.18, 0.72);
-    let past_a = style.past_dim_alpha.unwrap_or(dim_a * 0.65).clamp(0.12, 0.65);
+    let past_a = style
+        .past_dim_alpha
+        .unwrap_or(dim_a * 0.65)
+        .clamp(0.12, 0.65);
 
     let fg_bright = sung;
     let fg_dim = if on_dark_stage {
@@ -275,7 +276,8 @@ fn draw_loaded_lyrics(
 
                 if timed && resp.clicked() {
                     karaoke.manual_scroll_until = None;
-                    let seek_ms = (i64::from(line.start_ms) - i64::from(lyrics.offset_ms)).max(0) as u32;
+                    let seek_ms =
+                        (i64::from(line.start_ms) - i64::from(lyrics.offset_ms)).max(0) as u32;
                     reqs.push(UiRequest::Seek(seek_ms));
                 }
 
@@ -474,7 +476,11 @@ fn draw_lyric_line(
         let total_h = (rows_w.len() as f32) * line_h + 6.0;
         let (rect, resp) = ui.allocate_exact_size(
             vec2(max_w, total_h),
-            if timed { Sense::click() } else { Sense::hover() },
+            if timed {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
         );
 
         if ui.is_rect_visible(rect) {
@@ -506,7 +512,11 @@ fn draw_lyric_line(
                 };
                 let dim_galley = ui.painter().layout_no_wrap(
                     lw.text,
-                    if lw.is_bg { bg_font.clone() } else { font.clone() },
+                    if lw.is_bg {
+                        bg_font.clone()
+                    } else {
+                        font.clone()
+                    },
                     dim_color,
                 );
                 ui.painter().galley(pos, dim_galley, dim_color);
@@ -548,7 +558,11 @@ fn draw_lyric_line(
     let pad_y = 6.0;
     let (rect, resp) = ui.allocate_exact_size(
         vec2(max_w, size.y + pad_y * 2.0),
-        if timed { Sense::click() } else { Sense::hover() },
+        if timed {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
 
     if ui.is_rect_visible(rect) {
@@ -558,7 +572,8 @@ fn draw_lyric_line(
             } else {
                 theme::glass(0.08)
             };
-            ui.painter().rect_filled(rect, CornerRadius::same(8), hover_fill);
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(8), hover_fill);
         }
         let x = if centered {
             rect.left() + (rect.width() - size.x) * 0.5
@@ -591,10 +606,7 @@ fn small_chip(ui: &mut Ui, label: &str, on_dark_stage: bool) -> egui::Response {
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), fonts::semibold(11.0), fg);
-    let (rect, resp) = ui.allocate_exact_size(
-        vec2(galley.size().x + 14.0, 22.0),
-        Sense::click(),
-    );
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 14.0, 22.0), Sense::click());
     if ui.is_rect_visible(rect) {
         ui.painter().rect_filled(
             rect,

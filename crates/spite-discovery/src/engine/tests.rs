@@ -330,8 +330,18 @@ async fn song_radio_includes_seed_track_first_when_enabled_and_excludes_for_auto
         .await
         .unwrap();
     assert_eq!(interactive.tracks[0].uri, "spotify:track:seed1");
-    assert!(interactive.tracks.iter().any(|t| t.uri == "spotify:track:gd1"));
-    assert!(interactive.tracks.iter().any(|t| t.uri == "spotify:track:top2"));
+    assert!(
+        interactive
+            .tracks
+            .iter()
+            .any(|t| t.uri == "spotify:track:gd1")
+    );
+    assert!(
+        interactive
+            .tracks
+            .iter()
+            .any(|t| t.uri == "spotify:track:top2")
+    );
 
     // Autoplay mode: seed song excluded when include_seed_track = false & in exclude_uris.
     let autoplay = engine
@@ -350,7 +360,12 @@ async fn song_radio_includes_seed_track_first_when_enabled_and_excludes_for_auto
         })
         .await
         .unwrap();
-    assert!(!autoplay.tracks.iter().any(|t| t.uri == "spotify:track:seed1"));
+    assert!(
+        !autoplay
+            .tracks
+            .iter()
+            .any(|t| t.uri == "spotify:track:seed1")
+    );
     assert!(autoplay.tracks.iter().any(|t| t.uri == "spotify:track:gd1"));
 }
 
@@ -383,8 +398,16 @@ fn resolver_sanitizes_quotes_and_rejects_unrelated_search_hits() {
         }],
         ..Track::default()
     };
-    assert!(track_matches_query("Tame Impala", "Let It Happen", &right_track));
-    assert!(!track_matches_query("Tame Impala", "Let It Happen", &wrong_track));
+    assert!(track_matches_query(
+        "Tame Impala",
+        "Let It Happen",
+        &right_track
+    ));
+    assert!(!track_matches_query(
+        "Tame Impala",
+        "Let It Happen",
+        &wrong_track
+    ));
 
     let right_album = SimpleAlbum {
         id: "al1".into(),
@@ -398,7 +421,11 @@ fn resolver_sanitizes_quotes_and_rejects_unrelated_search_hits() {
         ..SimpleAlbum::default()
     };
     assert!(album_matches_query("Tame Impala", "Currents", &right_album));
-    assert!(!album_matches_query("Linkin Park", "Currents", &right_album));
+    assert!(!album_matches_query(
+        "Linkin Park",
+        "Currents",
+        &right_album
+    ));
 }
 
 #[test]
@@ -677,7 +704,10 @@ fn cluster_top_artists_groups_by_genre_and_respects_max_clusters() {
 
 #[test]
 fn daylist_flavor_and_title_case_phrase_work() {
-    assert_eq!(title_case_phrase("  alt   rock  nights "), "Alt Rock Nights");
+    assert_eq!(
+        title_case_phrase("  alt   rock  nights "),
+        "Alt Rock Nights"
+    );
     assert_eq!(title_case_phrase(""), "");
 
     let tracks = vec![
@@ -721,10 +751,7 @@ fn daylist_flavor_and_title_case_phrase_work() {
         daylist_flavor(&tracks, &top_artists).as_deref(),
         Some("Indie Rock")
     );
-    assert_eq!(
-        daylist_flavor(&tracks[..1], &[]).as_deref(),
-        Some("Band A")
-    );
+    assert_eq!(daylist_flavor(&tracks[..1], &[]).as_deref(), Some("Band A"));
     assert_eq!(daylist_flavor(&[], &top_artists), None);
 }
 

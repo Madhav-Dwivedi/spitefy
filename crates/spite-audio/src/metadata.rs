@@ -79,7 +79,10 @@ pub fn read_metadata(path: &Path, cover_cache_dir: Option<&Path>) -> Option<Loca
     let tagged = match Probe::open(path).and_then(|p| p.read()) {
         Ok(tf) => tf,
         Err(err) => {
-            log::debug!("lofty failed to read metadata for {}: {err}", path.display());
+            log::debug!(
+                "lofty failed to read metadata for {}: {err}",
+                path.display()
+            );
             return Some(LocalTrackMeta {
                 path: path.to_path_buf(),
                 uri: local_uri_from_path(path),
@@ -151,7 +154,11 @@ pub fn read_replaygain_db(path: &Path) -> Option<f32> {
 /// Parses values such as `-7.35 dB`, `+2.1dB` or `-3.0`.
 fn parse_gain_db(raw: &str) -> Option<f32> {
     let trimmed = raw.trim();
-    let number = match trimmed.len().checked_sub(2).and_then(|at| trimmed.split_at_checked(at)) {
+    let number = match trimmed
+        .len()
+        .checked_sub(2)
+        .and_then(|at| trimmed.split_at_checked(at))
+    {
         Some((head, unit)) if unit.eq_ignore_ascii_case("db") => head.trim_end(),
         _ => trimmed,
     };

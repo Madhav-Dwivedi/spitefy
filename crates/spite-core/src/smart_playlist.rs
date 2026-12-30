@@ -175,7 +175,12 @@ pub fn export_playlist_m3u8(name: &str, tracks: &[TrackRef]) -> String {
     let mut out = format!("#EXTM3U\n#PLAYLIST:{name}\n");
     for tr in tracks {
         let secs = tr.duration_ms / 1000;
-        out.push_str(&format!("#EXTINF:{secs},{} - {}\n{}\n", tr.artist_line(), tr.name, tr.uri));
+        out.push_str(&format!(
+            "#EXTINF:{secs},{} - {}\n{}\n",
+            tr.artist_line(),
+            tr.name,
+            tr.uri
+        ));
     }
     out
 }

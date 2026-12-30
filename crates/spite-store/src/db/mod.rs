@@ -55,6 +55,8 @@ pub struct HistoryRecord {
     pub track_json: String,
     pub context_uri: Option<String>,
     pub played_at: i64,
+    #[serde(default)]
+    pub listened_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,13 +189,11 @@ impl Store {
         }))
     }
 
-
     pub fn schema_version(&self) -> Result<u32, StoreError> {
         let guard = self.conn.lock();
         let v: u32 = guard.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         Ok(v)
     }
-
 
     // -----------------------------------------------------------------------
     // Diagnostics

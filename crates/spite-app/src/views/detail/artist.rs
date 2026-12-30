@@ -301,11 +301,7 @@ fn draw_similar_artists(
                         .menu_pos
                         .or_else(|| ui.input(|i| i.pointer.latest_pos()))
                         .unwrap_or(ui.cursor().min);
-                    state.open_context_menu(
-                        ui.ctx(),
-                        pos,
-                        ContextMenuTarget::Artist(art.clone()),
-                    );
+                    state.open_context_menu(ui.ctx(), pos, ContextMenuTarget::Artist(art.clone()));
                 }
             }
         });

@@ -472,14 +472,30 @@ impl AppEngine {
         Ok(())
     }
 
-    pub fn listening_stats(&self, range: crate::stats::StatsRange) -> Result<crate::stats::ListeningStats, AppError> {
-        let rows = self
-            .store
-            .list_history_since(range.since_epoch(), 100_000)?;
-        Ok(crate::stats::compute_listening_stats(&rows, 15))
+    pub fn listening_stats(
+        &self,
+        range: crate::stats::StatsRange,
+    ) -> Result<crate::stats::ListeningStats, AppError> {
+        self.playback.checkpoint_listen(true);
+        const PAGE: usize = 2048;
+        let since = range.since_epoch();
+        let mut before = (i64::MAX, i64::MAX);
+        let mut totals = crate::stats::StatsAccumulator::default();
+        loop {
+            let rows = self.store.history_page_before(since, before, PAGE)?;
+            totals.add(&rows);
+            if rows.len() < PAGE {
+                break;
+            }
+            let last = &rows[PAGE - 1];
+            before = (last.played_at, last.id);
+        }
+        Ok(totals.finish(15))
     }
 
-    pub fn list_smart_playlists(&self) -> Result<Vec<crate::smart_playlist::SmartPlaylistSpec>, AppError> {
+    pub fn list_smart_playlists(
+        &self,
+    ) -> Result<Vec<crate::smart_playlist::SmartPlaylistSpec>, AppError> {
         let rows = self.store.list_smart_playlists()?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
@@ -501,7 +517,9 @@ impl AppEngine {
     ) -> Result<crate::smart_playlist::SmartPlaylistSpec, AppError> {
         let name = spec.name.trim().to_owned();
         if name.is_empty() {
-            return Err(AppError::Message("Smart playlist name cannot be empty.".to_owned()));
+            return Err(AppError::Message(
+                "Smart playlist name cannot be empty.".to_owned(),
+            ));
         }
         spec.name = name;
         if spec.id.trim().is_empty() {
@@ -733,7 +751,9 @@ impl AppEngine {
             .await?;
         for chunk in uris.chunks(100) {
             let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
-            self.api.add_playlist_items(&created.id, &refs, None).await?;
+            self.api
+                .add_playlist_items(&created.id, &refs, None)
+                .await?;
         }
         Ok(created.name)
     }
@@ -756,14 +776,13 @@ impl AppEngine {
             if dev_id.is_none()
                 && let Ok(devices) = self.api.devices().await
             {
-                dev_id = devices
-                    .into_iter()
-                    .find(|d| d.name.eq_ignore_ascii_case(&soloist_name))
-                    .and_then(|d| d.id);
+                dev_id =
+                    crate::playback::soloist_id(&devices, None, &soloist_name).map(str::to_owned);
             }
-            if let Some(id) = dev_id {
-                self.api.transfer_playback(&id, false).await?;
-            }
+            let id = dev_id.ok_or_else(|| {
+                AppError::Message("Could not identify a unique Soloist device.".into())
+            })?;
+            self.api.transfer_playback(&id, false).await?;
         }
         self.playback.set_optimistic_soloist_target();
         self.sync_state();
@@ -803,10 +822,13 @@ impl AppEngine {
             .iter()
             .find(|d| d.id.as_deref() == Some(device_id))
             .cloned();
-        let is_soloist = self.soloist.device_id().as_deref() == Some(device_id)
-            || matching_dev
-                .as_ref()
-                .is_some_and(|d| d.name.eq_ignore_ascii_case(&soloist_name));
+        let is_soloist = match self.soloist.device_id() {
+            Some(id) => id == device_id,
+            None => {
+                crate::playback::soloist_id(&self.state_tx.borrow().devices, None, &soloist_name)
+                    == Some(device_id)
+            }
+        };
 
         self.playback.stop_local_playback().await;
         if !is_soloist {

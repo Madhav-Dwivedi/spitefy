@@ -104,9 +104,10 @@ pub(crate) fn paths_match_for_stale_cleanup(proc_path: &Path, expected_binary: &
 }
 
 pub(crate) fn stderr_has_lock_conflict(lines: &[String]) -> bool {
-    lines
-        .iter()
-        .any(|line| line.to_ascii_lowercase().contains("another session is running"))
+    lines.iter().any(|line| {
+        line.to_ascii_lowercase()
+            .contains("another session is running")
+    })
 }
 
 pub(crate) fn stderr_has_api_key_error(lines: &[String]) -> bool {

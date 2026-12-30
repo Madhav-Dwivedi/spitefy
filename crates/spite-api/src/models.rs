@@ -186,7 +186,11 @@ pub struct Track {
     pub uri: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub item_type: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub duration_ms: u32,
@@ -482,7 +486,11 @@ pub struct ConnectDevice {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectContext {
-    #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub kind: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub uri: String,
@@ -516,9 +524,7 @@ pub struct ConnectDisallows {
 
 impl ConnectDisallows {
     pub fn is_restricted_participant(&self) -> bool {
-        self.interrupting_playback
-            || self.transferring_playback
-            || (self.pausing && self.resuming)
+        self.interrupting_playback || self.transferring_playback || (self.pausing && self.resuming)
     }
 
     pub fn any_disallowed(&self) -> bool {
@@ -715,7 +721,8 @@ mod tests {
             (vec!["tracks"], vec!["track"]),
             (vec!["items", "tracks"], vec!["item", "track"]),
         ] {
-            let mut raw = serde_json::json!({ "id": "p", "uri": "spotify:playlist:p", "name": "P" });
+            let mut raw =
+                serde_json::json!({ "id": "p", "uri": "spotify:playlist:p", "name": "P" });
             for key in &list_keys {
                 raw[*key] = serde_json::json!({
                     "href": "", "limit": 50, "offset": 0, "total": 1, "items": [entry(&item_keys)]

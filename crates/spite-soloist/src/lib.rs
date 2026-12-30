@@ -16,7 +16,6 @@ pub use protocol::{
     SoloistSnapshot, encode_commands, parse_event, spotify_uri_id,
 };
 pub use supervisor::{
-    EXPIRED_EXIT_CODE, SessionEvent, SoloistConfig, SoloistError,
-    SoloistManager, SoloistPaths, SoloistState, SoloistStatus, SoloistUpdateOutcome,
-    clamp_cache_size_mb, validate_api_key,
+    EXPIRED_EXIT_CODE, SessionEvent, SoloistConfig, SoloistError, SoloistManager, SoloistPaths,
+    SoloistState, SoloistStatus, SoloistUpdateOutcome, clamp_cache_size_mb, validate_api_key,
 };

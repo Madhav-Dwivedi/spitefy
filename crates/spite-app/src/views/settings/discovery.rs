@@ -155,12 +155,7 @@ pub(super) fn draw_discovery(
                     ));
                 },
             );
-            widgets::text_input(
-                ui,
-                &mut state.lb_user_input,
-                240.0,
-                "e.g. your_lb_handle",
-            );
+            widgets::text_input(ui, &mut state.lb_user_input, 240.0, "e.g. your_lb_handle");
             if widgets::secondary_btn(ui, "Save").clicked() {
                 reqs.push(UiRequest::SaveListenBrainzUser(state.lb_user_input.clone()));
             }

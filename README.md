@@ -20,7 +20,7 @@ Native Rust desktop Spotify client for Windows built on the Personal-tier Spotif
 
 - **Playback, Virtual Queue, and Connect:** Streams Spotify audio locally through Spotify Soloist and controls remote Spotify Connect speakers and Jam sessions, with `disallows`-aware transport locking, Safe Queue mode, and a `VirtualQueue` supporting mixed Local + Spotify playback, Play Next, drag-to-reorder, remove, clear, and save-as-playlist.
 - **Discovery, Taste Engine, and mixes:** Combines Followed-Artist Release Radar (with Windows tray alerts for new drops), ReccoBeats acoustic-feature analysis, recency/dormancy/skip-penalty taste scoring, Camelot/DJ harmonic flow sequencing, multi-seed + negative-seed Autoplay (with ListenBrainz/Last.fm fallback), Song and Artist Radio Studio with acoustic vibe dials, Artist **Fans Also Like** shelves, 12 empty-search Genre & Mood browse cards, 250ms-debounced unified Search (instant local + Spotify) with Search-to-Autoplay, `"Don't Recommend"` SQLite filtering, Spotify Extended Streaming History import, and local **Made For You** mixes (`Daylist`, `Daily Mix 1–3`, `On Repeat`, `Repeat Rewind`, `Weekly Discovery`).
-- **Library, Smart Playlists, and Local Audio Pro:** Manages playlists, collaborative/non-owned follows, local SQLite playlist folders (with drag-and-drop and Spotify folder JSON import), Liked Songs, multi-select track operations (`Ctrl+Click`, `Shift+Click`, `Ctrl+A`) with universal drag-and-drop, rule-based **Smart Playlists**, a **Duplicate Cleaner**, CSV/M3U8/XSPF playlist export, and an indexed `FLAC` / `MP3` / `OGG` / `WAV` / `M4A` / `AAC` local library (`Tracks | Albums | Artists | Folders`, live folder watcher, true gapless playback, `0–12s` crossfade, Mono Audio downmix, ReplayGain normalization levels `Quiet`/`Normal`/`Loud`, and a 10-band biquad EQ popover).
+- **Library, Smart Playlists, and Local Audio Pro:** Manages playlists, collaborative/non-owned follows, local SQLite playlist folders (with drag-and-drop and Spotify folder JSON import), Liked Songs, multi-select track operations (`Ctrl+Click`, `Shift+Click`, `Ctrl+A`) with universal drag-and-drop, rule-based **Smart Playlists**, a **Duplicate Cleaner** (exact copies are read-only here because Spotify removes all copies of a URI together, and removals are limited to 100 distinct tracks per request), CSV/M3U8/XSPF playlist export, and an indexed `FLAC` / `MP3` / `OGG` / `WAV` / `M4A` / `AAC` local library (`Tracks | Albums | Artists | Folders`, live folder watcher, true gapless playback, `0–12s` crossfade, Mono Audio downmix, ReplayGain normalization levels `Quiet`/`Normal`/`Loud`, and a 10-band biquad EQ popover).
 - **Listening Stats & Local Wrapped:** Tracks play history locally in SQLite (with Spotify Extended Streaming History JSON import) with a dedicated **Stats** view featuring `7d` / `30d` / `This Year` / `All Time` timeframes, KPI cards, a 7×24 listening clock heatmap, Top Tracks/Artists/Albums, and 960×540 shareable PNG card export.
 - **Lyrics, Mini Player, and Theme Studio:** Fetches syllable-, word-, and line-synced lyrics (local sidecar `.lrc`, LRCLib, and NetEase TTML) with offline pure-Rust transliteration (Japanese Romaji, Korean Hangul, Chinese Pinyin, Cyrillic), click-to-seek, and per-track timing offsets; includes a 3-mode Mini Player (`Standard`, `MicroBar`, `LyricsStrip`), live UI Zoom (`85%`–`125%`), Compact Track Rows, 31 built-in theme presets, an in-app **Theme & Kawarp Shader Studio**, OpenGL or `wgpu` rendering, and Windows 11 Mica / Acrylic backdrops.
 - **Windows desktop integration, Settings Parity & updater:** Publishes metadata, artwork, and timeline controls to Windows SMTC, adds a Windows Taskbar thumbnail toolbar (`ITaskbarList3` Prev/Play-Pause/Next + progress), supports customizable in-app shortcuts and Win32 global hotkeys (`RegisterHotKey`), Launch on Windows Startup (`HKCU\...\Run` with optional `--minimized`), track-change tray notifications, explicit-content filtering in Autoplay & Radio, a Storage Usage breakdown with one-click Cover/Soloist cache clearing, HTTP/HTTPS/SOCKS5 proxy configuration, a Local Audio output device picker + Windows Volume Mixer shortcut, zero-CPU close-to-tray hiding, single-instance `spotify:` URI forwarding, Discord Rich Presence, ListenBrainz/Last.fm scrobbling, and an in-app GitHub Releases updater with `SHA256SUMS.txt` verification.
@@ -56,24 +56,30 @@ cargo run -p spite-cli -- soloist save-key <YOUR_SOLOIST_API_KEY>
 
 ### Optional integrations
 
+- To open Spotify links on Windows, select the optional installer task that registers spitefy in Windows Default Apps. Choose spitefy there to open `spotify:` links. Installing or removing spitefy leaves the shared protocol registration alone.
+
 - **Local Files (Offline):** Click **Use Offline (Local Files only)** in the Setup Wizard or open **Library -> Local Files** to index `FLAC`, `MP3`, `OGG`, `WAV`, `M4A`, and `AAC` folders without signing in to Spotify.
 - **ListenBrainz / Last.fm / Discord:** Configure ListenBrainz username and user token, Last.fm API credentials and browser authorization, Discord Rich Presence Application ID, and Autoplay in **Settings -> Discovery & Autoplay** and **Settings -> Integrations & Scrobbling**.
 
 ## Building and testing
 
-Prerequisites: Windows 10/11 (x64), Rust `1.87` or newer (Edition 2024), and Visual Studio C++ Build Tools with the Windows 10/11 SDK (`rc.exe` is required for embedding the Windows application icon and version metadata).
+Prerequisites: Windows 10/11 (x64), Rust `1.96` or newer (Edition 2024), and Visual Studio C++ Build Tools with the Windows 10/11 SDK (`rc.exe` is required for embedding the Windows application icon and version metadata).
 
 ```powershell
 # Run the desktop application
 cargo run -p spite-app
 
 # Run lints and tests (tests run serially for shared loopback OAuth port checks)
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace -- --test-threads=1
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace -- --test-threads=1
+./packaging/windows/test-release.ps1
 
 # Build optimized release binaries (spitefy.exe and spite-cli.exe)
-cargo build --release -p spite-app -p spite-cli
+cargo build --locked --release -p spite-app -p spite-cli
 ```
+
+Before tagging, run the [Windows release checks](docs/RELEASE_CHECKS.md) on a disposable profile.
 
 ## Workspace layout
 
@@ -83,7 +89,7 @@ cargo build --release -p spite-app -p spite-cli
 | `crates/spite-core` | `AppEngine`, `PlaybackController` + `VirtualQueue`, Connect Jam coordinator, Multi-Seed Autoplay, Extended History importer, Listening Stats, Smart Playlists & Duplicate Cleaner, Storage usage & cache clearers, HTTP/SOCKS5 proxy wiring, GitHub Releases updater, Discord IPC, ListenBrainz/Last.fm scrobbler |
 | `crates/spite-api` | Authorization Code + PKCE flow (`127.0.0.1:5589`) and Personal-tier OpenAPI REST client with single-flight GET coalescing and quota/403 guards |
 | `crates/spite-soloist` | Official Spotify Soloist installer/updater, `KeyVault` abstraction, Windows Job Object supervisor, typed WebSocket client |
-| `crates/spite-store` | Bundled WAL SQLite database (`spite_v2.db`, schema v8), playlist folders, smart playlists, local track index, audio features & track feedback cache, atomic `settings_v2.json` |
+| `crates/spite-store` | Bundled WAL SQLite database (`spite_v2.db`, schema v9), playlist folders, smart playlists, local track index, audio features & track feedback cache, atomic `settings_v2.json` |
 | `crates/spite-discovery` | ReccoBeats client, Recency/Dormancy Taste Engine, Camelot/DJ Flow Sequencer, personalized mixes, Song/Artist Radio Studio, Genre/Mood browse cards, Fans Also Like, Fresh Releases, Release Radar, cached Spotify URI resolution |
 | `crates/spite-lyrics` | LRC, enhanced LRC, TTML, and local sidecar `.lrc` loaders, offline transliteration (Romaji/Hangul/Pinyin/Cyrillic), LRCLib + NetEase fetchers, and per-track offsets |
 | `crates/spite-audio` | Recursive filesystem scanner + `notify` folder watcher, `lofty` tag/artwork/ReplayGain reader, and `rodio`/`symphonia` true gapless + `0–12s` crossfade playback, mono downmix, normalization levels & 10-band biquad EQ DSP |

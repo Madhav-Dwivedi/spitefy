@@ -54,7 +54,8 @@ pub fn draw(
                     reqs.push(UiRequest::Search(q));
                 }
             } else {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(60));
             }
         }
         if cleared {
@@ -80,7 +81,9 @@ pub fn draw(
         }
         if state.loading_search {
             ui.add_space(4.0);
-            let r = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover()).0;
+            let r = ui
+                .allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover())
+                .0;
             widgets::paint_loader(ui, r.center(), 7.0, accent);
             ui.label(fonts::rich_regular("Searching…", 13.0, theme::text_dim()));
         }
@@ -289,7 +292,11 @@ pub fn draw(
             let lbl = if state.loading_more {
                 "Loading more songs…".to_owned()
             } else {
-                format!("Load more songs ({} / {})", state.search.tracks.len(), state.search.tracks_total)
+                format!(
+                    "Load more songs ({} / {})",
+                    state.search.tracks.len(),
+                    state.search.tracks_total
+                )
             };
             if widgets::secondary_btn(ui, &lbl).clicked() && !state.loading_more {
                 state.loading_more = true;
@@ -391,11 +398,7 @@ pub fn draw(
                         .menu_pos
                         .or_else(|| ui.input(|i| i.pointer.latest_pos()))
                         .unwrap_or(ui.cursor().min);
-                    state.open_context_menu(
-                        ui.ctx(),
-                        pos,
-                        ContextMenuTarget::Album(alb.clone()),
-                    );
+                    state.open_context_menu(ui.ctx(), pos, ContextMenuTarget::Album(alb.clone()));
                 }
             }
         });
@@ -446,11 +449,7 @@ pub fn draw(
                         .menu_pos
                         .or_else(|| ui.input(|i| i.pointer.latest_pos()))
                         .unwrap_or(ui.cursor().min);
-                    state.open_context_menu(
-                        ui.ctx(),
-                        pos,
-                        ContextMenuTarget::Playlist(pl.clone()),
-                    );
+                    state.open_context_menu(ui.ctx(), pos, ContextMenuTarget::Playlist(pl.clone()));
                 }
             }
         });
@@ -489,11 +488,8 @@ fn draw_genre_browse_cards(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             for card in chunk {
-                let base_col = Color32::from_rgb(
-                    card.accent_rgb[0],
-                    card.accent_rgb[1],
-                    card.accent_rgb[2],
-                );
+                let base_col =
+                    Color32::from_rgb(card.accent_rgb[0], card.accent_rgb[1], card.accent_rgb[2]);
                 let (rect, resp) =
                     ui.allocate_exact_size(vec2(card_w, card_h), egui::Sense::click());
                 let hovered = resp.hovered();

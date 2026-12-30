@@ -356,7 +356,10 @@ impl SpiteApp {
         use spite_core::{AutoplayStatus, JamSessionState, TrackRef, TrackSource};
 
         let ensure_qa_devices = |devs: &mut Vec<spite_api::ConnectDevice>| {
-            if !devs.iter().any(|d| d.id.as_deref() == Some("qa-dev-soloist")) {
+            if !devs
+                .iter()
+                .any(|d| d.id.as_deref() == Some("qa-dev-soloist"))
+            {
                 *devs = Self::qa_demo_devices();
             }
         };
@@ -367,20 +370,21 @@ impl SpiteApp {
             }
         };
 
-        let make_q_track = |id: &str, name: &str, artist: &str, album: &str, dur_ms: u32| TrackRef {
-            id: id.into(),
-            uri: format!("spotify:track:{id}"),
-            name: name.into(),
-            artists: vec![artist.into()],
-            artist_ids: vec![format!("qa-art-{id}")],
-            album_id: format!("qa-alb-{id}"),
-            album_name: album.into(),
-            cover_url: String::new(),
-            duration_ms: dur_ms,
-            explicit: false,
-            is_unavailable: false,
-            source: TrackSource::Spotify,
-        };
+        let make_q_track =
+            |id: &str, name: &str, artist: &str, album: &str, dur_ms: u32| TrackRef {
+                id: id.into(),
+                uri: format!("spotify:track:{id}"),
+                name: name.into(),
+                artists: vec![artist.into()],
+                artist_ids: vec![format!("qa-art-{id}")],
+                album_id: format!("qa-alb-{id}"),
+                album_name: album.into(),
+                cover_url: String::new(),
+                duration_ms: dur_ms,
+                explicit: false,
+                is_unavailable: false,
+                source: TrackSource::Spotify,
+            };
 
         match mode {
             "host" => {
@@ -688,9 +692,27 @@ impl SpiteApp {
                     accent_hint: "#5c9ce6".into(),
                     cover_urls: vec![],
                     tracks: vec![
-                        make_track("qa-dl-1", "Shy Away", "Twenty One Pilots", "Scaled And Icy", 175_000),
-                        make_track("qa-dl-2", "Let It Happen", "Tame Impala", "Currents", 467_000),
-                        make_track("qa-dl-3", "Midnight City", "M83", "Hurry Up, We're Dreaming", 243_000),
+                        make_track(
+                            "qa-dl-1",
+                            "Shy Away",
+                            "Twenty One Pilots",
+                            "Scaled And Icy",
+                            175_000,
+                        ),
+                        make_track(
+                            "qa-dl-2",
+                            "Let It Happen",
+                            "Tame Impala",
+                            "Currents",
+                            467_000,
+                        ),
+                        make_track(
+                            "qa-dl-3",
+                            "Midnight City",
+                            "M83",
+                            "Hurry Up, We're Dreaming",
+                            243_000,
+                        ),
                     ],
                     updated_at: 1_700_000_000,
                 },
@@ -703,8 +725,20 @@ impl SpiteApp {
                     accent_hint: "#e06c75".into(),
                     cover_urls: vec![],
                     tracks: vec![
-                        make_track("qa-dm-1", "Chlorine", "Twenty One Pilots", "Trench", 324_000),
-                        make_track("qa-dm-2", "Pumped Up Kicks", "Foster The People", "Torches", 239_000),
+                        make_track(
+                            "qa-dm-1",
+                            "Chlorine",
+                            "Twenty One Pilots",
+                            "Trench",
+                            324_000,
+                        ),
+                        make_track(
+                            "qa-dm-2",
+                            "Pumped Up Kicks",
+                            "Foster The People",
+                            "Torches",
+                            239_000,
+                        ),
                     ],
                     updated_at: 1_700_000_000,
                 },
@@ -717,8 +751,20 @@ impl SpiteApp {
                     accent_hint: "#61afef".into(),
                     cover_urls: vec![],
                     tracks: vec![
-                        make_track("qa-or-1", "Jumpsuit", "Twenty One Pilots", "Trench", 238_000),
-                        make_track("qa-or-2", "Borderline", "Tame Impala", "The Slow Rush", 237_000),
+                        make_track(
+                            "qa-or-1",
+                            "Jumpsuit",
+                            "Twenty One Pilots",
+                            "Trench",
+                            238_000,
+                        ),
+                        make_track(
+                            "qa-or-2",
+                            "Borderline",
+                            "Tame Impala",
+                            "The Slow Rush",
+                            237_000,
+                        ),
                     ],
                     updated_at: 1_700_000_000,
                 },
@@ -765,8 +811,8 @@ impl SpiteApp {
             ];
         }
         if self.state.album_detail.is_none() {
-            let make_st = |num: u32, disc: u32, id: &str, name: &str, dur_ms: u32| {
-                spite_api::SimpleTrack {
+            let make_st =
+                |num: u32, disc: u32, id: &str, name: &str, dur_ms: u32| spite_api::SimpleTrack {
                     id: id.into(),
                     uri: format!("spotify:track:{id}"),
                     name: name.into(),
@@ -781,8 +827,7 @@ impl SpiteApp {
                         name: "Twenty One Pilots".into(),
                     }],
                     is_playable: None,
-                }
-            };
+                };
             let album_tracks = vec![
                 make_st(1, 1, "qa-t1", "Jumpsuit", 238_000),
                 make_st(2, 1, "qa-t2", "Levitate", 145_000),
@@ -822,20 +867,74 @@ impl SpiteApp {
         }
         if self.state.home.recently_played.is_empty() {
             self.state.home.recently_played = vec![
-                make_track("qa-rec-1", "Shy Away", "Twenty One Pilots", "Scaled And Icy", 175_000),
-                make_track("qa-rec-2", "After Hours", "The Weeknd", "After Hours", 361_000),
-                make_track("qa-rec-3", "Instant Crush", "Daft Punk", "Random Access Memories", 337_000),
-                make_track("qa-rec-4", "Midnight City", "M83", "Hurry Up, We're Dreaming", 243_000),
-                make_track("qa-rec-5", "Let It Happen", "Tame Impala", "Currents", 467_000),
+                make_track(
+                    "qa-rec-1",
+                    "Shy Away",
+                    "Twenty One Pilots",
+                    "Scaled And Icy",
+                    175_000,
+                ),
+                make_track(
+                    "qa-rec-2",
+                    "After Hours",
+                    "The Weeknd",
+                    "After Hours",
+                    361_000,
+                ),
+                make_track(
+                    "qa-rec-3",
+                    "Instant Crush",
+                    "Daft Punk",
+                    "Random Access Memories",
+                    337_000,
+                ),
+                make_track(
+                    "qa-rec-4",
+                    "Midnight City",
+                    "M83",
+                    "Hurry Up, We're Dreaming",
+                    243_000,
+                ),
+                make_track(
+                    "qa-rec-5",
+                    "Let It Happen",
+                    "Tame Impala",
+                    "Currents",
+                    467_000,
+                ),
                 make_track("qa-rec-6", "Veridis Quo", "Daft Punk", "Discovery", 345_000),
             ];
         }
         if self.state.home.top_tracks.is_empty() {
             self.state.home.top_tracks = vec![
-                make_track("qa-top-1", "Jumpsuit", "Twenty One Pilots", "Trench", 238_000),
-                make_track("qa-top-2", "The Less I Know The Better", "Tame Impala", "Currents", 216_000),
-                make_track("qa-top-3", "Digital Love", "Daft Punk", "Discovery", 301_000),
-                make_track("qa-top-4", "Blinding Lights", "The Weeknd", "After Hours", 200_000),
+                make_track(
+                    "qa-top-1",
+                    "Jumpsuit",
+                    "Twenty One Pilots",
+                    "Trench",
+                    238_000,
+                ),
+                make_track(
+                    "qa-top-2",
+                    "The Less I Know The Better",
+                    "Tame Impala",
+                    "Currents",
+                    216_000,
+                ),
+                make_track(
+                    "qa-top-3",
+                    "Digital Love",
+                    "Daft Punk",
+                    "Discovery",
+                    301_000,
+                ),
+                make_track(
+                    "qa-top-4",
+                    "Blinding Lights",
+                    "The Weeknd",
+                    "After Hours",
+                    200_000,
+                ),
             ];
         }
         if self.state.home.home_mix.is_none() {
@@ -843,14 +942,62 @@ impl SpiteApp {
                 seed_artist: "Twenty One Pilots".into(),
                 source: RadioSource::Hybrid,
                 tracks: vec![
-                    make_track("qa-mix-1", "Borderline", "Tame Impala", "The Slow Rush", 237_000),
-                    make_track("qa-mix-2", "1901", "Phoenix", "Wolfgang Amadeus Phoenix", 193_000),
-                    make_track("qa-mix-3", "Helena Beat", "Foster The People", "Torches", 276_000),
-                    make_track("qa-mix-4", "Do I Wanna Know?", "Arctic Monkeys", "AM", 272_000),
-                    make_track("qa-mix-5", "Wait", "M83", "Hurry Up, We're Dreaming", 343_000),
-                    make_track("qa-mix-6", "Touch", "Daft Punk", "Random Access Memories", 498_000),
-                    make_track("qa-mix-7", "Time to Pretend", "MGMT", "Oracular Spectacular", 261_000),
-                    make_track("qa-mix-8", "Lisztomania", "Phoenix", "Wolfgang Amadeus Phoenix", 241_000),
+                    make_track(
+                        "qa-mix-1",
+                        "Borderline",
+                        "Tame Impala",
+                        "The Slow Rush",
+                        237_000,
+                    ),
+                    make_track(
+                        "qa-mix-2",
+                        "1901",
+                        "Phoenix",
+                        "Wolfgang Amadeus Phoenix",
+                        193_000,
+                    ),
+                    make_track(
+                        "qa-mix-3",
+                        "Helena Beat",
+                        "Foster The People",
+                        "Torches",
+                        276_000,
+                    ),
+                    make_track(
+                        "qa-mix-4",
+                        "Do I Wanna Know?",
+                        "Arctic Monkeys",
+                        "AM",
+                        272_000,
+                    ),
+                    make_track(
+                        "qa-mix-5",
+                        "Wait",
+                        "M83",
+                        "Hurry Up, We're Dreaming",
+                        343_000,
+                    ),
+                    make_track(
+                        "qa-mix-6",
+                        "Touch",
+                        "Daft Punk",
+                        "Random Access Memories",
+                        498_000,
+                    ),
+                    make_track(
+                        "qa-mix-7",
+                        "Time to Pretend",
+                        "MGMT",
+                        "Oracular Spectacular",
+                        261_000,
+                    ),
+                    make_track(
+                        "qa-mix-8",
+                        "Lisztomania",
+                        "Phoenix",
+                        "Wolfgang Amadeus Phoenix",
+                        241_000,
+                    ),
                 ],
                 cached_only: true,
                 quota_limited: false,
@@ -906,8 +1053,20 @@ impl SpiteApp {
                 .any(|t| t.name.trim().is_empty())
             || self.state.app.queue.autoplay_uris.is_empty();
         if needs_demo_queue {
-            let man1 = make_track("qa-q-man-1", "Chlorine", "Twenty One Pilots", "Trench", 324_000);
-            let man2 = make_track("qa-q-man-2", "Shy Away", "Twenty One Pilots", "Scaled And Icy", 175_000);
+            let man1 = make_track(
+                "qa-q-man-1",
+                "Chlorine",
+                "Twenty One Pilots",
+                "Trench",
+                324_000,
+            );
+            let man2 = make_track(
+                "qa-q-man-2",
+                "Shy Away",
+                "Twenty One Pilots",
+                "Scaled And Icy",
+                175_000,
+            );
             let mut upcoming = vec![man1, man2];
             for i in 1..=20 {
                 upcoming.push(make_track(
@@ -918,8 +1077,20 @@ impl SpiteApp {
                     200_000 + i * 3_000,
                 ));
             }
-            let auto1 = make_track("qa-q-auto-1", "The Less I Know The Better", "Tame Impala", "Currents", 216_000);
-            let auto2 = make_track("qa-q-auto-2", "Midnight City", "M83", "Hurry Up, We're Dreaming", 243_000);
+            let auto1 = make_track(
+                "qa-q-auto-1",
+                "The Less I Know The Better",
+                "Tame Impala",
+                "Currents",
+                216_000,
+            );
+            let auto2 = make_track(
+                "qa-q-auto-2",
+                "Midnight City",
+                "M83",
+                "Hurry Up, We're Dreaming",
+                243_000,
+            );
             let a1_uri = auto1.uri.clone();
             let a2_uri = auto2.uri.clone();
             upcoming.push(auto1);
@@ -941,8 +1112,8 @@ impl SpiteApp {
             self.state.radio_seed_artist = "Twenty One Pilots".into();
         }
         if self.state.radio_mix.is_none() {
-            let make_api_track = |id: &str, name: &str, artist: &str, album: &str, dur_ms: u32| {
-                spite_api::Track {
+            let make_api_track =
+                |id: &str, name: &str, artist: &str, album: &str, dur_ms: u32| spite_api::Track {
                     id: id.into(),
                     uri: format!("spotify:track:{id}"),
                     name: name.into(),
@@ -959,8 +1130,7 @@ impl SpiteApp {
                         ..Default::default()
                     },
                     ..Default::default()
-                }
-            };
+                };
             self.state.radio_mix = Some(RadioMixResult {
                 seed: RadioSeed::Artist {
                     name: "Twenty One Pilots".into(),
@@ -985,10 +1155,34 @@ impl SpiteApp {
                     },
                 ],
                 tracks: vec![
-                    make_api_track("qa-rad-1", "Pumped Up Kicks", "Foster The People", "Torches", 239_000),
-                    make_api_track("qa-rad-2", "Ain't No Rest for the Wicked", "Cage The Elephant", "Cage The Elephant", 175_000),
-                    make_api_track("qa-rad-3", "Cigarette Daydreams", "Cage The Elephant", "Melophobia", 208_000),
-                    make_api_track("qa-rad-4", "Sit Next to Me", "Foster The People", "Sacred Hearts Club", 243_000),
+                    make_api_track(
+                        "qa-rad-1",
+                        "Pumped Up Kicks",
+                        "Foster The People",
+                        "Torches",
+                        239_000,
+                    ),
+                    make_api_track(
+                        "qa-rad-2",
+                        "Ain't No Rest for the Wicked",
+                        "Cage The Elephant",
+                        "Cage The Elephant",
+                        175_000,
+                    ),
+                    make_api_track(
+                        "qa-rad-3",
+                        "Cigarette Daydreams",
+                        "Cage The Elephant",
+                        "Melophobia",
+                        208_000,
+                    ),
+                    make_api_track(
+                        "qa-rad-4",
+                        "Sit Next to Me",
+                        "Foster The People",
+                        "Sacred Hearts Club",
+                        243_000,
+                    ),
                 ],
                 quota_limited: false,
                 ..RadioMixResult::default()

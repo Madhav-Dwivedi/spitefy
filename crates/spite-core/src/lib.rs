@@ -14,7 +14,9 @@ pub mod smart_playlist;
 pub mod stats;
 pub mod updater;
 
-pub use autoplay::{AutoplayCoordinator, AutoplayDecision, AutoplayTriggerContext, should_trigger_autoplay};
+pub use autoplay::{
+    AutoplayCoordinator, AutoplayDecision, AutoplayTriggerContext, should_trigger_autoplay,
+};
 pub use discord::DiscordRpcStatus;
 pub use engine::{
     AppCommand, AppEngine, AppError, AppEvent, LibraryOverview, PagedList, StorageUsageSummary,
@@ -36,8 +38,8 @@ pub use smart_playlist::{
     DuplicateHit, MatchMode, SmartPlaylistSpec, SmartRule, evaluate_smart_playlist,
     export_playlist_csv, export_playlist_m3u8, export_playlist_xspf, find_playlist_duplicates,
 };
-pub use stats::{ListeningStats, StatsRange, compute_listening_stats};
-pub use updater::{ReleaseInfo, UpdateCheckOutcome, UpdateState};
 pub use spite_discovery::MadeForYouKind;
 pub use spite_lyrics::providers::TrackQuery;
 pub use spite_lyrics::{LyricLine, LyricWord, Lyrics, LyricsProvider, SyncKind};
+pub use stats::{ListeningStats, StatsRange, compute_listening_stats};
+pub use updater::{ReleaseInfo, UpdateCheckOutcome, UpdateState};

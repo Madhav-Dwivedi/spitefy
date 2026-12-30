@@ -12,7 +12,7 @@ spite-core (AppEngine engine/, PlaybackController + VirtualQueue + advance.rs, J
   |
   +--> spite-api        Personal-tier Spotify OpenAPI client + PKCE OAuth (127.0.0.1:5589) + GET coalescing
   +--> spite-soloist    Spotify Soloist downloader/updater, KeyVault, Job Object supervisor, WS client
-  +--> spite-store      WAL SQLite (spite_v2.db, v8) + atomic settings (settings_v2.json)
+  +--> spite-store      WAL SQLite (spite_v2.db, v9) + atomic settings (settings_v2.json)
   +--> spite-discovery  ReccoBeats client, Recency/Dormancy Taste Engine, Camelot/DJ Flow Sequencer, Radio Studio, Genre cards, Fans Also Like, Fresh Releases, Release Radar, Made For You mixes (engine/)
   +--> spite-lyrics     LRC/TTML + local sidecar .lrc, offline transliteration, LRCLib + NetEase fetchers, offsets
   +--> spite-audio      Local scanner + notify watcher (lofty) + rodio/symphonia sink + true gapless/0-12s crossfade + backward seek + mono/normalization/10-band EQ DSP
@@ -39,10 +39,11 @@ Architectural rules:
 
 - **Directory discovery (`crates/spite-store/src/paths.rs`):** Resolves OS locations under `spitefy` and performs a one-time, non-destructive migration from legacy `spite-fy` folders without overwriting existing files.
 - **Settings (`settings_v2.json`):** Serialized atomically via unique temporary files, `sync_all()`, and bounded rename retries so interrupted writes cannot corrupt settings. All fields use `#[serde(default)]` for forward compatibility, covering playback DSP (gapless, crossfade, mono, normalization level), explicit-content filtering, live UI zoom (`0.85`–`1.25`), compact track rows, track-change notifications, Windows startup mode, and HTTP/HTTPS/SOCKS5 proxy configuration (validated via `validate_proxy_config` using `url::Url::parse` and applied directly to `reqwest::ClientBuilder`s via `spite_api::apply_proxy` with loopback `NoProxy`, without mutating process env vars). `AppEngine::storage_usage()` reports SQLite DB (`-wal`/`-shm` included), `cache_dir/{local_covers,covers,lyrics}`, Soloist cache, and log sizes with symlink-safe selective cache clearers (stopping/restarting Soloist when clearing Soloist cache).
-- **SQLite (`spite_v2.db`, schema `v8`):** Configured with `WAL` mode and `PRAGMA busy_timeout = 5000`. Tables:
+- **SQLite (`spite_v2.db`, schema `v9`):** Configured with `WAL` mode and `PRAGMA busy_timeout = 5000`. Tables:
   - `api_cache` (TTL-backed Web API response cache + ETag support)
   - `playlist_snapshots` and `playlist_tracks` (offline library snapshots + unshuffled context queue lookahead)
-  - `play_history` (drives `Daylist` time-of-day buckets, Recently Played Playlists, Listening Stats / Local Wrapped, and deduped Spotify Extended Streaming History imports via `history_import.rs`)
+  - `imported_skips` records each imported skip by URI and event timestamp. Import commits history, skips and feedback in the same transaction.
+  - `play_history` retains events across restarts. Live playback records elapsed playing time in `listened_ms`. Rows without measured time use the stored duration for statistics. This table drives `Daylist` time-of-day buckets, Recently Played Playlists, Listening Stats / Local Wrapped, and deduped Spotify Extended Streaming History imports via `history_import.rs`.
   - `artist_releases` (Release Radar cache)
   - `discovery_uri_map` (positive and negative ListenBrainz/Last.fm -> Spotify URI cache)
   - `discovery_blocklist` (`"Don't Recommend"` tracks and artists)

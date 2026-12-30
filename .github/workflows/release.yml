@@ -31,28 +31,28 @@ jobs:
       - name: Resolve Version Tag
         id: meta
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          $cargoToml = Get-Content -Raw "Cargo.toml"
-          $pkgVersion = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "0.5.0" }
-          $tag = "${{ github.ref_name }}"
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            if ("${{ inputs.tag }}" -ne "") {
-              $tag = "${{ inputs.tag }}"
-            } else {
-              $tag = "v$pkgVersion-" + "${{ github.sha }}".Substring(0, 7)
-            }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $meta = & ./packaging/windows/resolve-version.ps1 -Tag $env:GITHUB_REF_NAME
+          } else {
+            $meta = & ./packaging/windows/resolve-version.ps1 -Tag $env:INPUT_TAG -PreviewSha $env:GITHUB_SHA
           }
-          $cleanVersion = ($tag -replace '^[vV]', '') -replace '-.*$', ''
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "version=$cleanVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$($meta.Tag)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$($meta.Version)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Check installer registration and version handling
+        shell: pwsh
+        run: ./packaging/windows/test-release.ps1
 
       - name: Run Workspace Tests
         shell: pwsh
-        run: cargo test --workspace -- --test-threads=1
+        run: cargo test --locked --workspace -- --test-threads=1
 
       - name: Build Release Binaries
         shell: pwsh
-        run: cargo build --release -p spite-app -p spite-cli
+        run: cargo build --locked --release -p spite-app -p spite-cli
 
       - name: Package Portable Archive, Windows Installer, and Checksums
         shell: pwsh
@@ -100,6 +100,14 @@ jobs:
             "$setupHash  $setupName"
           ) | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
           Get-Content "dist/SHA256SUMS.txt"
+
+      - name: Check install, upgrade and uninstall on the disposable runner
+        shell: pwsh
+        env:
+          INSTALL_TEST_RUNNER: ${{ runner.environment }}
+        run: |
+          $installer = (Resolve-Path 'dist/spitefy-${{ steps.meta.outputs.tag }}-windows-x64-setup.exe').Path
+          ./packaging/windows/test-installer.ps1 -Installer $installer
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4

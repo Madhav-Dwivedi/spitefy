@@ -58,7 +58,9 @@ pub fn apply_startup_mode(mode: &str) -> Result<(), String> {
             if cmd.is_none() && open_err == ERROR_FILE_NOT_FOUND {
                 return Ok(());
             }
-            return Err(format!("could not open Windows Run registry key: {open_err:?}"));
+            return Err(format!(
+                "could not open Windows Run registry key: {open_err:?}"
+            ));
         }
 
         let result = match cmd {
@@ -76,7 +78,9 @@ pub fn apply_startup_mode(mode: &str) -> Result<(), String> {
                     Some(bytes),
                 );
                 if set_err.is_err() {
-                    Err(format!("failed to write Windows startup entry: {set_err:?}"))
+                    Err(format!(
+                        "failed to write Windows startup entry: {set_err:?}"
+                    ))
                 } else {
                     Ok(())
                 }
@@ -84,7 +88,9 @@ pub fn apply_startup_mode(mode: &str) -> Result<(), String> {
             None => {
                 let del_err = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
                 if del_err.is_err() && del_err != ERROR_FILE_NOT_FOUND {
-                    Err(format!("failed to remove Windows startup entry: {del_err:?}"))
+                    Err(format!(
+                        "failed to remove Windows startup entry: {del_err:?}"
+                    ))
                 } else {
                     Ok(())
                 }

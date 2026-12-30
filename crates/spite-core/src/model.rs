@@ -9,9 +9,7 @@ use spite_audio::LocalTrackMeta;
 use spite_discovery::{
     CreatedForPlaylist, GenreShelf, MadeForYouKind, MadeForYouMix, RadioSource, ResolvedAlbum,
 };
-use spite_soloist::{
-    RepeatMode, SoloistEntity, SoloistPosition, SoloistStatus, spotify_uri_id,
-};
+use spite_soloist::{RepeatMode, SoloistEntity, SoloistPosition, SoloistStatus, spotify_uri_id};
 use spite_store::{AppSettings, StoreStats};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +263,9 @@ impl PlaybackStatus {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlaybackSnapshot {
+    /// Increments across starts, including two consecutive copies of one track.
+    #[serde(default)]
+    pub generation: u64,
     pub target: PlaybackTarget,
     pub status: PlaybackStatus,
     pub current_track: Option<TrackRef>,

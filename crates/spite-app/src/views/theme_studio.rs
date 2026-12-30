@@ -201,7 +201,9 @@ pub fn draw(
                         let loaded = theme::file_theme(&conf_path);
                         theme::set_file_theme(ui.ctx(), loaded);
                         state.app.settings.accent_source = AccentSource::File.key().to_owned();
-                        reqs.push(UiRequest::SetAccentSource(AccentSource::File.key().to_owned()));
+                        reqs.push(UiRequest::SetAccentSource(
+                            AccentSource::File.key().to_owned(),
+                        ));
                         state.set_toast("Applied live palette to theme.conf.");
                     }
                     Err(err) => state.set_error(format!("Failed to write theme.conf: {err}")),
@@ -222,7 +224,9 @@ pub fn draw(
                 let target = themes_dir.join(format!("{slug}.conf"));
                 let _ = std::fs::create_dir_all(themes_dir);
                 match std::fs::write(&target, state.theme_studio.to_conf()) {
-                    Ok(()) => state.set_toast(format!("Saved custom theme to {}", target.display())),
+                    Ok(()) => {
+                        state.set_toast(format!("Saved custom theme to {}", target.display()))
+                    }
                     Err(err) => state.set_error(format!("Failed to save theme: {err}")),
                 }
             }
@@ -231,7 +235,9 @@ pub fn draw(
                 let _ = std::fs::remove_file(&conf_path);
                 theme::set_file_theme(ui.ctx(), theme::FileTheme::default());
                 state.app.settings.accent_source = AccentSource::Theme.key().to_owned();
-                reqs.push(UiRequest::SetAccentSource(AccentSource::Theme.key().to_owned()));
+                reqs.push(UiRequest::SetAccentSource(
+                    AccentSource::Theme.key().to_owned(),
+                ));
                 state.theme_studio = ThemeStudioDraft::default();
                 state.set_toast("Cleared custom theme.conf overrides.");
             }

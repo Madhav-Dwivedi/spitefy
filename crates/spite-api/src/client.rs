@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use parking_lot::Mutex;
 use reqwest::header::{ETAG, HeaderMap, IF_NONE_MATCH, RETRY_AFTER};
@@ -37,10 +38,7 @@ pub enum ApiError {
         message: String,
     },
     #[error("Spotify API forbidden (403): {message}. {hint}")]
-    Forbidden {
-        message: String,
-        hint: &'static str,
-    },
+    Forbidden { message: String, hint: &'static str },
     #[error("Spotify API error ({status}): {message}")]
     Http { status: u16, message: String },
     #[error("network error talking to Spotify Web API: {0}")]
@@ -144,11 +142,7 @@ impl SpotifyApiClient {
         Self::new_with_proxy(auth, "system", "")
     }
 
-    pub fn new_with_proxy(
-        auth: Arc<SpotifyAuth>,
-        proxy_mode: &str,
-        proxy_url: &str,
-    ) -> Arc<Self> {
+    pub fn new_with_proxy(auth: Arc<SpotifyAuth>, proxy_mode: &str, proxy_url: &str) -> Arc<Self> {
         let http = crate::apply_proxy(
             Client::builder()
                 .user_agent("spitefy/0.2.0")
@@ -191,7 +185,8 @@ impl SpotifyApiClient {
         if let Some(until) = *blocked {
             let now = Instant::now();
             if until > now {
-                return Some((until - now).as_secs().max(1));
+                let wait = until - now;
+                return Some(wait.as_secs() + u64::from(wait.subsec_nanos() != 0));
             }
             *blocked = None;
         }
@@ -296,9 +291,7 @@ impl SpotifyApiClient {
         let mut tracks = Vec::new();
         let mut offset = 0_u32;
         while tracks.len() < max_items {
-            let page = self
-                .search(query, &[SearchType::Track], 10, offset)
-                .await?;
+            let page = self.search(query, &[SearchType::Track], 10, offset).await?;
             let Some(paging) = page.tracks else {
                 break;
             };
@@ -342,10 +335,7 @@ impl SpotifyApiClient {
                 }
             }
         }
-        Ok(ids
-            .iter()
-            .map(|id| by_id.get(*id).cloned())
-            .collect())
+        Ok(ids.iter().map(|id| by_id.get(*id).cloned()).collect())
     }
 
     pub async fn album(&self, id: &str) -> Result<Album, ApiError> {
@@ -369,10 +359,7 @@ impl SpotifyApiClient {
                 }
             }
         }
-        Ok(ids
-            .iter()
-            .map(|id| by_id.get(*id).cloned())
-            .collect())
+        Ok(ids.iter().map(|id| by_id.get(*id).cloned()).collect())
     }
 
     pub async fn album_tracks(
@@ -411,10 +398,7 @@ impl SpotifyApiClient {
                 }
             }
         }
-        Ok(ids
-            .iter()
-            .map(|id| by_id.get(*id).cloned())
-            .collect())
+        Ok(ids.iter().map(|id| by_id.get(*id).cloned()).collect())
     }
 
     pub async fn artist_albums(
@@ -486,8 +470,13 @@ impl SpotifyApiClient {
     pub async fn save_library_uris(&self, uris: &[&str]) -> Result<(), ApiError> {
         for chunk in uris.chunks(40) {
             let joined = chunk.join(",");
-            self.send_empty(Method::PUT, "/me/library", &[("uris", &joined)], None::<&Value>)
-                .await?;
+            self.send_empty(
+                Method::PUT,
+                "/me/library",
+                &[("uris", &joined)],
+                None::<&Value>,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1092,6 +1081,39 @@ impl SpotifyApiClient {
         Ok(())
     }
 
+    fn extend_cooldown(gate: &Mutex<Option<Instant>>, seconds: u64) {
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(Duration::from_secs(seconds.max(1)))
+            .unwrap_or_else(|| now + Duration::from_secs(365 * 86400));
+        let mut current = gate.lock();
+        *current = Some(current.map_or(deadline, |prev| prev.max(deadline)));
+    }
+
+    async fn wait_for_request_slot(&self) -> Result<(), ApiError> {
+        loop {
+            if let Some(remaining) = self.quota_blocked_remaining_secs() {
+                return Err(ApiError::QuotaExceeded {
+                    retry_after_secs: Some(remaining),
+                    message: "Spotify Personal API quota cooldown active.".into(),
+                });
+            }
+            let until = *self.rate_limited_until.lock();
+            let Some(wait) = until
+                .and_then(|t| t.checked_duration_since(Instant::now()))
+                .filter(|d| !d.is_zero())
+            else {
+                return Ok(());
+            };
+            if wait > Duration::from_secs(MAX_RETRY_AFTER_SECS) {
+                return Err(ApiError::RateLimited {
+                    retry_after_secs: wait.as_secs() + u64::from(wait.subsec_nanos() != 0),
+                });
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     async fn execute<B: Serialize + Sync>(
         &self,
         method: Method,
@@ -1100,51 +1122,13 @@ impl SpotifyApiClient {
         body: Option<&B>,
         if_none_match: Option<&str>,
     ) -> Result<reqwest::Response, ApiError> {
-        {
-            let mut blocked = self.quota_blocked_until.lock();
-            if let Some(until) = *blocked {
-                let now = Instant::now();
-                if until > now {
-                    let remaining = (until - now).as_secs().max(1);
-                    return Err(ApiError::QuotaExceeded {
-                        retry_after_secs: Some(remaining),
-                        message: "Spotify Personal API quota cooldown active.".to_owned(),
-                    });
-                }
-                *blocked = None;
-            }
-        }
-        {
-            let maybe_wait = {
-                let mut limited = self.rate_limited_until.lock();
-                if let Some(until) = *limited {
-                    let now = Instant::now();
-                    if until > now {
-                        Some(until - now)
-                    } else {
-                        *limited = None;
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some(wait) = maybe_wait {
-                if wait.as_secs() > MAX_RETRY_AFTER_SECS {
-                    return Err(ApiError::RateLimited {
-                        retry_after_secs: wait.as_secs().max(1),
-                    });
-                }
-                tokio::time::sleep(wait).await;
-            }
-        }
-
         let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
         let mut attempted_refresh = false;
         let mut failed_token: Option<String> = None;
         let mut rate_limit_retries = 0_u8;
 
         loop {
+            self.wait_for_request_slot().await?;
             let token = match self
                 .auth
                 .access_token_for_retry(failed_token.as_deref())
@@ -1168,6 +1152,7 @@ impl SpotifyApiClient {
             } else if matches!(method, Method::POST | Method::PUT) {
                 req = req.header(reqwest::header::CONTENT_LENGTH, 0);
             }
+            self.wait_for_request_slot().await?;
             let resp = req
                 .send()
                 .await
@@ -1186,9 +1171,7 @@ impl SpotifyApiClient {
                 let message = parsed_msg.unwrap_or(err_body);
 
                 if reason.as_deref() == Some("QUOTA_EXCEEDED") {
-                    let cooldown = retry_after.unwrap_or(60).clamp(5, 3600);
-                    *self.quota_blocked_until.lock() =
-                        Some(Instant::now() + Duration::from_secs(cooldown));
+                    Self::extend_cooldown(&self.quota_blocked_until, retry_after.unwrap_or(60));
                     log::warn!(
                         "Spotify Personal API QUOTA_EXCEEDED on {path}; stopping without retry"
                     );
@@ -1199,22 +1182,14 @@ impl SpotifyApiClient {
                 }
 
                 let wait_secs = retry_after.unwrap_or(2);
-                let cooldown = Duration::from_secs(wait_secs.max(1));
-                {
-                    let mut limited = self.rate_limited_until.lock();
-                    let next_until = Instant::now() + cooldown;
-                    if limited.is_none_or(|prev| next_until > prev) {
-                        *limited = Some(next_until);
-                    }
-                }
-                if rate_limit_retries < MAX_RATE_LIMIT_RETRIES
-                    && wait_secs <= MAX_RETRY_AFTER_SECS
+                Self::extend_cooldown(&self.rate_limited_until, wait_secs);
+                if rate_limit_retries < MAX_RATE_LIMIT_RETRIES && wait_secs <= MAX_RETRY_AFTER_SECS
                 {
                     rate_limit_retries += 1;
                     log::warn!(
                         "Spotify API 429 rate limit on {path}; sleeping {wait_secs}s (attempt {rate_limit_retries})"
                     );
-                    tokio::time::sleep(cooldown).await;
+                    // The shared gate also observes changes made by concurrent requests.
                     continue;
                 }
                 return Err(ApiError::RateLimited {
@@ -1383,6 +1358,27 @@ mod tests {
         assert!(matches!(res, Err(ApiError::NotAuthenticated)));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn waiting_requests_observe_longest_quota_deadline() {
+        let auth = SpotifyAuth::new_in_memory("0123456789abcdef0123456789abcdef");
+        let client = SpotifyApiClient::with_base_url(auth, String::new());
+        SpotifyApiClient::extend_cooldown(&client.rate_limited_until, 2);
+        let other = client.clone();
+        let waiter = tokio::spawn(async move { other.wait_for_request_slot().await });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        SpotifyApiClient::extend_cooldown(&client.quota_blocked_until, 86400);
+        SpotifyApiClient::extend_cooldown(&client.quota_blocked_until, 600);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(matches!(
+            waiter.await.unwrap(),
+            Err(ApiError::QuotaExceeded { .. })
+        ));
+        assert_eq!(client.quota_blocked_remaining_secs(), Some(86398));
+        tokio::time::advance(Duration::from_secs(86398)).await;
+        client.wait_for_request_slot().await.unwrap();
+    }
+
     #[tokio::test]
     async fn quota_exceeded_429_does_not_retry() {
         let hits = Arc::new(AtomicUsize::new(0));
@@ -1479,13 +1475,14 @@ mod tests {
             }
         });
 
-        let auth = SpotifyAuth::new_in_memory_authenticated(
-            "0123456789abcdef0123456789abcdef",
-            "tok_403",
-        );
+        let auth =
+            SpotifyAuth::new_in_memory_authenticated("0123456789abcdef0123456789abcdef", "tok_403");
         let client = SpotifyApiClient::with_base_url(auth, format!("http://{addr}"));
 
-        let err_player = client.remote_play(None, None, None, None).await.unwrap_err();
+        let err_player = client
+            .remote_play(None, None, None, None)
+            .await
+            .unwrap_err();
         match err_player {
             ApiError::Forbidden { hint, .. } => assert!(hint.contains("Spotify Premium")),
             other => panic!("expected Forbidden, got {other:?}"),
@@ -1550,7 +1547,11 @@ mod tests {
         assert!(captured[0].0.contains("GET /tracks?ids="));
         assert!(captured[1].0.contains("GET /tracks?ids="));
         assert!(captured[2].0.contains("PUT /me/player/play?device_id=dev1"));
-        assert!(captured[2].1.contains("\"context_uri\":\"spotify:playlist:pl1\""));
+        assert!(
+            captured[2]
+                .1
+                .contains("\"context_uri\":\"spotify:playlist:pl1\"")
+        );
         assert!(captured[2].1.contains("\"position\":3"));
     }
 

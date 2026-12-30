@@ -71,7 +71,11 @@ fn draw_mix_header(
     };
 
     hero_header(ui, covers, cover_url, false, accent, |ui| {
-        ui.label(fonts::rich_semibold("MADE FOR YOU", 11.5, theme::text_dim()));
+        ui.label(fonts::rich_semibold(
+            "MADE FOR YOU",
+            11.5,
+            theme::text_dim(),
+        ));
         ui.label(fonts::rich_bold(&mix.title, 30.0, theme::text()));
         if !mix.subtitle.is_empty() {
             ui.label(fonts::rich_regular(&mix.subtitle, 13.5, theme::text_dim()));

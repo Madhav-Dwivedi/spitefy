@@ -181,7 +181,10 @@ impl ListenBrainzClient {
     }
 
     /// Resolves an artist name to a canonical MusicBrainz Artist MBID.
-    pub async fn find_artist_mbid(&self, artist_name: &str) -> Result<Option<String>, ListenBrainzError> {
+    pub async fn find_artist_mbid(
+        &self,
+        artist_name: &str,
+    ) -> Result<Option<String>, ListenBrainzError> {
         let trimmed = artist_name.trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -440,10 +443,7 @@ fn extract_recording_mbid(identifier: Option<&Value>) -> Option<String> {
     };
     match identifier {
         Some(Value::String(s)) => extract_one(s),
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(Value::as_str)
-            .find_map(extract_one),
+        Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).find_map(extract_one),
         _ => None,
     }
 }

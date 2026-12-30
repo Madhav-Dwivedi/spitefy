@@ -160,7 +160,9 @@ mod imp {
             }
 
             let is_playing = snap.status == PlaybackStatus::Playing;
-            let pos_ms = snap.position.projected_clamped(is_playing, track.duration_ms);
+            let pos_ms = snap
+                .position
+                .projected_clamped(is_playing, track.duration_ms);
             let now = Instant::now();
             let jumped = pos_ms.abs_diff(self.last_pos_ms) > 1_500;
             let due = self
@@ -174,9 +176,15 @@ mod imp {
                     let _ = tl.SetMinSeekTime(TimeSpan { Duration: 0 });
                     let end_ticks = i64::from(track.duration_ms) * 10_000;
                     let pos_ticks = i64::from(pos_ms) * 10_000;
-                    let _ = tl.SetEndTime(TimeSpan { Duration: end_ticks });
-                    let _ = tl.SetMaxSeekTime(TimeSpan { Duration: end_ticks });
-                    let _ = tl.SetPosition(TimeSpan { Duration: pos_ticks });
+                    let _ = tl.SetEndTime(TimeSpan {
+                        Duration: end_ticks,
+                    });
+                    let _ = tl.SetMaxSeekTime(TimeSpan {
+                        Duration: end_ticks,
+                    });
+                    let _ = tl.SetPosition(TimeSpan {
+                        Duration: pos_ticks,
+                    });
                     let _ = self.smtc.UpdateTimelineProperties(&tl);
                 }
             }

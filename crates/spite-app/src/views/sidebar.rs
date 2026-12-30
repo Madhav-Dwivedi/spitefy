@@ -122,7 +122,11 @@ fn handle_sidebar_resize(ui: &Ui, state: &mut UiState, rect: Rect, reqs: &mut Ve
         pos2(rect.right() + 4.0, rect.bottom() - 12.0),
     );
     let resize_resp = ui
-        .interact(edge_r, egui::Id::unique("sidebar_resize_edge"), Sense::drag())
+        .interact(
+            edge_r,
+            egui::Id::unique("sidebar_resize_edge"),
+            Sense::drag(),
+        )
         .on_hover_cursor(CursorIcon::ResizeHorizontal);
     if resize_resp.dragged() {
         let base = state.sidebar_drag_width.unwrap_or_else(|| rect.width());
@@ -231,8 +235,7 @@ fn draw_playlists_header(
         widgets::row_centered(ui, 30.0, |ui| {
             let avail = ui.available_width();
             ui.add_space(((avail - 28.0) * 0.5).max(0.0));
-            let plus_btn =
-                widgets::ghost_icon_btn(ui, icon::PLUS, 15.0, 28.0, "Create playlist");
+            let plus_btn = widgets::ghost_icon_btn(ui, icon::PLUS, 15.0, 28.0, "Create playlist");
             if plus_btn.clicked() {
                 state.create_playlist_open = true;
                 state.new_playlist_name.clear();
@@ -259,14 +262,8 @@ fn draw_playlists_header(
                     state.new_playlist_desc.clear();
                     state.new_playlist_public = false;
                 }
-                if widgets::ghost_icon_btn(
-                    ui,
-                    icon::UPLOAD,
-                    14.0,
-                    24.0,
-                    "Import / Export folders",
-                )
-                .clicked()
+                if widgets::ghost_icon_btn(ui, icon::UPLOAD, 14.0, 24.0, "Import / Export folders")
+                    .clicked()
                 {
                     state.import_folders_open = true;
                     state.import_folders_json.clear();
@@ -346,8 +343,7 @@ fn draw_playlists_scroll(
             let mut toggle_collapse: Option<(String, bool)> = None;
 
             for folder in &folders_snapshot {
-                let actions =
-                    draw_folder_row(ui, state, covers, accent, folder, pointer_up, reqs);
+                let actions = draw_folder_row(ui, state, covers, accent, folder, pointer_up, reqs);
                 if actions.pending_drop.is_some() {
                     pending_drop = actions.pending_drop;
                 }
@@ -819,15 +815,9 @@ fn draw_playlist_row(
     let selected = matches!(&state.route, Route::Playlist(id) if *id == pl.id);
     let row_w = ui.available_width().max(36.0);
     let row_h = if collapsed { 52.0 } else { 40.0 };
-    let (row_rect, resp) =
-        ui.allocate_exact_size(vec2(row_w, row_h), Sense::click_and_drag());
+    let (row_rect, resp) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::click_and_drag());
     let hovered = resp.hovered() || ui.rect_contains_pointer(row_rect);
-    let hv = theme::anim_bool(
-        ui.ctx(),
-        egui::Id::unique(("sb_pl", &pl.id)),
-        hovered,
-        0.12,
-    );
+    let hv = theme::anim_bool(ui.ctx(), egui::Id::unique(("sb_pl", &pl.id)), hovered, 0.12);
 
     if resp.drag_started() && !collapsed {
         state.sidebar_drag_playlist_id = Some(pl.id.clone());

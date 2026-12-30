@@ -21,14 +21,9 @@ use tokio::task::JoinHandle;
 use crate::autoplay::AutoplayCoordinator;
 use crate::discord::DiscordRpcManager;
 use crate::jam::JamCoordinator;
-use crate::model::{
-    AlbumSummary, AppState, PlaybackSnapshot, PlaylistSummary, TrackRef,
-};
+use crate::model::{AlbumSummary, AppState, PlaybackSnapshot, PlaylistSummary, TrackRef};
 use crate::playback::{LocalPlaybackBackend, PlaybackController, PlaybackError};
 use crate::scrobble::ScrobbleManager;
-
-/// Enough raw plays for a full year of listening stats (about 10 MB).
-const PLAY_HISTORY_LIMIT: usize = 100_000;
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -103,7 +98,10 @@ pub enum AppCommand {
     SetRepeat(RepeatMode),
     AddToQueue(String),
     DeactivateSoloist,
-    TransferDevice { device_id: String, play: bool },
+    TransferDevice {
+        device_id: String,
+        play: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -153,7 +151,7 @@ impl AppEngine {
         }
         let store = Store::open(&paths.db_path)?;
         let _ = store.purge_expired_cache();
-        let _ = store.prune_play_history(PLAY_HISTORY_LIMIT);
+
         let settings = AppSettings::load_or_default(&paths.settings_path);
         let auth = SpotifyAuth::new_with_proxy(
             settings.spotify_client_id.clone(),
@@ -322,9 +320,11 @@ impl AppEngine {
     ) -> Result<AppSettings, AppError> {
         let updated = {
             let mut settings = self.settings.lock();
-            mutate(&mut settings);
-            settings.save_atomic(&self.paths.settings_path)?;
-            settings.clone()
+            let mut candidate = settings.clone();
+            mutate(&mut candidate);
+            candidate.save_atomic(&self.paths.settings_path)?;
+            *settings = candidate.clone();
+            candidate
         };
         self.sync_state();
         Ok(updated)
@@ -356,12 +356,7 @@ impl AppEngine {
             .configure_client_id(client_id)
             .await
             .map_err(AppError::Message)?;
-        {
-            let mut settings = self.settings.lock();
-            settings.spotify_client_id = status.client_id;
-            settings.save_atomic(&self.paths.settings_path)?;
-        }
-        self.sync_state();
+        self.save_settings(|s| s.spotify_client_id = status.client_id)?;
         Ok(())
     }
 
@@ -417,15 +412,13 @@ impl AppEngine {
                 .map(|_| ())
                 .map_err(AppError::from),
             AppCommand::SetSoloistEnabled(enabled) => {
-                {
-                    let mut settings = self.settings.lock();
-                    settings.soloist_enabled = enabled;
-                    if let Err(err) = settings.save_atomic(&self.paths.settings_path) {
-                        let _ = self.events_tx.send(AppEvent::Error(err.to_string()));
+                match self.save_settings(|s| s.soloist_enabled = enabled) {
+                    Ok(_) => {
+                        let _ = self.soloist.set_enabled(enabled).await;
+                        Ok(())
                     }
+                    Err(e) => Err(e),
                 }
-                let _ = self.soloist.set_enabled(enabled).await;
-                Ok(())
             }
             AppCommand::RestartSoloist => {
                 let _ = self.soloist.restart().await;
@@ -468,7 +461,9 @@ impl AppEngine {
             AppCommand::Next => self.playback.next().await.map_err(AppError::from),
             AppCommand::Prev => self.playback.prev().await.map_err(AppError::from),
             AppCommand::Seek(ms) => self.playback.seek(ms).await.map_err(AppError::from),
-            AppCommand::SetVolume(vol) => self.playback.set_volume(vol).await.map_err(AppError::from),
+            AppCommand::SetVolume(vol) => {
+                self.playback.set_volume(vol).await.map_err(AppError::from)
+            }
             AppCommand::SetShuffle(enabled) => self
                 .playback
                 .set_shuffle(enabled)
@@ -491,6 +486,7 @@ impl AppEngine {
     pub async fn shutdown(&self) {
         self.auth.cancel_authorization().await;
         self.persist_volume();
+        self.playback.checkpoint_listen(true);
         self.discord.trigger_shutdown();
         self.playback.stop_local_playback().await;
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -619,6 +615,61 @@ mod tests {
 
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_setting_does_not_leak_into_next_save() {
+        let root =
+            std::env::temp_dir().join(format!("spite_failed_settings_{}", std::process::id()));
+        let paths = AppPaths::in_dir(root.clone());
+        let engine = AppEngine::boot(paths.clone(), None).unwrap();
+        std::fs::create_dir(&paths.settings_path).unwrap();
+        assert!(engine.save_settings(|s| s.setup_completed = true).is_err());
+        assert!(!engine.settings().setup_completed);
+        std::fs::remove_dir(&paths.settings_path).unwrap();
+        engine.save_settings(|s| s.volume = 80).unwrap();
+        assert!(!AppSettings::load_or_default(&paths.settings_path).setup_completed);
+        engine.shutdown().await;
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn history_survives_boot_and_reimport_beyond_old_limit() {
+        let root = std::env::temp_dir().join(format!("spite_large_import_{}", std::process::id()));
+        let paths = AppPaths::in_dir(root.clone());
+        let track = serde_json::to_string(&TrackRef::default()).unwrap();
+        let older = vec![("old".into(), track.clone(), None, 1)];
+        {
+            let store = Store::open(&paths.db_path).unwrap();
+            store.import_history(&older, &Default::default()).unwrap();
+            let rows = (2..100002)
+                .map(|at| (at.to_string(), track.clone(), None, 100))
+                .collect::<Vec<_>>();
+            store.insert_history_batch_dedup(&rows).unwrap();
+        }
+        let engine = AppEngine::boot(paths, None).unwrap();
+        assert_eq!(
+            engine
+                .listening_stats(crate::StatsRange::AllTime)
+                .unwrap()
+                .total_plays,
+            100001
+        );
+        assert_eq!(
+            engine
+                .store
+                .import_history(&older, &Default::default())
+                .unwrap(),
+            (0, 1, 0)
+        );
+        assert_eq!(
+            engine.store.list_track_feedback().unwrap()["old"].completed_plays,
+            1
+        );
+        engine.shutdown().await;
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

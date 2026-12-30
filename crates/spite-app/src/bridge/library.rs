@@ -2,24 +2,24 @@ use std::sync::Arc;
 use std::sync::mpsc;
 
 use spite_core::{AppEngine, TrackRef, is_local_uri};
-use tokio::sync::Mutex as TokioMutex;
 
 use super::{UiRequest, UiResponse};
 
 pub(super) async fn handle(
     engine: &Arc<AppEngine>,
-    mutation_lock: &TokioMutex<()>,
     req: UiRequest,
+    detail_gen: u64,
     tx: &mpsc::Sender<UiResponse>,
 ) -> Option<UiRequest> {
-    let req = handle_catalog(engine, req, tx).await?;
-    let req = handle_folders_and_playlists(engine, mutation_lock, req, tx).await?;
+    let req = handle_catalog(engine, req, detail_gen, tx).await?;
+    let req = handle_folders_and_playlists(engine, req, tx).await?;
     handle_saved_stats_and_smart(engine, req, tx).await
 }
 
 async fn handle_catalog(
     engine: &Arc<AppEngine>,
     req: UiRequest,
+    detail_gen: u64,
     tx: &mpsc::Sender<UiResponse>,
 ) -> Option<UiRequest> {
     match req {
@@ -103,6 +103,7 @@ async fn handle_catalog(
                 check_saved_batch(engine, &refs, tx).await;
                 let following = engine.check_following_playlist(&id).await.unwrap_or(false);
                 let _ = tx.send(UiResponse::PlaylistLoaded {
+                    detail_gen,
                     playlist: Box::new(pl),
                     following,
                 });
@@ -173,6 +174,7 @@ async fn handle_catalog(
             Ok(album) => {
                 let saved = engine.check_saved_album(&id).await.unwrap_or(false);
                 let _ = tx.send(UiResponse::AlbumLoaded {
+                    detail_gen,
                     album: Box::new(album),
                     saved,
                 });
@@ -184,7 +186,10 @@ async fn handle_catalog(
         UiRequest::LoadArtist(id) => match engine.load_artist_detail(&id).await {
             Ok(detail) => {
                 check_saved_batch(engine, &detail.top_tracks, tx).await;
-                let _ = tx.send(UiResponse::ArtistLoaded(Box::new(detail)));
+                let _ = tx.send(UiResponse::ArtistLoaded {
+                    detail_gen,
+                    detail: Box::new(detail),
+                });
             }
             Err(err) => {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
@@ -215,74 +220,104 @@ async fn handle_catalog(
 
 async fn handle_folders_and_playlists(
     engine: &Arc<AppEngine>,
-    mutation_lock: &TokioMutex<()>,
     req: UiRequest,
     tx: &mpsc::Sender<UiResponse>,
 ) -> Option<UiRequest> {
     match req {
-        UiRequest::LoadPlaylistFolders => match engine.list_playlist_folders() {
-            Ok(folders) => {
-                let _ = tx.send(UiResponse::PlaylistFoldersLoaded(folders));
+        UiRequest::LoadPlaylistFolders => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || eng.list_playlist_folders()).await;
+            match res {
+                Ok(Ok(folders)) => {
+                    let _ = tx.send(UiResponse::PlaylistFoldersLoaded(folders));
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
+                }
             }
-            Err(err) => {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
-            }
-        },
+        }
         UiRequest::CreatePlaylistFolder(name) => {
-            match engine
-                .create_playlist_folder(&name)
-                .and_then(|created| engine.list_playlist_folders().map(|all| (created, all)))
-            {
-                Ok((created, all)) => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || {
+                eng.create_playlist_folder(&name)
+                    .and_then(|created| eng.list_playlist_folders().map(|all| (created, all)))
+            })
+            .await;
+            match res {
+                Ok(Ok((created, all))) => {
                     let _ = tx.send(UiResponse::PlaylistFoldersLoaded(all));
                     let _ = tx.send(UiResponse::Toast(format!(
                         "Created folder \"{}\".",
                         created.name
                     )));
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
                 }
             }
         }
         UiRequest::RenamePlaylistFolder { id, name } => {
-            match engine
-                .rename_playlist_folder(&id, &name)
-                .and_then(|_| engine.list_playlist_folders())
-            {
-                Ok(all) => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || {
+                eng.rename_playlist_folder(&id, &name)
+                    .and_then(|_| eng.list_playlist_folders())
+            })
+            .await;
+            match res {
+                Ok(Ok(all)) => {
                     let _ = tx.send(UiResponse::PlaylistFoldersLoaded(all));
                     let _ = tx.send(UiResponse::Toast("Renamed playlist folder.".to_owned()));
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
                 }
             }
         }
         UiRequest::SetPlaylistFolderCollapsed { id, collapsed } => {
-            match engine
-                .set_playlist_folder_collapsed(&id, collapsed)
-                .and_then(|_| engine.list_playlist_folders())
-            {
-                Ok(all) => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || {
+                eng.set_playlist_folder_collapsed(&id, collapsed)
+                    .and_then(|_| eng.list_playlist_folders())
+            })
+            .await;
+            match res {
+                Ok(Ok(all)) => {
                     let _ = tx.send(UiResponse::PlaylistFoldersLoaded(all));
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
                 }
             }
         }
         UiRequest::DeletePlaylistFolder(id) => {
-            match engine
-                .delete_playlist_folder(&id)
-                .and_then(|_| engine.list_playlist_folders())
-            {
-                Ok(all) => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || {
+                eng.delete_playlist_folder(&id)
+                    .and_then(|_| eng.list_playlist_folders())
+            })
+            .await;
+            match res {
+                Ok(Ok(all)) => {
                     let _ = tx.send(UiResponse::PlaylistFoldersLoaded(all));
                     let _ = tx.send(UiResponse::Toast("Deleted playlist folder.".to_owned()));
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
                 }
             }
         }
@@ -291,11 +326,14 @@ async fn handle_folders_and_playlists(
             folder_id,
         } => {
             let unassign = folder_id.is_none();
-            match engine
-                .move_playlist_to_folder(&playlist_id, folder_id.as_deref())
-                .and_then(|()| engine.list_playlist_folders())
-            {
-                Ok(all) => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || {
+                eng.move_playlist_to_folder(&playlist_id, folder_id.as_deref())
+                    .and_then(|()| eng.list_playlist_folders())
+            })
+            .await;
+            match res {
+                Ok(Ok(all)) => {
                     let _ = tx.send(UiResponse::PlaylistFoldersLoaded(all));
                     let _ = tx.send(UiResponse::Toast(if unassign {
                         "Removed playlist from folder.".to_owned()
@@ -303,32 +341,48 @@ async fn handle_folders_and_playlists(
                         "Moved playlist into folder.".to_owned()
                     }));
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
                 }
             }
         }
-        UiRequest::ExportPlaylistFolders => match engine.export_playlist_folders_json() {
-            Ok(json) => {
-                let _ = tx.send(UiResponse::PlaylistFoldersExported(json));
+        UiRequest::ExportPlaylistFolders => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || eng.export_playlist_folders_json()).await;
+            match res {
+                Ok(Ok(json)) => {
+                    let _ = tx.send(UiResponse::PlaylistFoldersExported(json));
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
+                }
             }
-            Err(err) => {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
-            }
-        },
+        }
         UiRequest::ImportPlaylistFolders(json) => {
-            match engine
-                .import_playlist_folders_json(&json)
-                .and_then(|count| engine.list_playlist_folders().map(|all| (count, all)))
-            {
-                Ok((count, all)) => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || {
+                eng.import_playlist_folders_json(&json)
+                    .and_then(|count| eng.list_playlist_folders().map(|all| (count, all)))
+            })
+            .await;
+            match res {
+                Ok(Ok((count, all))) => {
                     let _ = tx.send(UiResponse::PlaylistFoldersLoaded(all));
                     let _ = tx.send(UiResponse::Toast(format!(
                         "Imported {count} playlist folder(s)."
                     )));
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
                 }
             }
         }
@@ -337,7 +391,6 @@ async fn handle_folders_and_playlists(
             description,
             public,
         } => {
-            let _guard = mutation_lock.lock().await;
             match engine
                 .create_playlist(&name, description.as_deref(), public)
                 .await
@@ -359,7 +412,6 @@ async fn handle_folders_and_playlists(
             description,
             public,
         } => {
-            let _guard = mutation_lock.lock().await;
             match engine
                 .update_playlist_details(&id, name.as_deref(), description.as_deref(), public)
                 .await
@@ -379,7 +431,6 @@ async fn handle_folders_and_playlists(
             playlist_id,
             track_uris,
         } => {
-            let _guard = mutation_lock.lock().await;
             let refs: Vec<&str> = track_uris.iter().map(String::as_str).collect();
             match engine.add_to_playlist(&playlist_id, &refs).await {
                 Ok(_) => {
@@ -402,7 +453,6 @@ async fn handle_folders_and_playlists(
             keep_other_copies,
             snapshot_id,
         } => {
-            let _guard = mutation_lock.lock().await;
             let result = engine
                 .remove_playlist_entries(
                     &playlist_id,
@@ -425,7 +475,6 @@ async fn handle_folders_and_playlists(
             range_length,
             snapshot_id,
         } => {
-            let _guard = mutation_lock.lock().await;
             let result = engine
                 .reorder_playlist_items(
                     &playlist_id,
@@ -485,64 +534,133 @@ async fn handle_saved_stats_and_smart(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
-        UiRequest::LoadListeningStats(range) => match engine.listening_stats(range) {
-            Ok(stats) => {
-                let _ = tx.send(UiResponse::ListeningStatsLoaded {
-                    range,
-                    stats: Box::new(stats),
-                });
-            }
-            Err(err) => {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
-            }
-        },
-        UiRequest::LoadSmartPlaylists => match engine.list_smart_playlists() {
-            Ok(list) => {
-                let _ = tx.send(UiResponse::SmartPlaylistsLoaded(list));
-            }
-            Err(err) => {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
-            }
-        },
-        UiRequest::SaveSmartPlaylist(spec) => match engine.save_smart_playlist(spec) {
-            Ok(saved) => {
-                if let Ok(all) = engine.list_smart_playlists() {
-                    let _ = tx.send(UiResponse::SmartPlaylistsLoaded(all));
+        UiRequest::LoadListeningStats(range) => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || eng.listening_stats(range)).await;
+            match res {
+                Ok(Ok(stats)) => {
+                    let _ = tx.send(UiResponse::ListeningStatsLoaded {
+                        range,
+                        stats: Box::new(stats),
+                    });
                 }
-                let _ = tx.send(UiResponse::Toast(format!(
-                    "Saved smart playlist \"{}\".",
-                    saved.name
-                )));
-            }
-            Err(err) => {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
-            }
-        },
-        UiRequest::DeleteSmartPlaylist(id) => match engine.delete_smart_playlist(&id) {
-            Ok(()) => {
-                if let Ok(all) = engine.list_smart_playlists() {
-                    let _ = tx.send(UiResponse::SmartPlaylistsLoaded(all));
+                Ok(Err(err)) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
                 }
-                let _ = tx.send(UiResponse::Toast("Deleted smart playlist.".to_owned()));
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
+                }
             }
-            Err(err) => {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
+        }
+        UiRequest::LoadSmartPlaylists => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || eng.list_smart_playlists()).await;
+            match res {
+                Ok(Ok(list)) => {
+                    let _ = tx.send(UiResponse::SmartPlaylistsLoaded(list));
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
+                }
             }
-        },
+        }
+        UiRequest::SaveSmartPlaylist(spec) => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || {
+                let saved = eng.save_smart_playlist(spec)?;
+                let all = eng.list_smart_playlists().unwrap_or_default();
+                Ok::<_, spite_core::AppError>((saved, all))
+            })
+            .await;
+            match res {
+                Ok(Ok((saved, all))) => {
+                    let _ = tx.send(UiResponse::SmartPlaylistsLoaded(all));
+                    let _ = tx.send(UiResponse::Toast(format!(
+                        "Saved smart playlist \"{}\".",
+                        saved.name
+                    )));
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
+                }
+            }
+        }
+        UiRequest::DeleteSmartPlaylist(id) => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || {
+                eng.delete_smart_playlist(&id)?;
+                Ok::<_, spite_core::AppError>(eng.list_smart_playlists().unwrap_or_default())
+            })
+            .await;
+            match res {
+                Ok(Ok(all)) => {
+                    let _ = tx.send(UiResponse::SmartPlaylistsLoaded(all));
+                    let _ = tx.send(UiResponse::Toast("Deleted smart playlist.".to_owned()));
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
+                }
+            }
+        }
         UiRequest::EvaluateSmartPlaylist {
             spec,
-            extra_candidates,
-        } => match engine.evaluate_smart_playlist_with_candidates(&spec, &extra_candidates) {
-            Ok(tracks) => {
-                let _ = tx.send(UiResponse::SmartPlaylistEvaluated {
-                    id: spec.id,
-                    tracks,
-                });
+            saved_tracks,
+            local_tracks,
+        } => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || {
+                let mut extra = Vec::with_capacity(saved_tracks.len() + local_tracks.len());
+                extra.extend(saved_tracks.iter().cloned());
+                extra.extend(local_tracks.iter().cloned());
+                let tracks = eng.evaluate_smart_playlist_with_candidates(&spec, &extra)?;
+                Ok::<_, spite_core::AppError>((spec.id, tracks))
+            })
+            .await;
+            match res {
+                Ok(Ok((id, tracks))) => {
+                    let _ = tx.send(UiResponse::SmartPlaylistEvaluated { id, tracks });
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
+                }
             }
-            Err(err) => {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
+        }
+        UiRequest::ExportStatsPng {
+            stats,
+            range,
+            accent,
+        } => {
+            let res = tokio::task::spawn_blocking(move || {
+                crate::views::stats::export_stats_png_card(&stats, range, accent)
+            })
+            .await;
+            match res {
+                Ok(Ok(path)) => {
+                    let _ = tx.send(UiResponse::Toast(format!(
+                        "Saved stats card to {}",
+                        path.display()
+                    )));
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(UiResponse::Error(format!("PNG export failed: {err}")));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("PNG export task failed: {err}")));
+                }
             }
-        },
+        }
         UiRequest::ExportPlaylistFile {
             load_from,
             name,
@@ -558,43 +676,49 @@ async fn handle_saved_stats_and_smart(
                     }
                 }
             }
-            let (ext, content) = match format.to_ascii_lowercase().as_str() {
-                "m3u8" | "m3u" => ("m3u8", spite_core::export_playlist_m3u8(&name, &tracks)),
-                "xspf" => ("xspf", spite_core::export_playlist_xspf(&name, &tracks)),
-                _ => ("csv", spite_core::export_playlist_csv(&tracks)),
-            };
-            let slug: String = name
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() {
-                        c.to_ascii_lowercase()
-                    } else {
-                        '-'
-                    }
-                })
-                .collect::<String>()
-                .trim_matches('-')
-                .to_owned();
-            let slug = if slug.is_empty() {
-                "playlist".to_owned()
-            } else {
-                slug
-            };
-            let dir = std::env::var_os("USERPROFILE")
-                .map(|p| std::path::PathBuf::from(p).join("Downloads"))
-                .unwrap_or_else(std::env::temp_dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let out_path = dir.join(format!("spitefy-{slug}.{ext}"));
-            match std::fs::write(&out_path, content) {
-                Ok(()) => {
+            let write_res = tokio::task::spawn_blocking(move || {
+                let (ext, content) = match format.to_ascii_lowercase().as_str() {
+                    "m3u8" | "m3u" => ("m3u8", spite_core::export_playlist_m3u8(&name, &tracks)),
+                    "xspf" => ("xspf", spite_core::export_playlist_xspf(&name, &tracks)),
+                    _ => ("csv", spite_core::export_playlist_csv(&tracks)),
+                };
+                let slug: String = name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect::<String>()
+                    .trim_matches('-')
+                    .to_owned();
+                let slug = if slug.is_empty() {
+                    "playlist".to_owned()
+                } else {
+                    slug
+                };
+                let dir = std::env::var_os("USERPROFILE")
+                    .map(|p| std::path::PathBuf::from(p).join("Downloads"))
+                    .unwrap_or_else(std::env::temp_dir);
+                let _ = std::fs::create_dir_all(&dir);
+                let out_path = dir.join(format!("spitefy-{slug}.{ext}"));
+                std::fs::write(&out_path, content).map(|()| (tracks.len(), out_path))
+            })
+            .await;
+            match write_res {
+                Ok(Ok((count, out_path))) => {
                     let _ = tx.send(UiResponse::Toast(format!(
-                        "Exported {} tracks to {}",
-                        tracks.len(),
+                        "Exported {count} tracks to {}",
                         out_path.display()
                     )));
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     let _ = tx.send(UiResponse::Error(format!("Export failed: {err}")));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Export task failed: {err}")));
                 }
             }
         }

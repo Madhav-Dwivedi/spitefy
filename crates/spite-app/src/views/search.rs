@@ -550,6 +550,7 @@ fn draw_genre_browse_cards(
                         state.set_toast("Sign in with Spotify to open Genre Mixes.");
                     } else if !state.made_for_you_loading {
                         state.made_for_you_loading = true;
+                        state.pending_genre_mix_slug = Some(card.slug.to_owned());
                         state.set_toast(format!("Loading {} mix…", card.title));
                         reqs.push(UiRequest::LoadGenreMix {
                             slug: card.slug.to_owned(),

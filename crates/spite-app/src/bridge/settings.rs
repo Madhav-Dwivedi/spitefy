@@ -166,7 +166,6 @@ async fn handle_discovery_and_history(
             }
         }
         UiRequest::SaveLastFmApiKey(key) => {
-            let _guard = mutation_lock.lock().await;
             let cleared = key.trim().is_empty();
             match engine.save_lastfm_api_key(&key).await {
                 Ok(()) => {
@@ -540,18 +539,81 @@ async fn handle_integrations_and_updates(
         }
         UiRequest::SetStartupMode(mode) => {
             let mode_clone = mode.clone();
-            match crate::win_startup::apply_startup_mode(&mode_clone) {
-                Ok(()) => {
+            let res = tokio::task::spawn_blocking(move || {
+                crate::win_startup::apply_startup_mode(&mode_clone)
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {
                     save_setting(engine, mutation_lock, tx, |s| s.startup_mode = mode).await;
                     let _ = tx.send(UiResponse::Toast(
                         "Windows startup preference updated.".to_owned(),
                     ));
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     let _ = tx.send(UiResponse::StateChanged(Box::new(engine.state())));
                     let _ = tx.send(UiResponse::Error(err));
                 }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::StateChanged(Box::new(engine.state())));
+                    let _ = tx.send(UiResponse::Error(format!(
+                        "Startup preference task failed: {err}"
+                    )));
+                }
             }
+        }
+        UiRequest::SaveCustomTheme {
+            dir,
+            filename,
+            contents,
+            apply_live,
+        } => {
+            let res = tokio::task::spawn_blocking(move || {
+                std::fs::create_dir_all(&dir)?;
+                let target = dir.join(&filename);
+                std::fs::write(&target, contents)?;
+                Ok::<_, std::io::Error>(target)
+            })
+            .await;
+            match res {
+                Ok(Ok(target)) => {
+                    if apply_live {
+                        save_setting(engine, mutation_lock, tx, |s| {
+                            s.accent_source = "file".to_owned();
+                        })
+                        .await;
+                        let _ = tx.send(UiResponse::Toast(
+                            "Applied live palette to theme.conf.".to_owned(),
+                        ));
+                    } else {
+                        let _ = tx.send(UiResponse::Toast(format!(
+                            "Saved custom theme to {}",
+                            target.display()
+                        )));
+                    }
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(UiResponse::Error(format!(
+                        "Failed to write theme file: {err}"
+                    )));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Theme save task failed: {err}")));
+                }
+            }
+        }
+        UiRequest::ResetCustomTheme { dir } => {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_file(dir.join("theme.conf"));
+            })
+            .await;
+            save_setting(engine, mutation_lock, tx, |s| {
+                s.accent_source = "theme".to_owned();
+            })
+            .await;
+            let _ = tx.send(UiResponse::Toast(
+                "Cleared custom theme.conf overrides.".to_owned(),
+            ));
         }
         UiRequest::SetProxyConfig { mode, url } => {
             let _guard = mutation_lock.lock().await;

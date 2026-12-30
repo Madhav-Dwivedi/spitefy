@@ -53,26 +53,25 @@ pub fn extract_spotify_uri_arg() -> Option<String> {
 
 #[cfg(windows)]
 mod imp {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
     use std::thread::JoinHandle;
 
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError,
+        HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
-        PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+        FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile,
+        WriteFile,
     };
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-        WaitNamedPipeW,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT, WaitNamedPipeW,
     };
-    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects,
+    };
     use windows::core::PCWSTR;
 
     use super::{
@@ -80,8 +79,27 @@ mod imp {
         parse_instance_message,
     };
 
-    const MUTEX_NAME: &str = "Local\\spitefy_v2_single_instance_mutex";
-    const PIPE_NAME: &str = "\\\\.\\pipe\\spitefy_v2_ipc";
+    fn scoped_suffix() -> String {
+        let mut key = String::new();
+        for var in ["SESSIONNAME", "USERDOMAIN", "USERNAME"] {
+            key.push_str(&std::env::var(var).unwrap_or_default());
+            key.push('|');
+        }
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in key.to_ascii_lowercase().bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{hash:016x}")
+    }
+
+    fn mutex_name() -> String {
+        format!("Local\\spitefy_v2_single_instance_{}", scoped_suffix())
+    }
+
+    fn pipe_name() -> String {
+        format!(r"\\.\pipe\spitefy_v2_ipc_{}", scoped_suffix())
+    }
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -89,7 +107,7 @@ mod imp {
 
     pub struct InstanceGuard {
         mutex: HANDLE,
-        stop: Arc<AtomicBool>,
+        stop_event: HANDLE,
         server: Option<JoinHandle<()>>,
     }
 
@@ -98,11 +116,18 @@ mod imp {
 
     impl Drop for InstanceGuard {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            // Poke the blocking ConnectNamedPipe server once so the thread exits promptly.
-            let _ = send_pipe_message("NOOP");
+            if !self.stop_event.is_invalid() {
+                unsafe {
+                    let _ = SetEvent(self.stop_event);
+                }
+            }
             if let Some(handle) = self.server.take() {
                 let _ = handle.join();
+            }
+            if !self.stop_event.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.stop_event);
+                }
             }
             if !self.mutex.is_invalid() {
                 unsafe {
@@ -112,12 +137,16 @@ mod imp {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct SendHandle(HANDLE);
+    unsafe impl Send for SendHandle {}
+
     pub fn acquire_or_forward() -> AcquireResult {
         if is_qa_env() {
             return AcquireResult::Bypassed;
         }
 
-        let wide_mutex = to_wide(MUTEX_NAME);
+        let wide_mutex = to_wide(&mutex_name());
         let handle = match unsafe { CreateMutexW(None, false, PCWSTR(wide_mutex.as_ptr())) } {
             Ok(h) => h,
             Err(err) => {
@@ -146,22 +175,34 @@ mod imp {
             return AcquireResult::Bypassed;
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_srv = Arc::clone(&stop);
+        let Ok(stop_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+            log::warn!("CreateEventW failed; continuing without single-instance IPC server");
+            return AcquireResult::Primary(InstanceGuard {
+                mutex: handle,
+                stop_event: HANDLE::default(),
+                server: None,
+            });
+        };
+
+        let stop_copy = SendHandle(stop_event);
+        let name = pipe_name();
         let server = std::thread::Builder::new()
             .name("spitefy-ipc-pipe".to_owned())
-            .spawn(move || run_pipe_server(stop_srv))
+            .spawn(move || {
+                let stop_ev = stop_copy;
+                run_pipe_server(name, stop_ev.0);
+            })
             .ok();
 
         AcquireResult::Primary(InstanceGuard {
             mutex: handle,
-            stop,
+            stop_event,
             server,
         })
     }
 
     fn send_pipe_message(msg: &str) -> bool {
-        let wide_pipe = to_wide(PIPE_NAME);
+        let wide_pipe = to_wide(&pipe_name());
         let _ = unsafe { WaitNamedPipeW(PCWSTR(wide_pipe.as_ptr()), 1200) };
         let Ok(pipe) = (unsafe {
             CreateFileW(
@@ -185,48 +226,100 @@ mod imp {
         ok && written > 0
     }
 
-    fn run_pipe_server(stop: Arc<AtomicBool>) {
-        let wide_pipe = to_wide(PIPE_NAME);
-        while !stop.load(Ordering::SeqCst) {
-            let pipe = unsafe {
-                CreateNamedPipeW(
-                    PCWSTR(wide_pipe.as_ptr()),
-                    PIPE_ACCESS_INBOUND,
-                    PIPE_TYPE_MESSAGE
-                        | PIPE_READMODE_MESSAGE
-                        | PIPE_WAIT
-                        | PIPE_REJECT_REMOTE_CLIENTS,
-                    PIPE_UNLIMITED_INSTANCES,
-                    0,
-                    2048,
-                    0,
-                    None,
-                )
-            };
-            if pipe == INVALID_HANDLE_VALUE || pipe.is_invalid() {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                continue;
+    fn run_pipe_server(name: String, stop_event: HANDLE) {
+        let wide_pipe = to_wide(&name);
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide_pipe.as_ptr()),
+                PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_MESSAGE
+                    | PIPE_READMODE_MESSAGE
+                    | PIPE_WAIT
+                    | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                0,
+                2048,
+                0,
+                None,
+            )
+        };
+        if pipe == INVALID_HANDLE_VALUE || pipe.is_invalid() {
+            log::warn!("CreateNamedPipeW failed; disabling single-instance IPC pipe");
+            return;
+        }
+        let Ok(io_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+            unsafe {
+                let _ = CloseHandle(pipe);
             }
+            return;
+        };
 
-            let connected = match unsafe { ConnectNamedPipe(pipe, None) } {
+        loop {
+            unsafe {
+                let _ = ResetEvent(io_event);
+            }
+            let mut ov = OVERLAPPED {
+                hEvent: io_event,
+                ..Default::default()
+            };
+            let connected = match unsafe { ConnectNamedPipe(pipe, Some(&mut ov)) } {
                 Ok(()) => true,
-                Err(err) => err.code() == ERROR_PIPE_CONNECTED.into(),
-            };
-
-            if stop.load(Ordering::SeqCst) {
-                unsafe {
-                    let _ = DisconnectNamedPipe(pipe);
-                    let _ = CloseHandle(pipe);
+                Err(err) => {
+                    let code = err.code();
+                    if code == ERROR_PIPE_CONNECTED.into() {
+                        true
+                    } else if code == ERROR_IO_PENDING.into() {
+                        let handles = [stop_event, io_event];
+                        let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                        if wait == WAIT_OBJECT_0 {
+                            unsafe {
+                                let _ = CancelIoEx(pipe, Some(&ov));
+                            }
+                            break;
+                        }
+                        let mut transferred = 0u32;
+                        wait.0 == WAIT_OBJECT_0.0 + 1
+                            && unsafe { GetOverlappedResult(pipe, &ov, &mut transferred, false) }
+                                .is_ok()
+                    } else {
+                        false
+                    }
                 }
-                break;
-            }
+            };
 
             if connected {
+                unsafe {
+                    let _ = ResetEvent(io_event);
+                }
+                let mut read_ov = OVERLAPPED {
+                    hEvent: io_event,
+                    ..Default::default()
+                };
                 let mut buf = [0u8; 2048];
                 let mut read = 0u32;
-                if unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut read), None) }.is_ok()
-                    && read > 0
-                {
+                let ok = match unsafe {
+                    ReadFile(pipe, Some(&mut buf), Some(&mut read), Some(&mut read_ov))
+                } {
+                    Ok(()) => true,
+                    Err(err) if err.code() == ERROR_IO_PENDING.into() => {
+                        let handles = [stop_event, io_event];
+                        let wait = unsafe { WaitForMultipleObjects(&handles, false, 1500) };
+                        if wait == WAIT_OBJECT_0 {
+                            unsafe {
+                                let _ = CancelIoEx(pipe, Some(&read_ov));
+                            }
+                            unsafe {
+                                let _ = DisconnectNamedPipe(pipe);
+                            }
+                            break;
+                        }
+                        wait.0 == WAIT_OBJECT_0.0 + 1
+                            && unsafe { GetOverlappedResult(pipe, &read_ov, &mut read, false) }
+                                .is_ok()
+                    }
+                    Err(_) => false,
+                };
+                if ok && read > 0 {
                     let raw = String::from_utf8_lossy(&buf[..read as usize]);
                     if let Some(parsed) = parse_instance_message(&raw) {
                         INCOMING.lock().push(parsed);
@@ -239,8 +332,12 @@ mod imp {
 
             unsafe {
                 let _ = DisconnectNamedPipe(pipe);
-                let _ = CloseHandle(pipe);
             }
+        }
+
+        unsafe {
+            let _ = CloseHandle(io_event);
+            let _ = CloseHandle(pipe);
         }
     }
 }

@@ -32,6 +32,8 @@ pub struct CoverCache {
     static_tx: Sender<(String, Result<egui::ColorImage, ()>)>,
     static_rx: Receiver<(String, Result<egui::ColorImage, ()>)>,
     pending: HashSet<String>,
+    pending_queue: Vec<String>,
+    in_flight: usize,
     pending_static: HashSet<String>,
     failed: HashMap<String, Instant>,
     textures: HashMap<String, egui::TextureHandle>,
@@ -50,7 +52,7 @@ impl CoverCache {
     pub fn new_with_proxy(rt: Handle, proxy_mode: &str, proxy_url: &str) -> Self {
         let (tx, rx) = mpsc::channel();
         let (static_tx, static_rx) = mpsc::channel();
-        let http = spite_api::apply_proxy(
+        let http = spite_api::build_http_client(
             reqwest::Client::builder()
                 .user_agent("spitefy/0.2.0")
                 .connect_timeout(Duration::from_secs(8))
@@ -58,8 +60,17 @@ impl CoverCache {
             proxy_mode,
             proxy_url,
         )
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .unwrap_or_else(|err| {
+            log::warn!("CoverCache HTTP proxy configuration failed ({err}); failing closed");
+            reqwest::Client::builder()
+                .no_proxy()
+                .proxy(
+                    reqwest::Proxy::all("http://127.0.0.1:0")
+                        .expect("static loopback fail-closed proxy"),
+                )
+                .build()
+                .expect("fail-closed reqwest client")
+        });
         Self {
             http,
             rt,
@@ -69,6 +80,8 @@ impl CoverCache {
             static_tx,
             static_rx,
             pending: HashSet::new(),
+            pending_queue: Vec::new(),
+            in_flight: 0,
             pending_static: HashSet::new(),
             failed: HashMap::new(),
             textures: HashMap::new(),
@@ -81,9 +94,11 @@ impl CoverCache {
 
     pub fn clear(&mut self) {
         self.textures.clear();
+        self.static_textures.clear();
         self.processed.clear();
         self.last_used.clear();
         self.failed.clear();
+        self.pending_queue.clear();
     }
 
     fn touch_lru(&mut self, key: &str) {
@@ -102,6 +117,7 @@ impl CoverCache {
             && let Ok((url, result)) = self.rx.try_recv()
         {
             self.pending.remove(&url);
+            self.in_flight = self.in_flight.saturating_sub(1);
             match result {
                 Ok(decoded) => {
                     uploaded += 1;
@@ -153,6 +169,7 @@ impl CoverCache {
                 }
             }
         }
+        self.pump_pending(ctx);
         if uploaded >= MAX_UPLOADS_PER_FRAME {
             ctx.request_repaint();
         }
@@ -232,28 +249,64 @@ impl CoverCache {
     }
 
     fn enqueue_fetch(&mut self, ctx: &egui::Context, trimmed: &str) {
-        if self.pending.contains(trimmed) || self.pending.len() >= MAX_PENDING_FETCHES {
+        if self.pending.contains(trimmed) {
+            // Boost priority to most-recent (LIFO) so visible covers load first after scrolling.
+            if let Some(pos) = self.pending_queue.iter().position(|k| k == trimmed) {
+                let item = self.pending_queue.remove(pos);
+                self.pending_queue.push(item);
+            }
             return;
+        }
+        // Evict oldest queued (unstarted) entry when at capacity so newly visible art wins.
+        while self.pending_queue.len() >= MAX_PENDING_FETCHES {
+            let evicted = self.pending_queue.remove(0);
+            self.pending.remove(&evicted);
         }
         let key = trimmed.to_owned();
         self.pending.insert(key.clone());
-        let http = self.http.clone();
-        let sem = Arc::clone(&self.sem);
-        let tx = self.tx.clone();
-        let ctx_clone = ctx.clone();
+        self.pending_queue.push(key);
+        self.pump_pending(ctx);
+    }
 
-        self.rt.spawn(async move {
-            let _permit = sem.acquire_owned().await;
-            let decoded = fetch_and_decode(&http, &key).await;
-            let _ = tx.send((key, decoded));
-            ctx_clone.request_repaint();
-        });
+    fn pump_pending(&mut self, ctx: &egui::Context) {
+        while self.in_flight < MAX_CONCURRENT_FETCHES
+            && let Some(key) = self.pending_queue.pop()
+        {
+            self.in_flight += 1;
+            let http = self.http.clone();
+            let sem = Arc::clone(&self.sem);
+            let tx = self.tx.clone();
+            let ctx_clone = ctx.clone();
+
+            self.rt.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let decoded = fetch_and_decode(&http, &key).await;
+                let _ = tx.send((key, decoded));
+                ctx_clone.request_repaint();
+            });
+        }
     }
 }
 
+fn is_safe_local_art_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Reject UNC network paths and extended-length device paths.
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return false;
+    }
+    let p = std::path::Path::new(trimmed);
+    p.is_absolute() && p.components().all(|c| !matches!(c, std::path::Component::ParentDir))
+}
+
 async fn read_capped_local_file(path: &str) -> Result<Vec<u8>, ()> {
+    if !is_safe_local_art_path(path) {
+        return Err(());
+    }
     let meta = tokio::fs::metadata(path).await.map_err(|_| ())?;
-    if meta.len() as usize > MAX_IMAGE_BYTES {
+    if !meta.is_file() || meta.len() as usize > MAX_IMAGE_BYTES {
         return Err(());
     }
     let bytes = tokio::fs::read(path).await.map_err(|_| ())?;
@@ -266,9 +319,7 @@ async fn read_capped_local_file(path: &str) -> Result<Vec<u8>, ()> {
 async fn fetch_and_decode(http: &reqwest::Client, url: &str) -> Result<DecodedCover, ()> {
     let bytes = if let Some(local_path) = url.strip_prefix("local_art:") {
         read_capped_local_file(local_path).await?
-    } else if !url.starts_with("http://") && !url.starts_with("https://") {
-        read_capped_local_file(url).await?
-    } else {
+    } else if url.starts_with("http://") || url.starts_with("https://") {
         let mut resp = http.get(url).send().await.map_err(|_| ())?;
         if !resp.status().is_success() {
             return Err(());
@@ -287,6 +338,9 @@ async fn fetch_and_decode(http: &reqwest::Client, url: &str) -> Result<DecodedCo
             buf.extend_from_slice(&chunk);
         }
         buf
+    } else {
+        // Refuse arbitrary non-HTTP filesystem paths without the explicit `local_art:` prefix.
+        return Err(());
     };
     tokio::task::spawn_blocking(move || decode_cover(&bytes))
         .await

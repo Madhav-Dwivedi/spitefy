@@ -7,6 +7,7 @@ mod settings;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 
 use spite_core::{AppEngine, AppState};
@@ -25,8 +26,9 @@ pub struct Bridge {
     #[allow(dead_code)]
     data_dir: PathBuf,
     themes_dir: PathBuf,
-    req_tx: UnboundedSender<UiRequest>,
+    req_tx: UnboundedSender<(UiRequest, u64)>,
     res_rx: Receiver<UiResponse>,
+    detail_seq: Arc<AtomicU64>,
 }
 
 impl Bridge {
@@ -53,8 +55,9 @@ impl Bridge {
             });
         }
 
-        let (req_tx, mut req_rx) = tokio_mpsc::unbounded_channel::<UiRequest>();
+        let (req_tx, mut req_rx) = tokio_mpsc::unbounded_channel::<(UiRequest, u64)>();
         let (res_tx, res_rx) = mpsc::channel::<UiResponse>();
+        let detail_seq = Arc::new(AtomicU64::new(0));
 
         // Watch reactive state snapshots
         {
@@ -104,7 +107,10 @@ impl Bridge {
             let res_tx = res_tx.clone();
             let ctx = ctx.clone();
             rt.spawn(async move {
-                let cached = engine.load_cached_local_files();
+                let eng = Arc::clone(&engine);
+                let cached = tokio::task::spawn_blocking(move || eng.load_cached_local_files())
+                    .await
+                    .unwrap_or_default();
                 if !cached.is_empty() {
                     let _ = res_tx.send(UiResponse::LocalFilesLoaded(cached));
                     ctx.request_repaint();
@@ -141,13 +147,14 @@ impl Bridge {
             };
             let playlist_tx = worker(Arc::new(TokioMutex::new(())));
             let setup_tx = worker(Arc::clone(&lock));
-            let liked_tx = worker(Arc::new(TokioMutex::new(())));
+            let library_read_tx = worker(Arc::new(TokioMutex::new(())));
+            let save_tx = worker(Arc::new(TokioMutex::new(())));
             let playback_tx = worker(Arc::clone(&lock));
             let engine = Arc::clone(&engine);
             let res_tx = res_tx.clone();
             let handle = rt.handle().clone();
             rt.spawn(async move {
-                while let Some(req) = req_rx.recv().await {
+                while let Some((req, detail_gen)) = req_rx.recv().await {
                     if matches!(
                         &req,
                         UiRequest::StartAuth(_)
@@ -160,28 +167,34 @@ impl Bridge {
                             | UiRequest::RestartSoloist
                             | UiRequest::ResetSoloistSession
                     ) {
-                        let _ = setup_tx.send(req);
+                        let _ = setup_tx.send((req, detail_gen));
                     } else if matches!(
                         &req,
-                        UiRequest::LoadLibrary
-                            | UiRequest::LoadSavedTracksMore { .. }
-                            | UiRequest::ToggleSaveTrack(_)
+                        UiRequest::LoadLibrary | UiRequest::LoadSavedTracksMore { .. }
                     ) {
-                        let _ = liked_tx.send(req);
+                        let _ = library_read_tx.send((req, detail_gen));
+                    } else if matches!(
+                        &req,
+                        UiRequest::ToggleSaveTrack(_)
+                            | UiRequest::ToggleSaveAlbum(_)
+                            | UiRequest::ToggleFollowArtist(_)
+                            | UiRequest::ToggleFollowPlaylist(_)
+                    ) {
+                        let _ = save_tx.send((req, detail_gen));
                     } else if is_serialized_playlist_mutation(&req)
                         || matches!(
                             &req,
                             UiRequest::LoadPlaylist(_) | UiRequest::LoadPlaylistMore { .. }
                         )
                     {
-                        let _ = playlist_tx.send(req);
+                        let _ = playlist_tx.send((req, detail_gen));
                     } else if is_serialized_playback(&req) {
-                        let _ = playback_tx.send(req);
+                        let _ = playback_tx.send((req, detail_gen));
                     } else {
                         let (engine, lock) = (Arc::clone(&engine), Arc::clone(&lock));
                         let (tx, ctx) = (res_tx.clone(), ctx.clone());
                         handle.spawn(async move {
-                            handle_request(&engine, &lock, req, &tx).await;
+                            handle_request(&engine, &lock, req, detail_gen, &tx).await;
                             ctx.request_repaint();
                         });
                     }
@@ -196,6 +209,7 @@ impl Bridge {
             themes_dir,
             req_tx,
             res_rx,
+            detail_seq,
         })
     }
 
@@ -216,8 +230,20 @@ impl Bridge {
         self.engine.state()
     }
 
+    pub fn current_detail_gen(&self) -> u64 {
+        self.detail_seq.load(Ordering::Acquire)
+    }
+
     pub fn send(&self, req: UiRequest) {
-        let _ = self.req_tx.send(req);
+        let detail_gen = if matches!(
+            &req,
+            UiRequest::LoadPlaylist(_) | UiRequest::LoadAlbum(_) | UiRequest::LoadArtist(_)
+        ) {
+            self.detail_seq.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            0
+        };
+        let _ = self.req_tx.send((req, detail_gen));
     }
 
     pub fn try_recv(&self) -> Option<UiResponse> {
@@ -285,21 +311,21 @@ fn is_superseded_by(req: &UiRequest, next: Option<&UiRequest>) -> bool {
 async fn run_in_order(
     engine: Arc<AppEngine>,
     lock: Arc<TokioMutex<()>>,
-    mut requests: tokio_mpsc::UnboundedReceiver<UiRequest>,
+    mut requests: tokio_mpsc::UnboundedReceiver<(UiRequest, u64)>,
     tx: mpsc::Sender<UiResponse>,
     ctx: egui::Context,
 ) {
     let mut waiting = VecDeque::new();
     while let Some(first) = requests.recv().await {
         waiting.push_back(first);
-        while let Some(req) = waiting.pop_front() {
+        while let Some((req, detail_gen)) = waiting.pop_front() {
             while let Ok(more) = requests.try_recv() {
                 waiting.push_back(more);
             }
-            if is_superseded_by(&req, waiting.front()) {
+            if is_superseded_by(&req, waiting.front().map(|(r, _)| r)) {
                 continue;
             }
-            handle_request(&engine, &lock, req, &tx).await;
+            handle_request(&engine, &lock, req, detail_gen, &tx).await;
             ctx.request_repaint();
         }
     }
@@ -386,7 +412,9 @@ fn classify_request(req: &UiRequest) -> RequestDomain {
         | UiRequest::SetProxyConfig { .. }
         | UiRequest::LoadStorageUsage
         | UiRequest::ClearCoverCache
-        | UiRequest::ClearSoloistCache => RequestDomain::Settings,
+        | UiRequest::ClearSoloistCache
+        | UiRequest::SaveCustomTheme { .. }
+        | UiRequest::ResetCustomTheme { .. } => RequestDomain::Settings,
 
         UiRequest::Play
         | UiRequest::PlayUri(_)
@@ -476,7 +504,8 @@ fn classify_request(req: &UiRequest) -> RequestDomain {
         | UiRequest::SaveSmartPlaylist(_)
         | UiRequest::DeleteSmartPlaylist(_)
         | UiRequest::EvaluateSmartPlaylist { .. }
-        | UiRequest::ExportPlaylistFile { .. } => RequestDomain::Library,
+        | UiRequest::ExportPlaylistFile { .. }
+        | UiRequest::ExportStatsPng { .. } => RequestDomain::Library,
     }
 }
 
@@ -484,13 +513,14 @@ async fn handle_request(
     engine: &Arc<AppEngine>,
     mutation_lock: &TokioMutex<()>,
     req: UiRequest,
+    detail_gen: u64,
     tx: &mpsc::Sender<UiResponse>,
 ) {
     let unhandled = match classify_request(&req) {
         RequestDomain::Settings => settings::handle(engine, mutation_lock, req, tx).await,
         RequestDomain::Playback => playback::handle(engine, req, tx).await,
         RequestDomain::Discovery => discovery::handle(engine, req, tx).await,
-        RequestDomain::Library => library::handle(engine, mutation_lock, req, tx).await,
+        RequestDomain::Library => library::handle(engine, req, detail_gen, tx).await,
     };
     if unhandled.is_some() {
         log::warn!("UiRequest routed to mismatched bridge handler");

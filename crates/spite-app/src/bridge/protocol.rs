@@ -1,3 +1,6 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use spite_api::{
     Album, ConnectDevice, ConnectQueue, Paging, PlayOffset, Playlist, PlaylistTrackItem,
     SearchType, TimeRange,
@@ -303,7 +306,22 @@ pub enum UiRequest {
     DeleteSmartPlaylist(String),
     EvaluateSmartPlaylist {
         spec: SmartPlaylistSpec,
-        extra_candidates: Vec<TrackRef>,
+        saved_tracks: Arc<Vec<TrackRef>>,
+        local_tracks: Arc<Vec<TrackRef>>,
+    },
+    ExportStatsPng {
+        stats: Box<ListeningStats>,
+        range: StatsRange,
+        accent: [u8; 3],
+    },
+    SaveCustomTheme {
+        dir: PathBuf,
+        filename: String,
+        contents: String,
+        apply_live: bool,
+    },
+    ResetCustomTheme {
+        dir: PathBuf,
     },
     ExportPlaylistFile {
         /// Playlist to load completely first; `tracks` is only what is on screen.
@@ -332,7 +350,10 @@ pub enum UiResponse {
     },
     HomeMixLoaded(Option<HomeDiscoveryMix>),
     MadeForYouLoaded(Vec<PersonalMix>),
-    GenreMixLoaded(PersonalMix),
+    GenreMixLoaded {
+        slug: String,
+        mix: PersonalMix,
+    },
     PlaylistFoldersLoaded(Vec<PlaylistFolder>),
     PlaylistFoldersExported(String),
     DiscoverLoaded(DiscoverFeed),
@@ -340,7 +361,10 @@ pub enum UiResponse {
         generation: u64,
         mix: RadioMixResult,
     },
-    ListenBrainzPlaylistLoaded(ResolvedLbPlaylist),
+    ListenBrainzPlaylistLoaded {
+        identifier: String,
+        resolved: ResolvedLbPlaylist,
+    },
     BlocklistLoaded(Vec<BlocklistEntry>),
     SearchLoaded {
         query: String,
@@ -353,6 +377,7 @@ pub enum UiResponse {
     },
     LibraryLoaded(LibraryOverview),
     PlaylistLoaded {
+        detail_gen: u64,
         playlist: Box<Playlist>,
         following: bool,
     },
@@ -371,10 +396,14 @@ pub enum UiResponse {
         next_after: Option<String>,
     },
     AlbumLoaded {
+        detail_gen: u64,
         album: Box<Album>,
         saved: bool,
     },
-    ArtistLoaded(Box<ArtistDetail>),
+    ArtistLoaded {
+        detail_gen: u64,
+        detail: Box<ArtistDetail>,
+    },
     QueueLoaded(Box<ConnectQueue>),
     HistoryLoaded(Vec<HistoryEntry>),
     DevicesLoaded(Vec<ConnectDevice>),

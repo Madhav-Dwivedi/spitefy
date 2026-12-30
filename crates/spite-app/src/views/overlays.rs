@@ -808,6 +808,7 @@ fn execute_palette_action(
         PaletteAction::LoadGenreMix(slug, title) => {
             state.now_playing_open = false;
             state.made_for_you_loading = true;
+            state.pending_genre_mix_slug = Some(slug.clone());
             state.set_toast(format!("Loading {title} mix…"));
             reqs.push(UiRequest::LoadGenreMix {
                 slug,

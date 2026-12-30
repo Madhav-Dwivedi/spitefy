@@ -778,11 +778,10 @@ fn draw_smart_playlists_section(
                 } else {
                     state.active_smart_playlist_id = Some(spec.id.clone());
                     state.active_smart_tracks.clear();
-                    let mut extra = state.saved_tracks.to_vec();
-                    extra.extend(state.local_tracks.iter().cloned());
                     reqs.push(UiRequest::EvaluateSmartPlaylist {
                         spec: spec.clone(),
-                        extra_candidates: extra,
+                        saved_tracks: Arc::clone(&state.saved_tracks),
+                        local_tracks: Arc::clone(&state.local_tracks),
                     });
                 }
             }

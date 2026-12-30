@@ -48,7 +48,7 @@ pub(super) async fn handle(
         } => match engine.load_genre_mix(&slug, force_refresh).await {
             Ok(mix) => {
                 check_saved_batch(engine, &mix.tracks, tx).await;
-                let _ = tx.send(UiResponse::GenreMixLoaded(mix));
+                let _ = tx.send(UiResponse::GenreMixLoaded { slug, mix });
             }
             Err(err) => {
                 let _ = tx.send(UiResponse::Error(err.to_string()));
@@ -111,8 +111,9 @@ pub(super) async fn handle(
             }
         },
         UiRequest::LoadListenBrainzPlaylist(pl) => {
+            let identifier = pl.identifier.clone();
             match engine
-                .load_listenbrainz_playlist_tracks(&pl.identifier, 20)
+                .load_listenbrainz_playlist_tracks(&identifier, 20)
                 .await
             {
                 Ok(resolved) => {
@@ -122,71 +123,111 @@ pub(super) async fn handle(
                         .map(TrackRef::from_api_track)
                         .collect();
                     check_saved_batch(engine, &refs, tx).await;
-                    let _ = tx.send(UiResponse::ListenBrainzPlaylistLoaded(resolved));
+                    let _ = tx.send(UiResponse::ListenBrainzPlaylistLoaded {
+                        identifier,
+                        resolved,
+                    });
                 }
                 Err(err) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
                 }
             }
         }
-        UiRequest::LoadBlocklist => match engine.list_blocklist() {
-            Ok(entries) => {
-                let _ = tx.send(UiResponse::BlocklistLoaded(entries));
-            }
-            Err(err) => {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
-            }
-        },
-        UiRequest::BlockTrack { uri_or_id, name } => {
-            match engine
-                .block_track(&uri_or_id, &name)
-                .and_then(|()| engine.list_blocklist())
-            {
-                Ok(entries) => {
+        UiRequest::LoadBlocklist => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || eng.list_blocklist()).await;
+            match res {
+                Ok(Ok(entries)) => {
                     let _ = tx.send(UiResponse::BlocklistLoaded(entries));
-                    let _ = tx.send(UiResponse::Toast(format!("Won't recommend \"{name}\".")));
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
                 }
                 Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
+                }
+            }
+        }
+        UiRequest::BlockTrack { uri_or_id, name } => {
+            let eng = Arc::clone(engine);
+            let name_for_toast = name.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                eng.block_track(&uri_or_id, &name)
+                    .and_then(|()| eng.list_blocklist())
+            })
+            .await;
+            match res {
+                Ok(Ok(entries)) => {
+                    let _ = tx.send(UiResponse::BlocklistLoaded(entries));
+                    let _ = tx.send(UiResponse::Toast(format!(
+                        "Won't recommend \"{name_for_toast}\"."
+                    )));
+                }
+                Ok(Err(err)) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
                 }
             }
         }
         UiRequest::BlockArtist(name) => {
-            match engine
-                .block_artist(&name)
-                .and_then(|()| engine.list_blocklist())
-            {
-                Ok(entries) => {
+            let eng = Arc::clone(engine);
+            let name_for_toast = name.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                eng.block_artist(&name).and_then(|()| eng.list_blocklist())
+            })
+            .await;
+            match res {
+                Ok(Ok(entries)) => {
                     let _ = tx.send(UiResponse::BlocklistLoaded(entries));
-                    let _ = tx.send(UiResponse::Toast(format!("Won't recommend {name}.")));
+                    let _ = tx.send(UiResponse::Toast(format!(
+                        "Won't recommend {name_for_toast}."
+                    )));
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
                 }
                 Err(err) => {
-                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
                 }
             }
         }
         UiRequest::UnblockEntry { kind, target_key } => {
-            match engine
-                .unblock_entry(&kind, &target_key)
-                .and_then(|()| engine.list_blocklist())
-            {
-                Ok(entries) => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || {
+                eng.unblock_entry(&kind, &target_key)
+                    .and_then(|()| eng.list_blocklist())
+            })
+            .await;
+            match res {
+                Ok(Ok(entries)) => {
                     let _ = tx.send(UiResponse::BlocklistLoaded(entries));
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
                 }
             }
         }
-        UiRequest::ClearBlocklist => match engine.clear_blocklist() {
-            Ok(()) => {
-                let _ = tx.send(UiResponse::BlocklistLoaded(Vec::new()));
-                let _ = tx.send(UiResponse::Toast("Cleared discovery blocklist.".to_owned()));
+        UiRequest::ClearBlocklist => {
+            let eng = Arc::clone(engine);
+            let res = tokio::task::spawn_blocking(move || eng.clear_blocklist()).await;
+            match res {
+                Ok(Ok(())) => {
+                    let _ = tx.send(UiResponse::BlocklistLoaded(Vec::new()));
+                    let _ = tx.send(UiResponse::Toast("Cleared discovery blocklist.".to_owned()));
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(UiResponse::Error(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiResponse::Error(format!("Task failed: {err}")));
+                }
             }
-            Err(err) => {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
-            }
-        },
+        }
         UiRequest::OpenExternalUrl(url) => {
             let trimmed = url.trim();
             let has_bad_chars = trimmed.chars().any(|c| c.is_control() || c.is_whitespace());

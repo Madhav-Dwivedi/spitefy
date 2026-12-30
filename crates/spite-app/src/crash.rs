@@ -113,17 +113,46 @@ fn redact_secrets(raw: &str) -> String {
             out.push_str(token);
         }
     }
-    // Scrub "Bearer <token>"
+    // Scrub "Bearer <token>" and "Token <token>" using a forward cursor so multiple headers
+    // and consecutive whitespace are always redacted.
     let mut cleaned = out;
-    while let Some(idx) = cleaned.to_ascii_lowercase().find("bearer ") {
-        let start = idx + 7;
-        let end = cleaned[start..]
-            .find(char::is_whitespace)
-            .map_or(cleaned.len(), |off| start + off);
-        if &cleaned[start..end] == "[REDACTED]" {
-            break;
+    for scheme in ["bearer", "token"] {
+        let scheme_len = scheme.len();
+        let mut cursor = 0usize;
+        while cursor < cleaned.len() {
+            let lower_tail = cleaned[cursor..].to_ascii_lowercase();
+            let Some(rel) = lower_tail.find(scheme) else {
+                break;
+            };
+            let idx = cursor + rel;
+            let after_scheme = idx + scheme_len;
+            // Require word boundary before scheme.
+            let prev_ok = idx == 0
+                || !cleaned[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            let ws_len = cleaned[after_scheme..]
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(cleaned.len() - after_scheme);
+            if !prev_ok || ws_len == 0 {
+                cursor = after_scheme.min(cleaned.len());
+                continue;
+            }
+            let start = after_scheme + ws_len;
+            if start >= cleaned.len() {
+                break;
+            }
+            let end = cleaned[start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')'))
+                .map_or(cleaned.len(), |off| start + off);
+            if &cleaned[start..end] == "[REDACTED]" {
+                cursor = end;
+                continue;
+            }
+            cleaned.replace_range(start..end, "[REDACTED]");
+            cursor = start + "[REDACTED]".len();
         }
-        cleaned.replace_range(start..end, "[REDACTED]");
     }
     cleaned
 }

@@ -44,10 +44,12 @@ pub fn draw(
                 && stats.total_plays > 0
                 && widgets::primary_btn(ui, "Export PNG Card", accent).clicked()
             {
-                match export_stats_png_card(stats, state.stats_range, accent) {
-                    Ok(path) => state.set_toast(format!("Saved stats card to {}", path.display())),
-                    Err(err) => state.set_error(format!("PNG export failed: {err}")),
-                }
+                reqs.push(UiRequest::ExportStatsPng {
+                    stats: Box::new(stats.clone()),
+                    range: state.stats_range,
+                    accent: [accent.r(), accent.g(), accent.b()],
+                });
+                state.set_toast("Exporting stats card…");
             }
         });
     });
@@ -486,10 +488,10 @@ fn draw_ranked_list(ui: &mut Ui, title: &str, items: &[(String, u64)], accent: C
     }
 }
 
-fn export_stats_png_card(
+pub(crate) fn export_stats_png_card(
     stats: &ListeningStats,
     range: StatsRange,
-    accent: Color32,
+    accent: [u8; 3],
 ) -> Result<std::path::PathBuf, String> {
     let w = 960u32;
     let h = 540u32;
@@ -507,7 +509,7 @@ fn export_stats_png_card(
     }
 
     // Accent header bar
-    let acc = image::Rgba([accent.r(), accent.g(), accent.b(), 255]);
+    let acc = image::Rgba([accent[0], accent[1], accent[2], 255]);
     for y in 0..8 {
         for x in 0..w {
             img.put_pixel(x, y, acc);
@@ -537,9 +539,9 @@ fn export_stats_png_card(
             } else {
                 let k = (count as f32 / max_cell).clamp(0.2, 1.0);
                 image::Rgba([
-                    (24.0 + (accent.r() as f32 - 24.0) * k) as u8,
-                    (24.0 + (accent.g() as f32 - 24.0) * k) as u8,
-                    (28.0 + (accent.b() as f32 - 28.0) * k) as u8,
+                    (24.0 + (accent[0] as f32 - 24.0) * k) as u8,
+                    (24.0 + (accent[1] as f32 - 24.0) * k) as u8,
+                    (28.0 + (accent[2] as f32 - 28.0) * k) as u8,
                     255,
                 ])
             };

@@ -312,6 +312,7 @@ pub struct UiState {
     pub radio_auto_play_gen: Option<u64>,
     pub home_mix_loading: bool,
     pub active_mix: Option<PersonalMix>,
+    pub pending_genre_mix_slug: Option<String>,
     pub made_for_you_loading: bool,
     pub lb_selected_playlist: Option<CreatedForPlaylist>,
     pub lb_playlist_resolved: Option<ResolvedLbPlaylist>,
@@ -573,6 +574,7 @@ impl UiState {
             radio_auto_play_gen: None,
             home_mix_loading: false,
             active_mix: None,
+            pending_genre_mix_slug: None,
             made_for_you_loading: false,
             lb_selected_playlist: None,
             lb_playlist_resolved: None,
@@ -829,6 +831,7 @@ impl UiState {
         self.artist_detail = None;
         self.connect_queue = None;
         self.active_mix = None;
+        self.pending_genre_mix_slug = None;
         self.track_table = None;
     }
 

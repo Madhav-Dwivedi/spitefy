@@ -31,6 +31,7 @@ impl SpiteApp {
             }
             UiResponse::StateChanged(next) => {
                 let was_connected = self.state.app.auth.connected;
+                let prev_user_id = self.state.app.auth.user_id.clone();
                 let prev_soloist_state = self.state.app.soloist.state;
                 let was_jam = self.state.app.jam.is_active();
                 let prev_remote_id = self.state.last_remote_device_id.clone();
@@ -70,7 +71,11 @@ impl SpiteApp {
                 if next_remote_id.is_some() {
                     self.state.last_remote_device_id = next_remote_id;
                 }
-                if was_connected && !self.state.app.auth.connected {
+                if (was_connected && !self.state.app.auth.connected)
+                    || (prev_user_id.is_some()
+                        && self.state.app.auth.user_id.is_some()
+                        && prev_user_id != self.state.app.auth.user_id)
+                {
                     self.state.forget_account();
                 }
                 if !was_connected && self.state.app.auth.connected {
@@ -224,15 +229,28 @@ impl SpiteApp {
                     }
                 }
             }
-            UiResponse::ListenBrainzPlaylistLoaded(resolved) => {
-                self.state.lb_playlist_resolved = Some(resolved);
-                self.state.lb_playlist_loading = false;
+            UiResponse::ListenBrainzPlaylistLoaded {
+                identifier,
+                resolved,
+            } => {
+                if self
+                    .state
+                    .lb_selected_playlist
+                    .as_ref()
+                    .is_some_and(|p| p.identifier == identifier)
+                {
+                    self.state.lb_playlist_resolved = Some(resolved);
+                    self.state.lb_playlist_loading = false;
+                }
             }
-            UiResponse::GenreMixLoaded(mix) => {
-                self.state.made_for_you_loading = false;
-                let id = mix.id.clone();
-                self.state.active_mix = Some(mix);
-                self.state.navigate(Route::Mix(id));
+            UiResponse::GenreMixLoaded { slug, mix } => {
+                if self.state.pending_genre_mix_slug.as_deref() == Some(slug.as_str()) {
+                    self.state.pending_genre_mix_slug = None;
+                    self.state.made_for_you_loading = false;
+                    let id = mix.id.clone();
+                    self.state.active_mix = Some(mix);
+                    self.state.navigate(Route::Mix(id));
+                }
             }
             UiResponse::BlocklistLoaded(entries) => {
                 self.state.blocklist_entries = entries;
@@ -253,8 +271,8 @@ impl SpiteApp {
                 self.state.import_folders_json = json;
             }
             UiResponse::SearchLoaded { query, bundle } => {
-                if self.state.active_search_query.is_empty()
-                    || query == self.state.active_search_query
+                if !self.state.active_search_query.is_empty()
+                    && query == self.state.active_search_query
                 {
                     self.state.search = bundle;
                     self.state.loading_search = false;
@@ -265,8 +283,8 @@ impl SpiteApp {
                 kind,
                 bundle,
             } => {
-                self.state.loading_more = false;
                 if query == self.state.search.query {
+                    self.state.loading_more = false;
                     match kind {
                         SearchType::Track => {
                             for tr in bundle.tracks {
@@ -323,11 +341,14 @@ impl SpiteApp {
                 self.state.loading_library = false;
             }
             UiResponse::PlaylistLoaded {
+                detail_gen,
                 playlist,
                 following,
             } => {
-                // Another page was opened before this one arrived.
-                if matches!(&self.state.route, Route::Playlist(id) if *id != playlist.id) {
+                // Drop stale responses superseded by a newer navigation/request.
+                if detail_gen != self.bridge.current_detail_gen()
+                    || !matches!(&self.state.route, Route::Playlist(id) if *id == playlist.id)
+                {
                     return None;
                 }
                 self.state.playlist_detail = Some(Arc::new(*playlist));
@@ -336,17 +357,19 @@ impl SpiteApp {
                 self.state.loading_more = false;
             }
             UiResponse::PlaylistMoreLoaded { id, page } => {
-                self.state.loading_more = false;
                 if let Some(pl) = self.state.playlist_detail.as_mut()
                     && pl.id == id
-                    && let Some(existing) = Arc::make_mut(pl).items.as_mut()
-                    && existing.items.len() == page.offset as usize
                 {
-                    existing.items.extend(page.items);
-                    existing.total = page.total;
-                    existing.next = page.next;
-                    existing.offset = page.offset;
-                    existing.limit = page.limit;
+                    self.state.loading_more = false;
+                    if let Some(existing) = Arc::make_mut(pl).items.as_mut()
+                        && existing.items.len() == page.offset as usize
+                    {
+                        existing.items.extend(page.items);
+                        existing.total = page.total;
+                        existing.next = page.next;
+                        existing.offset = page.offset;
+                        existing.limit = page.limit;
+                    }
                 }
             }
             UiResponse::SavedTracksMoreLoaded { offset, page } => {
@@ -406,16 +429,24 @@ impl SpiteApp {
                 }
                 self.state.library.artists_next_after = next_after;
             }
-            UiResponse::AlbumLoaded { album, saved } => {
-                if matches!(&self.state.route, Route::Album(id) if *id != album.id) {
+            UiResponse::AlbumLoaded {
+                detail_gen,
+                album,
+                saved,
+            } => {
+                if detail_gen != self.bridge.current_detail_gen()
+                    || !matches!(&self.state.route, Route::Album(id) if *id == album.id)
+                {
                     return None;
                 }
                 self.state.album_detail = Some(Arc::new(*album));
                 self.state.album_saved = saved;
                 self.state.loading_detail = false;
             }
-            UiResponse::ArtistLoaded(detail) => {
-                if matches!(&self.state.route, Route::Artist(id) if *id != detail.artist.id) {
+            UiResponse::ArtistLoaded { detail_gen, detail } => {
+                if detail_gen != self.bridge.current_detail_gen()
+                    || !matches!(&self.state.route, Route::Artist(id) if *id == detail.artist.id)
+                {
                     return None;
                 }
                 self.state.artist_detail = Some(Arc::new(*detail));
@@ -495,9 +526,15 @@ impl SpiteApp {
             }
             UiResponse::TrackSaveToggled { id, saved } => {
                 if saved {
-                    self.state.saved_track_ids.insert(id);
-                    if self.state.library_loaded {
-                        self.state.loading_more = true;
+                    if self.state.saved_track_ids.insert(id) {
+                        self.state.library.saved_tracks_total =
+                            self.state.library.saved_tracks_total.saturating_add(1);
+                    }
+                    // Only refresh page 0 when the user has not paginated past it and no load is active.
+                    if self.state.library_loaded
+                        && !self.state.loading_more
+                        && self.state.saved_tracks.len() <= 30
+                    {
                         reqs.push(UiRequest::LoadSavedTracksMore { offset: 0 });
                     }
                     self.state.set_toast("Saved track to Liked Songs.");
@@ -510,6 +547,45 @@ impl SpiteApp {
                 if self.state.album_detail.as_ref().is_some_and(|a| a.id == id) {
                     self.state.album_saved = saved;
                 }
+                if saved {
+                    if !self
+                        .state
+                        .library
+                        .saved_albums
+                        .iter()
+                        .any(|a| a.id == id)
+                        && let Some(det) = self
+                            .state
+                            .album_detail
+                            .as_ref()
+                            .filter(|a| a.id == id)
+                    {
+                        let summary = spite_core::AlbumSummary {
+                            id: det.id.clone(),
+                            uri: det.uri.clone(),
+                            name: det.name.clone(),
+                            artists: det.artists.iter().map(|a| a.name.clone()).collect(),
+                            cover_url: det
+                                .images
+                                .first()
+                                .map(|i| i.url.clone())
+                                .unwrap_or_default(),
+                            release_date: det.release_date.clone(),
+                            total_tracks: det.total_tracks,
+                        };
+                        self.state.library.saved_albums.insert(0, summary);
+                        self.state.library.saved_albums_total =
+                            self.state.library.saved_albums_total.saturating_add(1);
+                    }
+                } else {
+                    let prev_len = self.state.library.saved_albums.len();
+                    self.state.library.saved_albums.retain(|a| a.id != id);
+                    self.state.home.saved_albums.retain(|a| a.id != id);
+                    if self.state.library.saved_albums.len() < prev_len {
+                        self.state.library.saved_albums_total =
+                            self.state.library.saved_albums_total.saturating_sub(1);
+                    }
+                }
                 self.state.set_toast(if saved {
                     "Saved album to library."
                 } else {
@@ -521,6 +597,28 @@ impl SpiteApp {
                     && det.artist.id == id
                 {
                     Arc::make_mut(det).following = following;
+                }
+                if following {
+                    if !self
+                        .state
+                        .library
+                        .followed_artists
+                        .iter()
+                        .any(|a| a.id == id)
+                        && let Some(det) = self
+                            .state
+                            .artist_detail
+                            .as_ref()
+                            .filter(|d| d.artist.id == id)
+                    {
+                        let det = det.artist.clone();
+                        self.state.library.followed_artists.insert(0, det);
+                    }
+                } else {
+                    self.state
+                        .library
+                        .followed_artists
+                        .retain(|a| a.id != id);
                 }
                 self.state.set_toast(if following {
                     "Followed artist."

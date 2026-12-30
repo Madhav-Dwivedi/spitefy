@@ -10,8 +10,7 @@ use crate::shader;
 use crate::theme;
 
 use super::{
-    CardResponse, ghost_icon_btn, ghost_icon_btn_colored, row_wrapped_centered, section_heading,
-    truncate_to_width,
+    CardResponse, ghost_icon_btn, row_wrapped_centered, section_heading, truncate_to_width,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -322,6 +321,7 @@ pub fn media_card(
     out
 }
 
+/// Positions are in slots so a resized song grid stays on the same column.
 #[derive(Clone, Copy, Default)]
 struct ShelfMotion {
     offset: f32,
@@ -329,10 +329,10 @@ struct ShelfMotion {
 }
 
 impl ShelfMotion {
-    fn advance(&mut self, dt: f32, period: f32) {
+    fn advance(&mut self, dt: f32, period: f32, step: f32) {
         // Keep the destination unwrapped while easing across either seam.
         self.offset += (self.target - self.offset) * (1.0 - (-18.0 * dt).exp());
-        if (self.target - self.offset).abs() < 0.5 {
+        if (self.target - self.offset).abs() * step < 0.5 {
             self.offset = self.target;
         }
         let shift = (self.offset / period).floor() * period;
@@ -341,8 +341,89 @@ impl ShelfMotion {
     }
 }
 
-/// Use the middle of three virtual copies for native wheel/drag scrolling.
-/// Only lay out visible cards, including the neighboring copy at a seam.
+fn shelf_arrows(ui: &mut Ui, glyph_px: f32, box_px: f32, page: usize) -> f32 {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let right = ghost_icon_btn(ui, icon::CHEVRON_RIGHT, glyph_px, box_px, "Scroll right");
+        let left = ghost_icon_btn(ui, icon::CHEVRON_LEFT, glyph_px, box_px, "Scroll left");
+        if right.clicked() {
+            page as f32
+        } else if left.clicked() {
+            -(page as f32)
+        } else {
+            0.0
+        }
+    })
+    .inner
+}
+
+struct Shelf {
+    salt: Id,
+    count: usize,
+    size: egui::Vec2,
+    gap: f32,
+    padding_y: f32,
+    looping: bool,
+}
+
+impl Shelf {
+    /// Scroll in the middle of three virtual copies and lay out only visible
+    /// slots. Each slot is a media card or a whole column of songs.
+    fn show(self, ui: &mut Ui, move_by: f32, mut draw: impl FnMut(&mut Ui, usize)) {
+        if self.count == 0 {
+            return;
+        }
+        let motion_id = self.salt.with(("motion", self.count));
+        let step = self.size.x + self.gap;
+        let period = self.count as f32;
+        let mut motion = ShelfMotion::default();
+        if self.looping {
+            motion = ui.data(|d| d.get_temp(motion_id)).unwrap_or_default();
+            if move_by != 0.0 {
+                motion.target = motion.target.round() + move_by;
+            }
+            motion.advance(ui.input(|i| i.stable_dt.min(0.05)), period, step);
+            if motion.offset != motion.target {
+                ui.ctx().request_repaint();
+            }
+        }
+        let base = if self.looping { period } else { 0.0 };
+        let x = (base + motion.offset) * step;
+        let slots = self.count * if self.looping { 3 } else { 1 };
+        let scroll = ScrollArea::horizontal()
+            .id_salt(self.salt.with("area"))
+            .max_width(ui.available_width())
+            .auto_shrink([false, true])
+            .horizontal_scroll_offset(x)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show_viewport(ui, |ui, view| {
+                ui.set_min_size(vec2(
+                    slots as f32 * step - self.gap,
+                    self.size.y + 2.0 * self.padding_y,
+                ));
+                let origin = ui.min_rect().min;
+                let first = (view.left() / step).floor() as usize;
+                let end = (view.right() / step).ceil() as usize;
+                for slot in first..end.min(slots) {
+                    let pos = origin + vec2(slot as f32 * step, self.padding_y);
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(slot)
+                            .max_rect(Rect::from_min_size(pos, self.size))
+                            .layout(Layout::top_down(Align::LEFT)),
+                    );
+                    draw(&mut child, slot % self.count);
+                }
+            });
+        let actual = scroll.state.clamped_offset().x;
+        if self.looping && (actual - x).abs() > 0.5 {
+            // Wheel or drag input takes over from an arrow animation.
+            motion.offset = (actual / step - base).rem_euclid(period);
+            motion.target = motion.offset;
+        }
+        ui.data_mut(|d| d.insert_temp(motion_id, motion));
+    }
+}
+
 pub fn horizontal_shelf<T>(
     ui: &mut Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
@@ -353,75 +434,27 @@ pub fn horizontal_shelf<T>(
     mut draw: impl FnMut(&mut Ui, &T, f32),
 ) {
     const GAP: f32 = 12.0;
-    let salt = ui.make_persistent_id(id);
-    let motion_id = salt.with(("motion", items.len()));
     let step = card_w + GAP;
-    let period = items.len() as f32 * step;
     let avail = ui.available_width();
-    let looping = items.len() > 1 && period - GAP > avail;
-    let mut motion = ui
-        .data(|d| d.get_temp::<ShelfMotion>(motion_id))
-        .unwrap_or_default();
+    let looping = items.len() > 1 && items.len() as f32 * step - GAP > avail;
+    let mut move_by = 0.0;
     ui.horizontal(|ui| {
         section_heading(ui, title, subtitle);
         if looping {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let page = ((avail / step).floor() * 0.5).ceil().max(1.0) * step;
-                if ghost_icon_btn(ui, icon::CHEVRON_RIGHT, 16.0, 28.0, "Scroll right").clicked() {
-                    motion.target = (motion.target / step).round() * step + page;
-                }
-                if ghost_icon_btn(ui, icon::CHEVRON_LEFT, 16.0, 28.0, "Scroll left").clicked() {
-                    motion.target = (motion.target / step).round() * step - page;
-                }
-            });
+            let visible = (avail / step).floor() as usize;
+            move_by = shelf_arrows(ui, 16.0, 28.0, visible.div_ceil(2).max(1));
         }
     });
     ui.add_space(6.0);
-    if items.is_empty() {
-        return;
+    Shelf {
+        salt: ui.make_persistent_id(id),
+        count: items.len(),
+        size: vec2(card_w, card_w + 44.0),
+        gap: GAP,
+        padding_y: 5.0,
+        looping,
     }
-
-    if looping {
-        motion.advance(ui.input(|i| i.stable_dt.min(0.05)), period);
-        if motion.offset != motion.target {
-            ui.ctx().request_repaint();
-        }
-    } else {
-        motion = ShelfMotion::default();
-    }
-    let base = if looping { period } else { 0.0 };
-    let x = base + motion.offset;
-    let count = items.len() * if looping { 3 } else { 1 };
-    let height = card_w + 44.0;
-    let scroll = ScrollArea::horizontal()
-        .id_salt(salt.with("area"))
-        .max_width(avail)
-        .auto_shrink([false, true])
-        .horizontal_scroll_offset(x)
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show_viewport(ui, |ui, view| {
-            ui.set_min_size(vec2(count as f32 * step - GAP, height + 10.0));
-            let origin = ui.min_rect().min;
-            let first = (view.left() / step).floor() as usize;
-            let end = (view.right() / step).ceil() as usize;
-            for slot in first..end.min(count) {
-                let pos = origin + vec2(slot as f32 * step, 5.0);
-                let mut child = ui.new_child(
-                    egui::UiBuilder::new()
-                        .id_salt(slot)
-                        .max_rect(Rect::from_min_size(pos, vec2(card_w, height)))
-                        .layout(Layout::top_down(Align::LEFT)),
-                );
-                draw(&mut child, &items[slot % items.len()], card_w);
-            }
-        });
-    let actual = scroll.state.clamped_offset().x;
-    if looping && (actual - x).abs() > 0.5 {
-        // Wheel or drag input takes over from an arrow animation.
-        motion.offset = (actual - base).rem_euclid(period);
-        motion.target = motion.offset;
-    }
-    ui.data_mut(|d| d.insert_temp(motion_id, motion));
+    .show(ui, move_by, |ui, index| draw(ui, &items[index], card_w));
 }
 
 /// Computes `(visible_cols, col_width)` for `ytm-rs`-style multi-column compact song grids.
@@ -445,24 +478,18 @@ pub fn song_grid_shelf(
     header_extra: impl FnOnce(&mut Ui),
     mut add_col: impl FnMut(&mut Ui, usize, f32),
 ) {
-    let salt = Id::unique(id);
-    let offset_id = salt.with("scroll_x");
     let gap = 14.0;
     let avail = ui.available_width().max(240.0);
     let (visible_cols, col_w) = song_grid_col_metrics(avail, gap);
     let rows_per_col = rows_per_col.max(1);
     let total_cols = total_items.div_ceil(rows_per_col);
-    let step = col_w + gap;
-    let max_scroll = ((total_cols as f32 * step - gap) - avail).max(0.0);
-    let last_x = ui
-        .data(|d| d.get_temp::<f32>(offset_id).unwrap_or(0.0))
-        .clamp(0.0, max_scroll);
-    let mut pending_x: Option<f32> = None;
+    let looping = total_cols > visible_cols;
+    let mut move_by = 0.0;
 
     let mut header_extra = Some(header_extra);
     ui.horizontal(|ui| {
         ui.set_min_height(36.0);
-        let arrow_reserve = if total_cols > visible_cols { 64.0 } else { 0.0 };
+        let arrow_reserve = if looping { 64.0 } else { 0.0 };
         let left_w = (avail - arrow_reserve).max(160.0);
         ui.allocate_ui_with_layout(
             vec2(left_w, 36.0),
@@ -477,46 +504,9 @@ pub fn song_grid_shelf(
                 }
             },
         );
-        if total_cols > visible_cols {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let can_left = last_x > 1.0;
-                let can_right = last_x < max_scroll - 1.0;
-                let right_col = if can_right {
-                    theme::text_dim()
-                } else {
-                    theme::text_faint()
-                };
-                let left_col = if can_left {
-                    theme::text_dim()
-                } else {
-                    theme::text_faint()
-                };
-                let btn_right = ghost_icon_btn_colored(
-                    ui,
-                    icon::CHEVRON_RIGHT,
-                    15.0,
-                    26.0,
-                    right_col,
-                    theme::text(),
-                    "Scroll right",
-                );
-                let btn_left = ghost_icon_btn_colored(
-                    ui,
-                    icon::CHEVRON_LEFT,
-                    15.0,
-                    26.0,
-                    left_col,
-                    theme::text(),
-                    "Scroll left",
-                );
-                if btn_right.clicked() && can_right {
-                    pending_x = Some((last_x + visible_cols as f32 * step).clamp(0.0, max_scroll));
-                }
-                if btn_left.clicked() && can_left {
-                    pending_x = Some((last_x - visible_cols as f32 * step).clamp(0.0, max_scroll));
-                }
-            });
+        if looping {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            move_by = shelf_arrows(ui, 15.0, 26.0, visible_cols.div_ceil(2));
         }
     });
     if let Some(extra) = header_extra {
@@ -531,39 +521,18 @@ pub fn song_grid_shelf(
     let row_gap = 2.0;
     let grid_h = rows_per_col as f32 * row_h + (rows_per_col.saturating_sub(1) as f32) * row_gap;
 
-    let mut area = ScrollArea::horizontal()
-        .id_salt(salt.with("area"))
-        .max_width(avail)
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-    if let Some(target) = pending_x {
-        area = area.horizontal_scroll_offset(target);
+    Shelf {
+        salt: ui.make_persistent_id(id),
+        count: total_cols,
+        size: vec2(col_w, grid_h),
+        gap,
+        padding_y: 0.0,
+        looping,
     }
-
-    let scroll = area.show_viewport(ui, |ui, viewport| {
-        ui.set_min_height(grid_h);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            let first_col = ((viewport.left() - gap).max(0.0) / step).floor() as usize;
-            let last_col =
-                (((viewport.right() + gap).max(0.0) / step).ceil() as usize + 1).min(total_cols);
-            if first_col > 0 {
-                ui.add_space(first_col as f32 * step - gap);
-            }
-            for col_idx in first_col..last_col {
-                ui.vertical(|ui| {
-                    ui.set_width(col_w);
-                    ui.spacing_mut().item_spacing.y = row_gap;
-                    add_col(ui, col_idx, col_w);
-                });
-            }
-            if last_col < total_cols {
-                ui.add_space((total_cols - last_col) as f32 * step - gap);
-            }
-        });
+    .show(ui, move_by, |ui, col_idx| {
+        ui.spacing_mut().item_spacing.y = row_gap;
+        add_col(ui, col_idx, col_w);
     });
-
-    let clamped = scroll.state.clamped_offset().x.clamp(0.0, max_scroll);
-    ui.data_mut(|d| d.insert_temp(offset_id, clamped));
 }
 
 #[cfg(test)]
@@ -574,21 +543,105 @@ mod tests {
     fn shelf_eases_across_both_seams_and_handles_repeated_clicks() {
         let mut m = ShelfMotion {
             offset: 0.0,
-            target: -160.0,
+            target: -1.0,
         };
-        m.advance(1.0 / 60.0, 1600.0);
-        assert!((1440.0..1600.0).contains(&m.offset));
+        m.advance(1.0 / 60.0, 10.0, 160.0);
+        assert!((9.0..10.0).contains(&m.offset));
         for _ in 0..60 {
-            m.advance(1.0 / 60.0, 1600.0);
+            m.advance(1.0 / 60.0, 10.0, 160.0);
         }
-        assert_eq!(m.offset, 1440.0);
-        m.target += 480.0;
-        m.advance(1.0 / 60.0, 1600.0);
-        m.target += 480.0;
+        assert_eq!(m.offset, 9.0);
+        m.target += 3.0;
+        m.advance(1.0 / 60.0, 10.0, 160.0);
+        m.target += 3.0;
         for _ in 0..60 {
-            m.advance(1.0 / 60.0, 1600.0);
+            m.advance(1.0 / 60.0, 10.0, 160.0);
         }
-        assert_eq!(m.offset, 800.0);
+        assert_eq!(m.offset, 5.0);
+    }
+
+    #[test]
+    fn song_grid_wraps_with_arrows_and_trackpad_and_keeps_position_on_resize() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        let render = |width, tracks, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 330.0))),
+                events,
+                ..Default::default()
+            };
+            let mut shown = vec![];
+            ctx.run_ui(input, |ui| {
+                shown.clear();
+                song_grid_shelf(
+                    ui,
+                    "songs",
+                    "Quick Picks",
+                    None,
+                    4,
+                    tracks,
+                    |_| {},
+                    |ui, col, w| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(w, 44.0), Sense::hover());
+                        if rect.right() > 0.5 && rect.left() < width - 0.5 {
+                            shown.push(col);
+                        }
+                    },
+                );
+            })
+            .textures_delta
+            .clear();
+            shown
+        };
+        // Six columns, with just one track in the last one.
+        let click = |pos| {
+            for pressed in [true, false] {
+                render(
+                    1320.0,
+                    21,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            for _ in 0..40 {
+                render(1320.0, 21, vec![]);
+            }
+        };
+        assert_eq!(render(1320.0, 21, vec![]), [0, 1, 2, 3]);
+        click(pos2(1277.0, 18.0));
+        assert_eq!(render(1320.0, 21, vec![]), [4, 5, 0, 1]);
+        assert_eq!(render(680.0, 21, vec![]), [4, 5]);
+        assert_eq!(render(1320.0, 21, vec![]), [4, 5, 0, 1]);
+        click(pos2(1307.0, 18.0));
+        assert_eq!(render(1320.0, 21, vec![]), [0, 1, 2, 3]);
+
+        // A partial swipe past the beginning reveals the last column on the left.
+        render(
+            1320.0,
+            21,
+            vec![
+                egui::Event::PointerMoved(pos2(100.0, 80.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(60.0, 0.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        for _ in 0..10 {
+            render(1320.0, 21, vec![]);
+        }
+        assert_eq!(render(1320.0, 21, vec![]), [5, 0, 1, 2, 3]);
+        assert_eq!(render(1320.0, 12, vec![]), [0, 1, 2]);
     }
 
     #[test]
@@ -597,8 +650,8 @@ mod tests {
         fonts::install(&ctx);
         for (offset, count, expected) in [
             (0.0, 5, vec![0, 1, 2]),
-            (640.0, 5, vec![4, 0, 1]),
-            (640.0, 2, vec![0, 1]),
+            (4.0, 5, vec![4, 0, 1]),
+            (4.0, 2, vec![0, 1]),
         ] {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(470.0, 330.0))),

@@ -1135,16 +1135,20 @@ unsafe fn draw_frost(
         {
             return;
         }
-        if g.size != [sw, sh] {
-            g.size = [sw, sh];
+        // Bucket texture allocation to 256px multiples and only grow on resize to avoid GPU churn.
+        let cap_w = ((sw + 255) & !255).max(256);
+        let cap_h = ((sh + 255) & !255).max(256);
+        if cap_w > g.size[0] || cap_h > g.size[1] {
+            g.size = [cap_w.max(g.size[0]), cap_h.max(g.size[1])];
+            let [aw, ah] = g.size;
             for (i, t) in g.tex.iter().enumerate() {
                 gl.bind_texture(glow::TEXTURE_2D, Some(*t));
                 gl.tex_image_2d(
                     glow::TEXTURE_2D,
                     0,
                     glow::RGBA8 as i32,
-                    (sw >> (i + 1)).max(1),
-                    (sh >> (i + 1)).max(1),
+                    (aw >> (i + 1)).max(1),
+                    (ah >> (i + 1)).max(1),
                     0,
                     glow::RGBA,
                     glow::UNSIGNED_BYTE,
@@ -1152,6 +1156,7 @@ unsafe fn draw_frost(
                 );
             }
         }
+        let [aw, ah] = g.size;
         let sigma = (f.look[0] * info.pixels_per_point).max(1.0);
         let n = ((sigma / 1.5).log2().ceil() as i32).clamp(1, LEVELS as i32 - 1) as usize;
         let offset = (sigma / (1.5 * (1u32 << (n - 1)) as f32)).clamp(0.6, 2.0);
@@ -1170,15 +1175,15 @@ unsafe fn draw_frost(
             return;
         }
         let lv = |i: usize| {
-            let tw = (sw >> (i + 1)).max(1);
-            let th = (sh >> (i + 1)).max(1);
+            let tw = (aw >> (i + 1)).max(1);
+            let th = (ah >> (i + 1)).max(1);
             let a = (x0 >> (i + 1)).clamp(0, tw - 1);
             let b = (y0 >> (i + 1)).clamp(0, th - 1);
             let c = (x1 >> (i + 1)).max(a + 1).min(tw);
             let d = (y1 >> (i + 1)).max(b + 1).min(th);
             (a, b, c, d)
         };
-        let tex_size = |i: usize| ((sw >> (i + 1)).max(1) as f32, (sh >> (i + 1)).max(1) as f32);
+        let tex_size = |i: usize| ((aw >> (i + 1)).max(1) as f32, (ah >> (i + 1)).max(1) as f32);
         let src_box = |i: usize| {
             let (a, b, c, d) = lv(i);
             let (w, h) = tex_size(i);

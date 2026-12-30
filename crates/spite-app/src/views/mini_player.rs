@@ -106,7 +106,8 @@ pub fn draw(
     let (pos_ms, duration_ms, is_playing) = state.playback_progress();
     let active_p = preset::active();
     let animated_bg = bg.is_crossfading()
-        || (active_p.app.page_bg == PageBg::Same
+        || (is_playing
+            && active_p.app.page_bg == PageBg::Same
             && state.app.settings.bg_speed > 0.0
             && active_p.background.speed > 0.0);
     let minimized = ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));

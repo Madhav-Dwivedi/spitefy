@@ -157,17 +157,25 @@ pub fn draw(
     let mut stage = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     stage.set_clip_rect(rect);
 
-    let (_, _, is_playing) = state.playback_progress();
-    let is_animated_bg =
-        matches!(bkg.mode, BgMode::Kawarp) && state.app.settings.bg_speed > 0.0 && bkg.speed > 0.0;
-    let is_spinning = cov.shape == Shape::Record && (is_playing || cov.spin_when_paused);
-    let is_karaoke = state.now_playing_tab == NowPlayingTab::Lyrics && is_playing;
-    if bg.is_crossfading() || is_spinning || is_karaoke || (is_animated_bg && is_playing) {
-        ui.ctx().request_repaint();
-    } else if is_animated_bg {
-        ui.ctx().request_repaint_after(Duration::from_millis(80));
-    } else if is_playing {
-        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    let minimized = ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
+    let hidden_in_tray = crate::win_tray::is_window_hidden();
+    let focused = ui.ctx().input(|i| i.focused);
+    if !minimized && !hidden_in_tray {
+        let (_, _, is_playing) = state.playback_progress();
+        let is_animated_bg = matches!(bkg.mode, BgMode::Kawarp)
+            && state.app.settings.bg_speed > 0.0
+            && bkg.speed > 0.0;
+        let is_spinning = cov.shape == Shape::Record && (is_playing || cov.spin_when_paused);
+        let is_karaoke = state.now_playing_tab == NowPlayingTab::Lyrics && is_playing;
+        if bg.is_crossfading() || is_spinning || is_karaoke || (is_animated_bg && is_playing) {
+            if focused || bg.is_crossfading() {
+                ui.ctx().request_repaint();
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(120));
+            }
+        } else if is_playing {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
     }
 
     // 1. Background stage (Kawarp GLSL/WGSL, Fullbleed Cover, AccentGradient, Solid, Overlays, Scrim)
@@ -678,10 +686,12 @@ fn draw_stage_queue(
         None
     };
     let autoplay_uris = state.app.queue.autoplay_uris.clone();
+    let row_h = widgets::track_row_height();
+    let total_rows = items.len();
     ScrollArea::vertical()
         .id_salt("np_stage_queue")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .show_rows(ui, row_h, total_rows, |ui, row_range| {
             let w = ui.available_width().max(220.0);
             let is_playing = state.app.playback.status == PlaybackStatus::Playing;
             let cur_uri = state
@@ -691,15 +701,14 @@ fn draw_stage_queue(
                 .as_ref()
                 .map(|t| t.uri.clone())
                 .unwrap_or_default();
-            for (idx, track) in items.iter().enumerate() {
+            for idx in row_range {
+                let track = &items[idx];
                 if lookahead_start == Some(idx) {
-                    ui.add_space(10.0);
                     ui.label(fonts::rich_semibold(
                         "Next from Playlist / Album",
                         12.0,
                         Color32::from_gray(175),
                     ));
-                    ui.add_space(4.0);
                 }
                 let is_cur = track.uri == cur_uri;
                 let is_auto = autoplay_uris.iter().any(|u| u == &track.uri);

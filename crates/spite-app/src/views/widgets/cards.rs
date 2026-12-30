@@ -539,16 +539,25 @@ pub fn song_grid_shelf(
         area = area.horizontal_scroll_offset(target);
     }
 
-    let scroll = area.show(ui, |ui| {
+    let scroll = area.show_viewport(ui, |ui, viewport| {
         ui.set_min_height(grid_h);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for col_idx in 0..total_cols {
+            let first_col = ((viewport.left() - gap).max(0.0) / step).floor() as usize;
+            let last_col = (((viewport.right() + gap).max(0.0) / step).ceil() as usize + 1)
+                .min(total_cols);
+            if first_col > 0 {
+                ui.add_space(first_col as f32 * step - gap);
+            }
+            for col_idx in first_col..last_col {
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
                     ui.spacing_mut().item_spacing.y = row_gap;
                     add_col(ui, col_idx, col_w);
                 });
+            }
+            if last_col < total_cols {
+                ui.add_space((total_cols - last_col) as f32 * step - gap);
             }
         });
     });

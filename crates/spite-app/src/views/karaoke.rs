@@ -14,12 +14,22 @@ use crate::state::UiState;
 use crate::theme;
 use crate::views::widgets;
 
+#[derive(Clone, PartialEq, Eq)]
+struct GalleyCacheKey {
+    font_size_bits: u32,
+    wrap_w_bits: u32,
+    weight_key: u8,
+    on_dark_stage: bool,
+}
+
 pub struct KaraokeState {
     pub last_track_key: String,
     pub last_active_line: Option<usize>,
     last_compact: bool,
     pub manual_scroll_until: Option<Instant>,
     pub show_romanized: bool,
+    galley_key: Option<GalleyCacheKey>,
+    line_galleys: std::collections::HashMap<usize, std::sync::Arc<egui::Galley>>,
 }
 
 impl Default for KaraokeState {
@@ -30,6 +40,8 @@ impl Default for KaraokeState {
             last_compact: false,
             manual_scroll_until: None,
             show_romanized: true,
+            galley_key: None,
+            line_galleys: std::collections::HashMap::new(),
         }
     }
 }
@@ -40,6 +52,8 @@ impl KaraokeState {
             self.last_track_key = track_key.to_owned();
             self.last_active_line = None;
             self.manual_scroll_until = None;
+            self.galley_key = None;
+            self.line_galleys.clear();
         }
     }
 }
@@ -269,6 +283,8 @@ fn draw_loaded_lyrics(
 
                 let resp = draw_lyric_line(
                     ui,
+                    karaoke,
+                    idx,
                     line,
                     adjusted_ms,
                     lyrics.lines.get(idx + 1).map(|next| next.start_ms),
@@ -417,6 +433,8 @@ fn draw_loaded_lyrics(
 #[allow(clippy::too_many_arguments)]
 fn draw_lyric_line(
     ui: &mut Ui,
+    karaoke: &mut KaraokeState,
+    line_idx: usize,
     line: &LyricLine,
     adjusted_ms: u32,
     next_start: Option<u32>,
@@ -447,7 +465,6 @@ fn draw_lyric_line(
 
         struct LaidWord {
             galley: std::sync::Arc<egui::Galley>,
-            text: String,
             x: f32,
             row: usize,
             progress: f32,
@@ -478,7 +495,6 @@ fn draw_lyric_line(
             let progress = ((adjusted_ms as f32 - word.start_ms as f32) / dur).clamp(0.0, 1.0);
             laid.push(LaidWord {
                 galley,
-                text: word.text.clone(),
                 x: cur_x,
                 row: cur_row,
                 progress,
@@ -525,16 +541,9 @@ fn draw_lyric_line(
                 } else {
                     fg_dim
                 };
-                let dim_galley = ui.painter().layout_no_wrap(
-                    lw.text,
-                    if lw.is_bg {
-                        bg_font.clone()
-                    } else {
-                        font.clone()
-                    },
-                    dim_color,
-                );
-                ui.painter().galley(pos, dim_galley, dim_color);
+                // Reuse the shaped galley instead of running text layout a second time per word.
+                ui.painter()
+                    .galley_with_override_text_color(pos, lw.galley.clone(), dim_color);
 
                 if lw.progress > 0.001 {
                     let lit_w = size.x * lw.progress;
@@ -549,7 +558,7 @@ fn draw_lyric_line(
                     };
                     let mut clipped = ui.painter().clone();
                     clipped.set_clip_rect(ui.painter().clip_rect().intersect(clip));
-                    clipped.galley(pos, lw.galley, lit_color);
+                    clipped.galley_with_override_text_color(pos, lw.galley, lit_color);
                 }
             }
         }
@@ -567,8 +576,31 @@ fn draw_lyric_line(
         fg_dim
     };
 
-    let font = fonts::lyric_font(&style.font, style.weight, font_size);
-    let galley = ui.painter().layout(line.text.clone(), font, color, wrap_w);
+    let galley = if !is_active {
+        let key = GalleyCacheKey {
+            font_size_bits: font_size.to_bits(),
+            wrap_w_bits: wrap_w.to_bits(),
+            weight_key: style.weight as u8,
+            on_dark_stage,
+        };
+        if karaoke.galley_key.as_ref() != Some(&key) {
+            karaoke.galley_key = Some(key);
+            karaoke.line_galleys.clear();
+        }
+        if let Some(cached) = karaoke.line_galleys.get(&line_idx) {
+            cached.clone()
+        } else {
+            let font = fonts::lyric_font(&style.font, style.weight, font_size);
+            let built = ui
+                .painter()
+                .layout(line.text.clone(), font, Color32::WHITE, wrap_w);
+            karaoke.line_galleys.insert(line_idx, built.clone());
+            built
+        }
+    } else {
+        let font = fonts::lyric_font(&style.font, style.weight, font_size);
+        ui.painter().layout(line.text.clone(), font, color, wrap_w)
+    };
     let size = galley.size();
     let pad_y = 6.0;
     let (rect, resp) = ui.allocate_exact_size(
@@ -598,7 +630,8 @@ fn draw_lyric_line(
             rect.left() + 4.0
         };
         let origin = pos2(x, rect.top() + pad_y);
-        ui.painter().galley(origin, galley.clone(), color);
+        ui.painter()
+            .galley_with_override_text_color(origin, galley.clone(), color);
         if is_active && timed {
             let progress = estimated_progress(line, next_start, adjusted_ms);
             for region in sweep_regions(&galley, progress) {

@@ -67,12 +67,15 @@ pub(super) fn draw_history(
     let entries = state.listening_history.clone();
     let uris: Vec<String> = entries.iter().map(|e| e.track.uri.clone()).collect();
 
+    let row_h = widgets::track_row_height();
+    let total_rows = entries.len();
     ScrollArea::vertical()
         .id_salt("drawer_history_scroll")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .show_rows(ui, row_h, total_rows, |ui, row_range| {
             let w = ui.available_width().max(180.0);
-            for (idx, entry) in entries.iter().enumerate() {
+            for idx in row_range {
+                let entry = &entries[idx];
                 let tr = &entry.track;
                 let is_cur = tr.uri == cur_uri;
                 let row = widgets::track_row(

@@ -307,19 +307,19 @@ fn draw_playlists(
     collapsed: bool,
     reqs: &mut Vec<UiRequest>,
 ) {
-    let mut ordered = Vec::with_capacity(state.library.playlists.len());
+    let mut ordered_idx: Vec<(bool, usize)> = Vec::with_capacity(state.library.playlists.len());
     for pid in &state.app.settings.pinned_playlists {
-        if let Some(pl) = state.library.playlists.iter().find(|p| &p.id == pid) {
-            ordered.push((true, pl.clone()));
+        if let Some(pos) = state.library.playlists.iter().position(|p| &p.id == pid) {
+            ordered_idx.push((true, pos));
         }
     }
-    for pl in &state.library.playlists {
+    for (idx, pl) in state.library.playlists.iter().enumerate() {
         if !state.is_pinned(&pl.id) {
-            ordered.push((false, pl.clone()));
+            ordered_idx.push((false, idx));
         }
     }
 
-    if ordered.is_empty() && state.playlist_folders.is_empty() {
+    if ordered_idx.is_empty() && state.playlist_folders.is_empty() {
         if !collapsed {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -338,9 +338,17 @@ fn draw_playlists(
         return;
     }
 
+    let row_h = if collapsed { 52.0 } else { 40.0 };
+    let clip = ui.clip_rect().expand(row_h * 2.0);
     if collapsed {
-        for (pinned, pl) in &ordered {
-            draw_playlist_row(ui, state, covers, accent, true, *pinned, pl, 0.0, reqs);
+        for (pinned, idx) in ordered_idx {
+            let r = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_h));
+            if !clip.intersects(r) {
+                ui.add_space(row_h);
+                continue;
+            }
+            let pl = state.library.playlists[idx].clone();
+            draw_playlist_row(ui, state, covers, accent, true, pinned, &pl, 0.0, reqs);
         }
         return;
     }
@@ -385,11 +393,17 @@ fn draw_playlists(
         pending_drop = Some((drag_pid, None));
     }
 
-    for (pinned, pl) in &ordered {
-        if foldered_ids.contains(&pl.id) {
+    for (pinned, idx) in ordered_idx {
+        if foldered_ids.contains(&state.library.playlists[idx].id) {
             continue;
         }
-        draw_playlist_row(ui, state, covers, accent, false, *pinned, pl, 0.0, reqs);
+        let r = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_h));
+        if !clip.intersects(r) {
+            ui.add_space(row_h);
+            continue;
+        }
+        let pl = state.library.playlists[idx].clone();
+        draw_playlist_row(ui, state, covers, accent, false, pinned, &pl, 0.0, reqs);
     }
 
     if let Some((pid, fid)) = pending_drop {

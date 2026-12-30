@@ -1169,9 +1169,9 @@ impl SpiteApp {
                 && p.background.speed > 0.0;
             if high_rate {
                 ctx.request_repaint_after(Duration::from_millis(33));
-            } else if animated_bg {
-                // The slow drift needs no 30 fps while another window has the focus.
-                let smooth = is_playing && ctx.input(|i| i.focused);
+            } else if animated_bg && is_playing {
+                // Pause shader animation while paused/idle; throttle unfocused playback.
+                let smooth = ctx.input(|i| i.focused);
                 ctx.request_repaint_after(Duration::from_millis(if smooth { 33 } else { 120 }));
             } else if is_playing {
                 ctx.request_repaint_after(Duration::from_millis(250));

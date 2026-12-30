@@ -49,12 +49,75 @@ enum PaletteAction {
     SaveQueueAsPlaylist,
 }
 
+#[derive(Clone)]
 struct PaletteEntry {
     glyph: char,
     title: String,
     subtitle: String,
     badge: &'static str,
     action: PaletteAction,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PaletteCacheKey {
+    query: String,
+    is_playing: bool,
+    shuffle: bool,
+    repeat: u8,
+    jam_companion: bool,
+    jam_safe: bool,
+    soloist_ready: bool,
+    soloist_active: bool,
+    playlists_len: usize,
+    albums_len: usize,
+    artists_len: usize,
+    saved_tracks_len: usize,
+    presets_len: usize,
+    first_playlist_id: String,
+}
+
+impl PaletteCacheKey {
+    fn from_state(state: &UiState) -> Self {
+        Self {
+            query: state.command_palette_query.trim().to_owned(),
+            is_playing: state.app.playback.status == PlaybackStatus::Playing,
+            shuffle: state.app.playback.shuffle,
+            repeat: match state.app.playback.repeat {
+                RepeatMode::Off => 0,
+                RepeatMode::Context => 1,
+                RepeatMode::Track => 2,
+            },
+            jam_companion: state.app.jam.companion_enabled,
+            jam_safe: state.app.jam.safe_queue_mode,
+            soloist_ready: state.app.soloist.state == spite_soloist::SoloistState::Ready,
+            soloist_active: state.app.soloist.is_active,
+            playlists_len: state.library.playlists.len(),
+            albums_len: state.library.saved_albums.len(),
+            artists_len: state.library.followed_artists.len(),
+            saved_tracks_len: state.saved_tracks.len(),
+            presets_len: preset::all().len(),
+            first_playlist_id: state
+                .library
+                .playlists
+                .first()
+                .map(|p| p.id.clone())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+fn cached_palette_entries(ctx: &egui::Context, state: &UiState) -> Vec<PaletteEntry> {
+    let key = PaletteCacheKey::from_state(state);
+    let cache_id = Id::unique("cmd_palette_cache");
+    if let Some((cached_key, cached_entries)) =
+        ctx.data(|d| d.get_temp::<(PaletteCacheKey, Vec<PaletteEntry>)>(cache_id))
+        && cached_key == key
+    {
+        return cached_entries;
+    }
+    let entries = build_palette_entries(state);
+    ctx.data_mut(|d| d.insert_temp(cache_id, (key, entries.clone())));
+    entries
 }
 
 pub fn draw_command_palette(
@@ -144,8 +207,8 @@ pub fn draw_command_palette(
                         });
                     });
 
-                    // Build entries AFTER TextEdit updates query so Enter uses fresh results
-                    let entries = build_palette_entries(state);
+                    // Build (or reuse cached) entries AFTER TextEdit updates query so Enter uses fresh results
+                    let entries = cached_palette_entries(ctx, state);
                     if entries.is_empty() {
                         state.command_palette_selected = 0;
                     } else if state.command_palette_selected >= entries.len() {

@@ -148,7 +148,18 @@ pub fn draw(
                 return;
             }
             let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 150.0, 12.0);
+            let est_row_h = card_w + 56.0;
+            let clip = ui.clip_rect().expand(est_row_h);
             for (row_idx, chunk) in pls.chunks(cols).enumerate() {
+                let row_top = ui.cursor().top();
+                let row_rect = egui::Rect::from_min_size(
+                    egui::pos2(ui.cursor().left(), row_top),
+                    vec2(ui.available_width(), est_row_h),
+                );
+                if !clip.intersects(row_rect) {
+                    ui.add_space(est_row_h + 12.0);
+                    continue;
+                }
                 let _ = arrive::step(ui, entered, now, row_idx);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
@@ -339,7 +350,17 @@ pub fn draw(
                 return;
             }
             let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 150.0, 12.0);
+            let est_row_h = card_w + 56.0;
+            let clip = ui.clip_rect().expand(est_row_h);
             for chunk in albums.chunks(cols) {
+                let row_rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    vec2(ui.available_width(), est_row_h),
+                );
+                if !clip.intersects(row_rect) {
+                    ui.add_space(est_row_h + 12.0);
+                    continue;
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     for alb in chunk {
@@ -411,7 +432,17 @@ pub fn draw(
                 return;
             }
             let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 138.0, 12.0);
+            let est_row_h = card_w + 56.0;
+            let clip = ui.clip_rect().expand(est_row_h);
             for chunk in artists.chunks(cols) {
+                let row_rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    vec2(ui.available_width(), est_row_h),
+                );
+                if !clip.intersects(row_rect) {
+                    ui.add_space(est_row_h + 12.0);
+                    continue;
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     for artist in chunk {

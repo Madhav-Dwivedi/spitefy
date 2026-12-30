@@ -253,9 +253,7 @@ impl AppEngine {
         let mut freed = 0_u64;
         // Preserve `local_covers` so cached `local_tracks` rows keep valid artwork paths
         // until the next local scan, and preserve any legacy `offsets.json` in `lyrics/`.
-        for dir in [self.paths.cache_dir.join("covers")] {
-            freed = freed.saturating_add(clear_dir_contents(&dir));
-        }
+        freed = freed.saturating_add(clear_dir_contents(&self.paths.cache_dir.join("covers")));
         let lyrics_dir = self.paths.cache_dir.join("lyrics");
         let before = dir_size_bytes(&lyrics_dir);
         spite_lyrics::cache::clear_cached_lyrics(&self.paths.cache_dir);
@@ -351,14 +349,11 @@ impl AppEngine {
                         if ft.is_dir() {
                             stack.push(path);
                         } else if ft.is_file()
-                            && path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| {
-                                    spite_audio::SUPPORTED_EXTENSIONS
-                                        .iter()
-                                        .any(|ext| e.eq_ignore_ascii_case(ext))
-                                })
+                            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                                spite_audio::SUPPORTED_EXTENSIONS
+                                    .iter()
+                                    .any(|ext| e.eq_ignore_ascii_case(ext))
+                            })
                         {
                             let key = path.to_string_lossy().to_lowercase();
                             if !seen_lower.insert(key) {
@@ -392,10 +387,8 @@ impl AppEngine {
                 {
                     let cover_ok = tr.cover_url.is_empty()
                         || !tr.cover_url.starts_with("local_art:")
-                        || std::path::Path::new(
-                            tr.cover_url.trim_start_matches("local_art:"),
-                        )
-                        .is_file();
+                        || std::path::Path::new(tr.cover_url.trim_start_matches("local_art:"))
+                            .is_file();
                     if cover_ok {
                         out_tracks.push(tr);
                         rows.push(cached.clone());

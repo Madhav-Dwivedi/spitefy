@@ -728,7 +728,10 @@ fn build_palette_entries(state: &UiState) -> Vec<PaletteEntry> {
         .iter()
         .filter(|card| {
             q.is_empty()
-                || widgets::matches_filter(&q, &[card.title, card.subtitle, card.tag, "genre", "mix"])
+                || widgets::matches_filter(
+                    &q,
+                    &[card.title, card.subtitle, card.tag, "genre", "mix"],
+                )
         })
         .take(genre_cap)
     {

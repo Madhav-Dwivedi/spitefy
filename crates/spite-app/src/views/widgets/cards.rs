@@ -544,8 +544,8 @@ pub fn song_grid_shelf(
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             let first_col = ((viewport.left() - gap).max(0.0) / step).floor() as usize;
-            let last_col = (((viewport.right() + gap).max(0.0) / step).ceil() as usize + 1)
-                .min(total_cols);
+            let last_col =
+                (((viewport.right() + gap).max(0.0) / step).ceil() as usize + 1).min(total_cols);
             if first_col > 0 {
                 ui.add_space(first_col as f32 * step - gap);
             }

@@ -3,6 +3,8 @@ use rusqlite::{OptionalExtension, params};
 use super::{AudioFeaturesRow, HistoryRecord, Store, StoreError, TrackFeedbackRow};
 use crate::time::now_epoch_secs;
 
+pub type HistoryImportRow = (String, String, Option<String>, i64, Option<u64>);
+
 impl Store {
     pub fn list_history_since(
         &self,
@@ -431,7 +433,7 @@ impl Store {
         rows: &[(String, String, Option<String>, i64)],
         skips: &std::collections::HashMap<String, Vec<i64>>,
     ) -> Result<(usize, usize, usize), StoreError> {
-        let expanded: Vec<(String, String, Option<String>, i64, Option<u64>)> = rows
+        let expanded: Vec<HistoryImportRow> = rows
             .iter()
             .map(|(u, j, c, ts)| (u.clone(), j.clone(), c.clone(), *ts, None))
             .collect();
@@ -440,7 +442,7 @@ impl Store {
 
     pub fn import_history_with_listened(
         &self,
-        rows: &[(String, String, Option<String>, i64, Option<u64>)],
+        rows: &[HistoryImportRow],
         skips: &std::collections::HashMap<String, Vec<i64>>,
     ) -> Result<(usize, usize, usize), StoreError> {
         let mut db = self.conn.lock();
@@ -474,7 +476,7 @@ impl Store {
         tx: &rusqlite::Transaction<'_>,
         rows: &[(String, String, Option<String>, i64)],
     ) -> Result<(Vec<(String, i64)>, usize), StoreError> {
-        let expanded: Vec<(String, String, Option<String>, i64, Option<u64>)> = rows
+        let expanded: Vec<HistoryImportRow> = rows
             .iter()
             .map(|(u, j, c, ts)| (u.clone(), j.clone(), c.clone(), *ts, None))
             .collect();
@@ -483,7 +485,7 @@ impl Store {
 
     fn insert_rows_with_listened(
         tx: &rusqlite::Transaction<'_>,
-        rows: &[(String, String, Option<String>, i64, Option<u64>)],
+        rows: &[HistoryImportRow],
     ) -> Result<(Vec<(String, i64)>, usize), StoreError> {
         if rows.is_empty() {
             return Ok((Vec::new(), 0));

@@ -504,8 +504,20 @@ fn v10_schema_dedups_recent_spotify_and_upserts_playlist_pages() {
     let (ins, dup, _) = store
         .import_history_with_listened(
             &[
-                ("spotify:track:x".into(), "{}".into(), None, 500, Some(42_000)),
-                ("spotify:track:x".into(), "{}".into(), None, 500, Some(99_000)),
+                (
+                    "spotify:track:x".into(),
+                    "{}".into(),
+                    None,
+                    500,
+                    Some(42_000),
+                ),
+                (
+                    "spotify:track:x".into(),
+                    "{}".into(),
+                    None,
+                    500,
+                    Some(99_000),
+                ),
             ],
             &Default::default(),
         )

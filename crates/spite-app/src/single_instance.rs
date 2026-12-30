@@ -232,10 +232,7 @@ mod imp {
             CreateNamedPipeW(
                 PCWSTR(wide_pipe.as_ptr()),
                 PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_MESSAGE
-                    | PIPE_READMODE_MESSAGE
-                    | PIPE_WAIT
-                    | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 0,
                 2048,

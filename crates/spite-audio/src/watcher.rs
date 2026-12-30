@@ -34,11 +34,9 @@ fn event_affects_library(ev: &Event) -> bool {
         ev.kind,
         EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
     );
-    ev.paths.iter().any(|p| {
-        is_audio_ext(p)
-            || p.is_dir()
-            || (is_remove_or_rename && p.extension().is_none())
-    })
+    ev.paths
+        .iter()
+        .any(|p| is_audio_ext(p) || p.is_dir() || (is_remove_or_rename && p.extension().is_none()))
 }
 
 /// Watches configured local music directories and sets a dirty flag

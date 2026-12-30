@@ -432,11 +432,9 @@ impl AppEngine {
             .filter_map(|t| serde_json::to_string(&TrackRef::from_api_track(t)).ok())
             .collect();
         if !track_jsons.is_empty() {
-            let _ = self.store.upsert_playlist_tracks_page(
-                playlist_id,
-                offset as usize,
-                &track_jsons,
-            );
+            let _ =
+                self.store
+                    .upsert_playlist_tracks_page(playlist_id, offset as usize, &track_jsons);
             self.playback.refresh_context_lookahead_from_store();
         }
         Ok(page)

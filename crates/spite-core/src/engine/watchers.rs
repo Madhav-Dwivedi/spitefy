@@ -95,7 +95,10 @@ impl AppEngine {
                         }
                         if matches!(
                             session_ev.event,
-                            SoloistEvent::DeviceChanged { is_active: false, .. }
+                            SoloistEvent::DeviceChanged {
+                                is_active: false,
+                                ..
+                            }
                         ) && engine.auth.status().connected
                             && !engine.playback.is_local_session()
                             && engine.api.quota_blocked_remaining_secs().is_none()

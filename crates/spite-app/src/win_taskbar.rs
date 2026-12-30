@@ -377,7 +377,9 @@ mod tests {
                     assert_eq!(image[3], 0);
                     assert!(
                         image
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .any(|p| p[3] == 255 && p[0] == if light { 0 } else { 255 })
                     );
                 }
@@ -385,7 +387,12 @@ mod tests {
                 assert_eq!(play[center], 255);
                 assert_eq!(pause[center], 0);
                 for (a, b) in prev.chunks_exact(4 * size).zip(next.chunks_exact(4 * size)) {
-                    assert!(a.chunks_exact(4).eq(b.chunks_exact(4).rev()));
+                    assert!(
+                        a.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .eq(b.as_chunks::<4>().0.iter().rev())
+                    );
                 }
             }
         }

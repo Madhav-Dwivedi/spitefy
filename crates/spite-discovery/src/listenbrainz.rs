@@ -242,7 +242,11 @@ impl ListenBrainzClient {
         &self,
         artist_mbid: &str,
     ) -> Result<Vec<TopRecording>, ListenBrainzError> {
-        let url = Self::lb_url(&["popularity", "top-recordings-for-artist", artist_mbid.trim()])?;
+        let url = Self::lb_url(&[
+            "popularity",
+            "top-recordings-for-artist",
+            artist_mbid.trim(),
+        ])?;
         let resp = self
             .http
             .get(url)
@@ -383,9 +387,7 @@ pub fn extract_playlist_mbid(identifier: &str) -> Option<&str> {
     let seg = without_query.rsplit('/').next()?.trim();
     let is_safe_id = !seg.is_empty()
         && seg.len() <= 64
-        && seg
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     is_safe_id.then_some(seg)
 }
 

@@ -135,7 +135,9 @@ impl ReccoBeatsClient {
                 {
                     Ok(payload) => {
                         let Some(items) = extract_items_strict(&payload) else {
-                            log::debug!("ReccoBeats audio-features returned unrecognized payload shape; skipping cache write");
+                            log::debug!(
+                                "ReccoBeats audio-features returned unrecognized payload shape; skipping cache write"
+                            );
                             break;
                         };
                         let requested: HashSet<&str> = chunk.iter().map(String::as_str).collect();

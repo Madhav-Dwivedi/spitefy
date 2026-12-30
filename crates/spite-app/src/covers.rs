@@ -298,7 +298,9 @@ fn is_safe_local_art_path(path: &str) -> bool {
         return false;
     }
     let p = std::path::Path::new(trimmed);
-    p.is_absolute() && p.components().all(|c| !matches!(c, std::path::Component::ParentDir))
+    p.is_absolute()
+        && p.components()
+            .all(|c| !matches!(c, std::path::Component::ParentDir))
 }
 
 async fn read_capped_local_file(path: &str) -> Result<Vec<u8>, ()> {

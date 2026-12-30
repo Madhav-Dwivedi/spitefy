@@ -16,6 +16,7 @@ use spite_store::Store;
 use crate::model::{TrackRef, TrackSource};
 
 const MIN_VALID_PLAY_MS: u64 = 30_000;
+type HistoryImportRow = (String, String, Option<String>, i64, Option<u64>);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryImportSummary {
@@ -73,29 +74,28 @@ pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImpor
         return Err(format!("path does not exist: {}", path.display()));
     }
     let mut summary = HistoryImportSummary::default();
-    let mut history_rows: Vec<(String, String, Option<String>, i64, Option<u64>)> = Vec::new();
+    let mut history_rows: Vec<HistoryImportRow> = Vec::new();
     let mut skip_events: HashMap<String, Vec<i64>> = HashMap::new();
     const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
     const FLUSH_THRESHOLD: usize = 5_000;
 
-    let flush_batch =
-        |rows: &mut Vec<(String, String, Option<String>, i64, Option<u64>)>,
-         skips: &mut HashMap<String, Vec<i64>>,
-         sum: &mut HistoryImportSummary|
-         -> Result<(), String> {
-            if rows.is_empty() && skips.is_empty() {
-                return Ok(());
-            }
-            let (ins, dup, sk) = store
-                .import_history_with_listened(rows, skips)
-                .map_err(|e| format!("SQLite history import failed: {e}"))?;
-            sum.imported_plays += ins;
-            sum.duplicates_skipped += dup;
-            sum.skips_recorded += sk;
-            rows.clear();
-            skips.clear();
-            Ok(())
-        };
+    let flush_batch = |rows: &mut Vec<HistoryImportRow>,
+                       skips: &mut HashMap<String, Vec<i64>>,
+                       sum: &mut HistoryImportSummary|
+     -> Result<(), String> {
+        if rows.is_empty() && skips.is_empty() {
+            return Ok(());
+        }
+        let (ins, dup, sk) = store
+            .import_history_with_listened(rows, skips)
+            .map_err(|e| format!("SQLite history import failed: {e}"))?;
+        sum.imported_plays += ins;
+        sum.duplicates_skipped += dup;
+        sum.skips_recorded += sk;
+        rows.clear();
+        skips.clear();
+        Ok(())
+    };
 
     if path.is_dir() {
         let entries = std::fs::read_dir(path)
@@ -191,7 +191,7 @@ pub fn import_spotify_history(store: &Store, path: &Path) -> Result<HistoryImpor
 fn ingest_json_array(
     raw: &str,
     summary: &mut HistoryImportSummary,
-    history_rows: &mut Vec<(String, String, Option<String>, i64, Option<u64>)>,
+    history_rows: &mut Vec<HistoryImportRow>,
     skip_events: &mut HashMap<String, Vec<i64>>,
 ) {
     let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {

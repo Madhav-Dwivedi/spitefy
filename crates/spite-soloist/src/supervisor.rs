@@ -265,11 +265,12 @@ fn build_soloist_http(proxy_mode: &str, proxy_url: &str) -> reqwest::Client {
         "manual" => {
             let trimmed = proxy_url.trim();
             match reqwest::Proxy::all(trimmed) {
-                Ok(p) => {
-                    builder.proxy(p.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1")))
-                }
+                Ok(p) => builder
+                    .proxy(p.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"))),
                 Err(e) => {
-                    log::error!("Invalid manual proxy URL '{trimmed}' for Soloist: {e}; failing closed");
+                    log::error!(
+                        "Invalid manual proxy URL '{trimmed}' for Soloist: {e}; failing closed"
+                    );
                     let mut fc = reqwest::Client::builder();
                     if let Ok(p) = reqwest::Proxy::all("http://127.0.0.1:0") {
                         fc = fc.proxy(p);

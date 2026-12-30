@@ -252,8 +252,8 @@ fn select_best_lrclib_match(items: Vec<LrclibTrack>, query: &TrackQuery) -> Opti
                 .is_some_and(|s| !s.trim().is_empty());
             // Weight title/artist similarity heavily ahead of sync bonus so an unrelated
             // synced track sharing one common word cannot beat an exact plain match.
-            let similarity_penalty = ((2.0 - (title_score + artist_score)).max(0.0) * 10_000.0)
-                .round() as i64;
+            let similarity_penalty =
+                ((2.0 - (title_score + artist_score)).max(0.0) * 10_000.0).round() as i64;
             let sync_penalty = if has_sync { 0_i64 } else { 2_500 };
             let dur_diff = match (query.duration_ms > 0, item.duration) {
                 (true, Some(d)) => ((d - target_secs).abs() * 100.0).round() as i64,
@@ -290,9 +290,30 @@ fn strip_edition_suffix(raw: &str) -> String {
 fn is_stopword(tok: &str) -> bool {
     matches!(
         tok,
-        "the" | "a" | "an" | "and" | "or" | "of" | "in" | "to" | "for" | "on" | "at" | "by"
-            | "feat" | "ft" | "remaster" | "remastered" | "version" | "edit" | "mix" | "radio"
-            | "deluxe" | "bonus" | "track" | "live"
+        "the"
+            | "a"
+            | "an"
+            | "and"
+            | "or"
+            | "of"
+            | "in"
+            | "to"
+            | "for"
+            | "on"
+            | "at"
+            | "by"
+            | "feat"
+            | "ft"
+            | "remaster"
+            | "remastered"
+            | "version"
+            | "edit"
+            | "mix"
+            | "radio"
+            | "deluxe"
+            | "bonus"
+            | "track"
+            | "live"
     )
 }
 

@@ -589,7 +589,9 @@ impl DiscoveryEngine {
         let excluded: HashSet<&str> = exclude_uris.iter().map(String::as_str).collect();
         let ids: Vec<String> = recs
             .into_iter()
-            .filter(|r| !excluded.contains(r.uri.as_str()) && !excluded.contains(r.spotify_id.as_str()))
+            .filter(|r| {
+                !excluded.contains(r.uri.as_str()) && !excluded.contains(r.spotify_id.as_str())
+            })
             .map(|r| r.spotify_id)
             .take(limit.min(50))
             .collect();

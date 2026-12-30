@@ -325,17 +325,18 @@ fn promote_gapless_if_ready(
     let Some(ref p) = *player else {
         return false;
     };
-    if queued_next.is_some() && p.len() <= 1 && state.status == LocalPlaybackStatus::Playing {
-        if let Some(next_path) = queued_next.take() {
-            let raw_pos_ms = p.get_pos().as_millis().min(u128::from(u32::MAX)) as u32;
-            state.generation = state.generation.saturating_add(1);
-            state.path = Some(next_path);
-            // Dying Track 1 may still be sitting in rodio's shared position until Track 2's
-            // PeriodicAccess ticks; ignore implausibly high timestamps during that handoff.
-            state.position_ms = if raw_pos_ms < 2_000 { raw_pos_ms } else { 0 };
-            let _ = state_tx.send(state.clone());
-            return true;
-        }
+    if p.len() <= 1
+        && state.status == LocalPlaybackStatus::Playing
+        && let Some(next_path) = queued_next.take()
+    {
+        let raw_pos_ms = p.get_pos().as_millis().min(u128::from(u32::MAX)) as u32;
+        state.generation = state.generation.saturating_add(1);
+        state.path = Some(next_path);
+        // Dying Track 1 may still be sitting in rodio's shared position until Track 2's
+        // PeriodicAccess ticks; ignore implausibly high timestamps during that handoff.
+        state.position_ms = if raw_pos_ms < 2_000 { raw_pos_ms } else { 0 };
+        let _ = state_tx.send(state.clone());
+        return true;
     }
     false
 }

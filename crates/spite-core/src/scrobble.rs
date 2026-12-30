@@ -75,7 +75,9 @@ impl ScrobbleTracker {
 
         // Repeat One and replays keep the same track, so a scrobbled listen that jumps
         // back to the beginning counts as a new listen (including mid-track restarts and >8m tracks).
-        let cur_pos_ms = snap.position.projected_now(snap.status == PlaybackStatus::Playing);
+        let cur_pos_ms = snap
+            .position
+            .projected_now(snap.status == PlaybackStatus::Playing);
         if snap.status == PlaybackStatus::Playing
             && self.scrobbled
             && cur_pos_ms < REPLAY_WINDOW_MS

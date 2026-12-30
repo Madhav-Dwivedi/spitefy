@@ -548,17 +548,8 @@ impl SpiteApp {
                     self.state.album_saved = saved;
                 }
                 if saved {
-                    if !self
-                        .state
-                        .library
-                        .saved_albums
-                        .iter()
-                        .any(|a| a.id == id)
-                        && let Some(det) = self
-                            .state
-                            .album_detail
-                            .as_ref()
-                            .filter(|a| a.id == id)
+                    if !self.state.library.saved_albums.iter().any(|a| a.id == id)
+                        && let Some(det) = self.state.album_detail.as_ref().filter(|a| a.id == id)
                     {
                         let summary = spite_core::AlbumSummary {
                             id: det.id.clone(),
@@ -615,10 +606,7 @@ impl SpiteApp {
                         self.state.library.followed_artists.insert(0, det);
                     }
                 } else {
-                    self.state
-                        .library
-                        .followed_artists
-                        .retain(|a| a.id != id);
+                    self.state.library.followed_artists.retain(|a| a.id != id);
                 }
                 self.state.set_toast(if following {
                     "Followed artist."

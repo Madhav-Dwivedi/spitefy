@@ -572,9 +572,11 @@ fn draw_search_pill(
         let q = state.title_search_input.trim().to_owned();
         state.search_input = q.clone();
         state.active_search_query = q.clone();
-        state.loading_search = true;
         state.navigate(Route::Search);
-        reqs.push(UiRequest::Search(q));
+        if state.app.auth.connected {
+            state.loading_search = true;
+            reqs.push(UiRequest::Search(q));
+        }
     }
 
     if !state.title_search_input.is_empty()

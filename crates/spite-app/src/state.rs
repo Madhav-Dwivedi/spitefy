@@ -803,6 +803,7 @@ impl UiState {
         self.sidebar_drag_playlist_id = None;
         self.track_selection.clear();
         self.duplicate_add_confirm = None;
+        self.shortcut_capture_target = None;
     }
 
     pub fn open_context_menu(&mut self, ctx: &egui::Context, pos: Pos2, target: ContextMenuTarget) {

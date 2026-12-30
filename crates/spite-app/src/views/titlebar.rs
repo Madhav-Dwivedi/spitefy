@@ -752,6 +752,9 @@ pub fn set_hwnd(hwnd: *mut std::ffi::c_void, gl_vendor: Option<&str>) {
                 var("SPITE_CAPTION_FIX").as_deref(),
             ),
         );
+    } else {
+        // Still route WM_TRAYICON, WM_HOTKEY, and WM_APPCOMMAND under the native titlebar.
+        frame::init_messages_only(hwnd);
     }
 }
 
@@ -868,6 +871,17 @@ mod frame {
         clicked: false,
         ctx: None,
     });
+
+    pub(super) fn init_messages_only(hwnd: *mut std::ffi::c_void) {
+        let hwnd = HWND(hwnd);
+        STRIPPED.store(0, Ordering::Relaxed);
+        SNAP_LAYOUTS.store(false, Ordering::Relaxed);
+        unsafe {
+            if !SetWindowSubclass(hwnd, Some(proc), 1, 0).as_bool() {
+                log::warn!("title bar: couldn't install message-routing subclass");
+            }
+        }
+    }
 
     pub(super) fn init(hwnd: *mut std::ffi::c_void, strip: Strip) {
         let hwnd = HWND(hwnd);

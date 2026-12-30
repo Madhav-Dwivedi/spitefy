@@ -688,16 +688,23 @@ impl SpiteApp {
             self.state.context_menu = None;
             self.state.command_palette_open = false;
             self.state.settings_overlay_open = !self.state.settings_overlay_open;
+            if !self.state.settings_overlay_open {
+                self.state.shortcut_capture_target = None;
+            }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let mut handled = true;
             if self.state.context_menu.is_some() {
                 self.state.context_menu = None;
+            } else if self.state.eq_popover_open {
+                self.state.eq_popover_open = false;
             } else if self.state.sleep_menu_open {
                 self.state.sleep_menu_open = false;
             } else if self.state.command_palette_open {
                 self.state.command_palette_open = false;
             } else if self.state.settings_overlay_open {
                 self.state.settings_overlay_open = false;
+                self.state.shortcut_capture_target = None;
             } else if self.state.page_filter_open {
                 self.state.page_filter_open = false;
                 self.state.page_filter_query.clear();
@@ -707,6 +714,8 @@ impl SpiteApp {
                 || self.state.create_folder_open
                 || self.state.rename_folder_id.is_some()
                 || self.state.import_folders_open
+                || self.state.smart_playlist_modal_open
+                || self.state.duplicate_modal_open
             {
                 self.state.create_playlist_open = false;
                 self.state.add_to_playlist_uri = None;
@@ -715,10 +724,19 @@ impl SpiteApp {
                 self.state.create_folder_open = false;
                 self.state.rename_folder_id = None;
                 self.state.import_folders_open = false;
+                self.state.smart_playlist_modal_open = false;
+                self.state.duplicate_modal_open = false;
             } else if self.state.now_playing_open {
                 self.state.now_playing_open = false;
             } else if self.state.mini_player {
                 mini_player::toggle(ctx, &mut self.state);
+            } else {
+                handled = false;
+            }
+            if handled {
+                ctx.input_mut(|i| {
+                    let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                });
             }
         }
 
@@ -749,7 +767,7 @@ impl SpiteApp {
             }
         }
 
-        if !self.state.mini_player {
+        if !self.state.mini_player && !typing && !dialog_open && !self.state.now_playing_open {
             let nav_back = ctx.input(|i| {
                 (i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft))
                     || i.pointer.button_clicked(egui::PointerButton::Extra1)
@@ -776,6 +794,8 @@ impl SpiteApp {
             || state.create_folder_open
             || state.rename_folder_id.is_some()
             || state.import_folders_open
+            || state.smart_playlist_modal_open
+            || state.duplicate_modal_open
     }
 
     fn render_app_content(

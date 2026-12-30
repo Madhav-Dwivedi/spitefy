@@ -62,6 +62,9 @@ fn draw_inner(
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         for cat in SettingsCategory::ALL {
             if widgets::chip(ui, cat.label(), state.settings_tab == cat, accent).clicked() {
+                if cat != SettingsCategory::Shortcuts {
+                    state.shortcut_capture_target = None;
+                }
                 state.settings_tab = cat;
             }
         }

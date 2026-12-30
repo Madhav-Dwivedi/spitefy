@@ -246,7 +246,21 @@ pub fn selection_controls(
     can_remove: bool,
     reqs: &mut Vec<UiRequest>,
 ) -> Vec<usize> {
-    if !ui.ctx().egui_wants_keyboard_input() {
+    let overlay_open = state.command_palette_open
+        || state.settings_overlay_open
+        || state.context_menu.is_some()
+        || state.eq_popover_open
+        || state.sleep_menu_open
+        || state.create_playlist_open
+        || state.add_to_playlist_uri.is_some()
+        || state.edit_playlist_open
+        || state.create_folder_open
+        || state.rename_folder_id.is_some()
+        || state.import_folders_open
+        || state.smart_playlist_modal_open
+        || state.duplicate_modal_open
+        || state.page_filter_open;
+    if !ui.ctx().egui_wants_keyboard_input() && !overlay_open {
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
             state.track_selection.select_all(table.rows.len());
         } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {

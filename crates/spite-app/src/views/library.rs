@@ -69,6 +69,32 @@ pub fn draw(
     ui.add_space(16.0);
 
     if state.library_tab == LibraryTab::LocalFiles {
+        if !state.app.auth.connected {
+            if !state.smart_playlists_loaded {
+                state.smart_playlists_loaded = true;
+                reqs.push(UiRequest::LoadSmartPlaylists);
+            }
+            if !state.smart_playlists.is_empty() {
+                let current_uri = state
+                    .app
+                    .playback
+                    .current_track
+                    .as_ref()
+                    .map(|t| t.uri.clone())
+                    .unwrap_or_default();
+                let is_playing = state.app.playback.status == PlaybackStatus::Playing;
+                draw_smart_playlists_section(
+                    ui,
+                    state,
+                    covers,
+                    accent,
+                    &current_uri,
+                    is_playing,
+                    reqs,
+                );
+                ui.add_space(16.0);
+            }
+        }
         draw_local_files(ui, state, covers, accent, reqs);
         return;
     }
@@ -874,6 +900,7 @@ fn draw_smart_playlists_section(
                     ));
                 } else {
                     let width = ui.available_width();
+                    let uris: Vec<String> = tracks.iter().map(|t| t.uri.clone()).collect();
                     for (idx, tr) in tracks.iter().take(50).enumerate() {
                         let is_cur = tr.uri == current_uri;
                         let row = widgets::track_row(
@@ -894,7 +921,18 @@ fn draw_smart_playlists_section(
                             false,
                         );
                         if row.play {
-                            reqs.push(UiRequest::PlaySearchTrack(tr.clone()));
+                            if is_cur {
+                                reqs.push(if is_playing {
+                                    UiRequest::Pause
+                                } else {
+                                    UiRequest::Play
+                                });
+                            } else {
+                                reqs.push(UiRequest::PlayTrackList {
+                                    uris: uris.clone(),
+                                    start_index: idx,
+                                });
+                            }
                         }
                     }
                 }

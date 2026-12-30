@@ -723,21 +723,25 @@ fn build_palette_entries(state: &UiState) -> Vec<PaletteEntry> {
         });
     }
 
-    out.truncate(16);
-    for card in spite_discovery::GENRE_BROWSE_CARDS {
-        if q.is_empty()
-            || widgets::matches_filter(&q, &[card.title, card.subtitle, card.tag, "genre", "mix"])
-        {
-            out.push(PaletteEntry {
-                glyph: icon::COMPASS,
-                title: format!("Genre Mix: {}", card.title),
-                subtitle: card.subtitle.to_owned(),
-                badge: "Genre",
-                action: PaletteAction::LoadGenreMix(card.slug.to_owned(), card.title.to_owned()),
-            });
-        }
+    let genre_cap = if q.is_empty() { 3 } else { 6 };
+    for card in spite_discovery::GENRE_BROWSE_CARDS
+        .iter()
+        .filter(|card| {
+            q.is_empty()
+                || widgets::matches_filter(&q, &[card.title, card.subtitle, card.tag, "genre", "mix"])
+        })
+        .take(genre_cap)
+    {
+        out.push(PaletteEntry {
+            glyph: icon::COMPASS,
+            title: format!("Genre Mix: {}", card.title),
+            subtitle: card.subtitle.to_owned(),
+            badge: "Genre",
+            action: PaletteAction::LoadGenreMix(card.slug.to_owned(), card.title.to_owned()),
+        });
     }
 
+    out.truncate(16);
     out
 }
 

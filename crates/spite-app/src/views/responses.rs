@@ -647,6 +647,15 @@ impl SpiteApp {
                 }
             }
             UiResponse::SmartPlaylistsLoaded(list) => {
+                if let Some(active_id) = self.state.active_smart_playlist_id.as_deref()
+                    && let Some(spec) = list.iter().find(|s| s.id == active_id).cloned()
+                {
+                    reqs.push(UiRequest::EvaluateSmartPlaylist {
+                        spec,
+                        saved_tracks: Arc::clone(&self.state.saved_tracks),
+                        local_tracks: Arc::clone(&self.state.local_tracks),
+                    });
+                }
                 self.state.smart_playlists = list;
                 self.state.smart_playlists_loaded = true;
             }

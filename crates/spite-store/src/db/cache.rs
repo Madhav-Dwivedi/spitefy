@@ -9,7 +9,7 @@ impl Store {
         artist_id: &str,
         max_age_secs: i64,
     ) -> Result<Option<String>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.reader.lock();
         let row: Option<(String, i64)> = conn
             .query_row(
                 "SELECT similar_json, updated_at FROM similar_artists_cache WHERE artist_id = ?1",
@@ -45,7 +45,7 @@ impl Store {
         slug: &str,
         max_age_secs: i64,
     ) -> Result<Option<(String, String)>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.reader.lock();
         let row: Option<(String, String, i64)> = conn
             .query_row(
                 "SELECT title, tracks_json, updated_at FROM genre_mix_cache WHERE slug = ?1",
@@ -89,7 +89,7 @@ impl Store {
             return Ok(Vec::new());
         }
         let pattern = format!("%{needle}%");
-        let conn = self.conn.lock();
+        let conn = self.reader.lock();
         let mut stmt = conn.prepare(
             "SELECT track_json FROM (
                  SELECT track_json, 0 AS prio FROM playlist_tracks WHERE LOWER(track_json) LIKE ?1
@@ -116,7 +116,7 @@ impl Store {
         cache_key: &str,
         now_secs: i64,
     ) -> Result<Option<CachedEntry>, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let row = guard
             .query_row(
                 "SELECT etag, payload_json, updated_at, ttl_secs
@@ -227,7 +227,7 @@ impl Store {
         artist_id: &str,
         ttl_secs: i64,
     ) -> Result<bool, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let last_fetched: Option<i64> = guard
             .query_row(
                 "SELECT MAX(fetched_at) FROM artist_releases WHERE artist_id = ?1",
@@ -271,7 +271,7 @@ impl Store {
         &self,
         limit: usize,
     ) -> Result<Vec<ArtistReleaseRow>, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let mut stmt = guard.prepare(
             "SELECT artist_id, album_id, release_date, album_json, fetched_at
              FROM artist_releases
@@ -301,7 +301,7 @@ impl Store {
         lookup_key: &str,
         max_age_secs: i64,
     ) -> Result<Option<DiscoveryMapping>, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let row = guard
             .query_row(
                 "SELECT spotify_uri, payload_json, resolved_at
@@ -347,7 +347,7 @@ impl Store {
     // -----------------------------------------------------------------------
 
     pub fn cached_playlist_tracks_sample(&self, limit: usize) -> Result<Vec<String>, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let mut stmt = guard.prepare("SELECT DISTINCT track_json FROM playlist_tracks LIMIT ?1")?;
         let rows = stmt
             .query_map(params![limit.max(1) as i64], |r| r.get(0))?
@@ -396,7 +396,7 @@ impl Store {
     }
 
     pub fn list_blocklist(&self) -> Result<Vec<BlocklistEntry>, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let mut stmt = guard.prepare(
             "SELECT kind, target_key, display_name, created_at
              FROM discovery_blocklist

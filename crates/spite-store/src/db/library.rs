@@ -18,7 +18,7 @@ impl Store {
         &self,
         playlist_id: &str,
     ) -> Result<Option<PlaylistSnapshotRow>, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         guard
             .query_row(
                 "SELECT snapshot_id, metadata_json, updated_at
@@ -39,7 +39,7 @@ impl Store {
     }
 
     pub fn get_playlist_tracks(&self, playlist_id: &str) -> Result<Vec<String>, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let mut stmt = guard.prepare(
             "SELECT track_json FROM playlist_tracks
              WHERE playlist_id = ?1
@@ -87,12 +87,40 @@ impl Store {
         Ok(())
     }
 
+    /// Upserts a fetched page of playlist tracks at `[offset .. offset + tracks.len()]`
+    /// so playlists longer than page 1 (100 items) remain complete in SQLite.
+    pub fn upsert_playlist_tracks_page(
+        &self,
+        playlist_id: &str,
+        offset: usize,
+        track_jsons: &[String],
+    ) -> Result<(), StoreError> {
+        if track_jsons.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.conn.lock();
+        let tx = guard.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO playlist_tracks (playlist_id, position, track_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(playlist_id, position) DO UPDATE SET
+                   track_json = excluded.track_json",
+            )?;
+            for (i, json) in track_jsons.iter().enumerate() {
+                stmt.execute(params![playlist_id, (offset + i) as i64, json])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // Playlist Folders (Schema v4)
     // -----------------------------------------------------------------------
 
     pub fn list_playlist_folders(&self) -> Result<Vec<PlaylistFolder>, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let mut folder_stmt = guard.prepare(
             "SELECT id, name, sort_order, collapsed
              FROM playlist_folders
@@ -341,7 +369,7 @@ impl Store {
     // -----------------------------------------------------------------------
 
     pub fn list_smart_playlists(&self) -> Result<Vec<SmartPlaylistRow>, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let mut stmt = guard.prepare(
             "SELECT id, name, rules_json, sort_by, limit_count, updated_at
              FROM smart_playlists
@@ -398,7 +426,7 @@ impl Store {
     // -----------------------------------------------------------------------
 
     pub fn load_local_tracks(&self) -> Result<Vec<LocalTrackRow>, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let mut stmt = guard.prepare(
             "SELECT path, mtime_secs, size_bytes, track_json
              FROM local_tracks

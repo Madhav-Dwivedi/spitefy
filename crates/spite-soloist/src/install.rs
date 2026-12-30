@@ -181,7 +181,7 @@ pub fn extract_binary_from_archive(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("could not create Soloist directory: {e}"))?;
     }
-    let tmp = dest.with_extension("new");
+    let tmp = unique_temp_path(dest);
     let mut file = std::fs::File::create(&tmp)
         .map_err(|e| format!("could not write temporary Soloist binary: {e}"))?;
     let copy_res = std::io::copy(&mut entry, &mut file).and_then(|n| file.flush().map(|()| n));
@@ -217,7 +217,7 @@ pub fn extract_binary_from_archive(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("could not create Soloist directory: {e}"))?;
     }
-    let tmp = dest.with_extension("new");
+    let tmp = unique_temp_path(dest);
     for entry in entries {
         let mut entry = entry.map_err(|e| format!("could not read archive entry: {e}"))?;
         let matches = {
@@ -255,6 +255,18 @@ pub fn extract_binary_from_archive(
     Err(format!(
         "Spotify Soloist archive did not contain {binary_name}"
     ))
+}
+
+fn unique_temp_path(dest: &Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let stem = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("soloist");
+    dest.with_file_name(format!("{stem}.{pid}.{seq}.new"))
 }
 
 fn replace_file(tmp: &Path, dest: &Path) -> Result<(), String> {

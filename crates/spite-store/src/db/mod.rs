@@ -164,9 +164,13 @@ pub struct StoreStats {
 }
 
 /// Thread-safe handle to the bundled SQLite store.
+///
+/// File-backed stores keep a dedicated read-only connection alongside the writer
+/// connection so concurrent readers do not block behind writers under WAL mode.
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    reader: Arc<Mutex<Connection>>,
 }
 
 impl Store {
@@ -176,21 +180,30 @@ impl Store {
         }
         let mut conn = Connection::open(db_path)?;
         configure_and_migrate(&mut conn)?;
+        let reader_conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        reader_conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA query_only = ON;",
+        )?;
         Ok(Arc::new(Self {
             conn: Arc::new(Mutex::new(conn)),
+            reader: Arc::new(Mutex::new(reader_conn)),
         }))
     }
 
     pub fn open_in_memory() -> Result<Arc<Self>, StoreError> {
         let mut conn = Connection::open_in_memory()?;
         configure_and_migrate(&mut conn)?;
-        Ok(Arc::new(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        }))
+        let conn = Arc::new(Mutex::new(conn));
+        let reader = Arc::clone(&conn);
+        Ok(Arc::new(Self { conn, reader }))
     }
 
     pub fn schema_version(&self) -> Result<u32, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let v: u32 = guard.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         Ok(v)
     }
@@ -200,7 +213,7 @@ impl Store {
     // -----------------------------------------------------------------------
 
     pub fn stats(&self) -> Result<StoreStats, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let count = |table: &str| -> Result<u64, rusqlite::Error> {
             let sql = format!("SELECT COUNT(*) FROM {table}");
             let n: i64 = guard.query_row(&sql, [], |r| r.get(0))?;

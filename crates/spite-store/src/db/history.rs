@@ -20,7 +20,7 @@ impl Store {
         before: (i64, i64),
         limit: usize,
     ) -> Result<Vec<HistoryRecord>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.reader.lock();
         let mut stmt = conn.prepare(
             "SELECT id, uri, track_json, context_uri, played_at, listened_ms
              FROM play_history
@@ -118,14 +118,25 @@ impl Store {
 
     pub fn prune_play_history(&self, keep: usize) -> Result<usize, StoreError> {
         let guard = self.conn.lock();
+        if keep == 0 {
+            return Ok(guard.execute("DELETE FROM play_history", [])?);
+        }
+        let cutoff: Option<(i64, i64)> = guard
+            .query_row(
+                "SELECT played_at, id FROM play_history
+                 ORDER BY played_at DESC, id DESC
+                 LIMIT 1 OFFSET ?1",
+                params![keep.saturating_sub(1) as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((cutoff_ts, cutoff_id)) = cutoff else {
+            return Ok(0);
+        };
         let removed = guard.execute(
             "DELETE FROM play_history
-             WHERE id NOT IN (
-                 SELECT id FROM play_history
-                 ORDER BY played_at DESC, id DESC
-                 LIMIT ?1
-             )",
-            params![keep as i64],
+             WHERE (played_at, id) < (?1, ?2)",
+            params![cutoff_ts, cutoff_id],
         )?;
         Ok(removed)
     }
@@ -141,12 +152,26 @@ impl Store {
         guard.execute("DELETE FROM artist_releases", [])?;
         guard.execute("DELETE FROM playlist_tracks", [])?;
         guard.execute("DELETE FROM playlist_snapshots", [])?;
+        guard.execute("DELETE FROM genre_mix_cache", [])?;
+        guard.execute("DELETE FROM similar_artists_cache", [])?;
+        Ok(())
+    }
+
+    /// Invalidates cached discovery mixes & similar-artist lists (e.g. after blocklist changes).
+    pub fn invalidate_discovery_caches(&self) -> Result<(), StoreError> {
+        let guard = self.conn.lock();
+        guard.execute(
+            "DELETE FROM api_cache WHERE cache_key LIKE 'spite:made_for_you:%'",
+            [],
+        )?;
+        guard.execute("DELETE FROM genre_mix_cache", [])?;
+        guard.execute("DELETE FROM similar_artists_cache", [])?;
         Ok(())
     }
 
     /// Latest metadata recorded in play history for one track.
     pub fn cached_track_json(&self, uri: &str) -> Result<Option<String>, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let found = guard
             .query_row(
                 "SELECT track_json FROM play_history
@@ -158,9 +183,10 @@ impl Store {
         Ok(found)
     }
 
-    /// Like `recent_history`, without local files. Discovery and mixes need Spotify tracks.
+    /// Like `recent_history`, without local files or synthetic `spotify:imported:*` rows.
+    /// Discovery and mixes need playable `spotify:track:*` URIs.
     pub fn recent_spotify_history(&self, limit: usize) -> Result<Vec<HistoryRecord>, StoreError> {
-        self.recent_history_matching("spotify:%", limit)
+        self.recent_history_matching("spotify:track:%", limit)
     }
 
     pub fn recent_history(&self, limit: usize) -> Result<Vec<HistoryRecord>, StoreError> {
@@ -172,7 +198,7 @@ impl Store {
         uri_pattern: &str,
         limit: usize,
     ) -> Result<Vec<HistoryRecord>, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let mut stmt = guard.prepare(
             "SELECT id, uri, track_json, context_uri, played_at, listened_ms
              FROM play_history
@@ -207,7 +233,7 @@ impl Store {
         if track_ids.is_empty() {
             return Ok(out);
         }
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         for chunk in track_ids.chunks(400) {
             let placeholders = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
@@ -339,7 +365,7 @@ impl Store {
     pub fn list_track_feedback(
         &self,
     ) -> Result<std::collections::HashMap<String, TrackFeedbackRow>, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let mut stmt = guard.prepare(
             "SELECT track_uri, completed_plays, skip_count, last_played_at, last_skipped_at
              FROM track_feedback",
@@ -362,7 +388,7 @@ impl Store {
     }
 
     pub fn recent_skipped_uris(&self, limit: usize) -> Result<Vec<String>, StoreError> {
-        let guard = self.conn.lock();
+        let guard = self.reader.lock();
         let mut stmt = guard.prepare(
             "SELECT track_uri
              FROM track_feedback
@@ -405,9 +431,21 @@ impl Store {
         rows: &[(String, String, Option<String>, i64)],
         skips: &std::collections::HashMap<String, Vec<i64>>,
     ) -> Result<(usize, usize, usize), StoreError> {
+        let expanded: Vec<(String, String, Option<String>, i64, Option<u64>)> = rows
+            .iter()
+            .map(|(u, j, c, ts)| (u.clone(), j.clone(), c.clone(), *ts, None))
+            .collect();
+        self.import_history_with_listened(&expanded, skips)
+    }
+
+    pub fn import_history_with_listened(
+        &self,
+        rows: &[(String, String, Option<String>, i64, Option<u64>)],
+        skips: &std::collections::HashMap<String, Vec<i64>>,
+    ) -> Result<(usize, usize, usize), StoreError> {
         let mut db = self.conn.lock();
         let tx = db.transaction()?;
-        let (inserted, dupes) = Self::insert_rows(&tx, rows)?;
+        let (inserted, dupes) = Self::insert_rows_with_listened(&tx, rows)?;
         let mut count = 0;
         {
             let mut update=tx.prepare("INSERT INTO track_feedback(track_uri,completed_plays,skip_count,last_played_at,last_skipped_at)
@@ -436,24 +474,35 @@ impl Store {
         tx: &rusqlite::Transaction<'_>,
         rows: &[(String, String, Option<String>, i64)],
     ) -> Result<(Vec<(String, i64)>, usize), StoreError> {
+        let expanded: Vec<(String, String, Option<String>, i64, Option<u64>)> = rows
+            .iter()
+            .map(|(u, j, c, ts)| (u.clone(), j.clone(), c.clone(), *ts, None))
+            .collect();
+        Self::insert_rows_with_listened(tx, &expanded)
+    }
+
+    fn insert_rows_with_listened(
+        tx: &rusqlite::Transaction<'_>,
+        rows: &[(String, String, Option<String>, i64, Option<u64>)],
+    ) -> Result<(Vec<(String, i64)>, usize), StoreError> {
         let mut newly_inserted = Vec::new();
         let mut duplicates = 0_usize;
         {
-            let mut exists_stmt =
-                tx.prepare("SELECT 1 FROM play_history WHERE uri = ?1 AND played_at = ?2 LIMIT 1")?;
             let mut insert_stmt = tx.prepare(
-                "INSERT INTO play_history (uri, track_json, context_uri, played_at)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT OR IGNORE INTO play_history (uri, track_json, context_uri, played_at, listened_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
-            for (uri, track_json, context_uri, played_at) in rows {
-                let exists = exists_stmt
-                    .query_row(params![uri, played_at], |_| Ok(()))
-                    .optional()?
-                    .is_some();
-                if exists {
+            for (uri, track_json, context_uri, played_at, listened_ms) in rows {
+                let changed = insert_stmt.execute(params![
+                    uri,
+                    track_json,
+                    context_uri,
+                    played_at,
+                    listened_ms.map(|ms| ms.min(i64::MAX as u64) as i64)
+                ])?;
+                if changed == 0 {
                     duplicates += 1;
                 } else {
-                    insert_stmt.execute(params![uri, track_json, context_uri, played_at])?;
                     newly_inserted.push((uri.clone(), *played_at));
                 }
             }

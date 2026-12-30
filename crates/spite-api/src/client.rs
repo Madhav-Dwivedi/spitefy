@@ -99,6 +99,22 @@ pub fn clamp_artist_albums_limit(limit: u32) -> u32 {
     limit.clamp(1, 10)
 }
 
+pub fn is_valid_spotify_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn validate_spotify_id<'a>(id: &'a str, kind: &str) -> Result<&'a str, ApiError> {
+    let trimmed = id.trim();
+    if is_valid_spotify_id(trimmed) {
+        Ok(trimmed)
+    } else {
+        Err(ApiError::Http {
+            status: 400,
+            message: format!("invalid Spotify {kind} ID"),
+        })
+    }
+}
+
 pub fn to_spotify_uri(kind: &str, id_or_uri: &str) -> String {
     let trimmed = id_or_uri.trim();
     if trimmed.starts_with("spotify:") {
@@ -118,6 +134,15 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
         .ok()
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct CoalesceKey {
+    client_id: String,
+    user_id: Option<String>,
+    path: String,
+    query: Vec<(String, String)>,
+    if_none_match: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 struct CoalescedGet {
     status: u16,
@@ -134,7 +159,7 @@ pub struct SpotifyApiClient {
     base_url: String,
     quota_blocked_until: Mutex<Option<Instant>>,
     rate_limited_until: Mutex<Option<Instant>>,
-    in_flight_gets: Arc<Mutex<HashMap<String, InFlightGetTx>>>,
+    in_flight_gets: Arc<Mutex<HashMap<CoalesceKey, InFlightGetTx>>>,
 }
 
 impl SpotifyApiClient {
@@ -152,7 +177,14 @@ impl SpotifyApiClient {
             proxy_url,
         )
         .build()
-        .unwrap_or_else(|_| Client::new());
+        .unwrap_or_else(|e| {
+            log::error!("SpotifyApiClient HTTP client build failed ({e}); failing closed");
+            let mut fc = Client::builder();
+            if let Ok(p) = reqwest::Proxy::all("http://127.0.0.1:0") {
+                fc = fc.proxy(p);
+            }
+            fc.build().expect("fail-closed reqwest client")
+        });
         Arc::new(Self {
             http,
             auth,
@@ -314,7 +346,14 @@ impl SpotifyApiClient {
     // Note: Personal quota counts 1 quota unit per requested item on batch endpoints.
     // -----------------------------------------------------------------------
 
+    pub fn reset_account_state(&self) {
+        self.in_flight_gets.lock().clear();
+        *self.quota_blocked_until.lock() = None;
+        *self.rate_limited_until.lock() = None;
+    }
+
     pub async fn track(&self, id: &str) -> Result<Track, ApiError> {
+        let id = validate_spotify_id(id, "track")?;
         self.get_json(&format!("/tracks/{id}"), &[]).await
     }
 
@@ -339,6 +378,7 @@ impl SpotifyApiClient {
     }
 
     pub async fn album(&self, id: &str) -> Result<Album, ApiError> {
+        let id = validate_spotify_id(id, "album")?;
         self.get_json(&format!("/albums/{id}"), &[]).await
     }
 
@@ -368,6 +408,7 @@ impl SpotifyApiClient {
         limit: u32,
         offset: u32,
     ) -> Result<Paging<SimpleTrack>, ApiError> {
+        let id = validate_spotify_id(id, "album")?;
         let limit_str = limit.clamp(1, 50).to_string();
         let offset_str = offset.to_string();
         self.get_json(
@@ -378,6 +419,7 @@ impl SpotifyApiClient {
     }
 
     pub async fn artist(&self, id: &str) -> Result<Artist, ApiError> {
+        let id = validate_spotify_id(id, "artist")?;
         self.get_json(&format!("/artists/{id}"), &[]).await
     }
 
@@ -408,6 +450,7 @@ impl SpotifyApiClient {
         limit: u32,
         offset: u32,
     ) -> Result<Paging<SimpleAlbum>, ApiError> {
+        let id = validate_spotify_id(id, "artist")?;
         let limit_str = clamp_artist_albums_limit(limit).to_string();
         let offset_str = offset.to_string();
         self.get_json(
@@ -584,11 +627,13 @@ impl SpotifyApiClient {
         id: &str,
         if_none_match: Option<&str>,
     ) -> Result<ConditionalResponse<Playlist>, ApiError> {
+        let id = validate_spotify_id(id, "playlist")?;
         self.get_json_conditional(&format!("/playlists/{id}"), &[], if_none_match)
             .await
     }
 
     pub async fn playlist(&self, id: &str) -> Result<Playlist, ApiError> {
+        let id = validate_spotify_id(id, "playlist")?;
         self.get_json(&format!("/playlists/{id}"), &[]).await
     }
 
@@ -598,6 +643,7 @@ impl SpotifyApiClient {
         limit: u32,
         offset: u32,
     ) -> Result<Paging<PlaylistTrackItem>, ApiError> {
+        let id = validate_spotify_id(id, "playlist")?;
         let limit_str = limit.clamp(1, 100).to_string();
         let offset_str = offset.to_string();
         self.get_json(
@@ -629,6 +675,7 @@ impl SpotifyApiClient {
         description: Option<&str>,
         public: Option<bool>,
     ) -> Result<(), ApiError> {
+        let id = validate_spotify_id(id, "playlist")?;
         let mut obj = serde_json::Map::new();
         if let Some(n) = name {
             obj.insert("name".to_owned(), Value::String(n.to_owned()));
@@ -650,6 +697,7 @@ impl SpotifyApiClient {
         uris: &[&str],
         position: Option<u32>,
     ) -> Result<SnapshotResponse, ApiError> {
+        let id = validate_spotify_id(id, "playlist")?;
         if uris.is_empty() {
             return Ok(SnapshotResponse::default());
         }
@@ -680,6 +728,7 @@ impl SpotifyApiClient {
         uris: &[&str],
         snapshot_id: Option<&str>,
     ) -> Result<SnapshotResponse, ApiError> {
+        let id = validate_spotify_id(id, "playlist")?;
         if uris.is_empty() {
             return Ok(SnapshotResponse::default());
         }
@@ -716,6 +765,7 @@ impl SpotifyApiClient {
         range_length: u32,
         snapshot_id: Option<&str>,
     ) -> Result<SnapshotResponse, ApiError> {
+        let id = validate_spotify_id(id, "playlist")?;
         let mut obj = serde_json::Map::new();
         obj.insert("range_start".to_owned(), json!(range_start));
         obj.insert("insert_before".to_owned(), json!(insert_before));
@@ -928,18 +978,17 @@ impl SpotifyApiClient {
         query: &[(&str, &str)],
         if_none_match: Option<&str>,
     ) -> Result<CoalescedGet, ApiError> {
-        let mut key = String::with_capacity(path.len() + 64);
-        key.push_str(path);
-        for (k, v) in query {
-            key.push('&');
-            key.push_str(k);
-            key.push('=');
-            key.push_str(v);
-        }
-        if let Some(etag) = if_none_match {
-            key.push('|');
-            key.push_str(etag);
-        }
+        let auth_status = self.auth.status();
+        let key = CoalesceKey {
+            client_id: auth_status.client_id,
+            user_id: auth_status.user_id,
+            path: path.to_owned(),
+            query: query
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            if_none_match: if_none_match.map(str::to_owned),
+        };
 
         let (leader_tx, mut follower_rx) = {
             let mut map = self.in_flight_gets.lock();
@@ -963,8 +1012,8 @@ impl SpotifyApiClient {
         }
 
         struct InFlightGuard {
-            map: Arc<Mutex<HashMap<String, InFlightGetTx>>>,
-            key: String,
+            map: Arc<Mutex<HashMap<CoalesceKey, InFlightGetTx>>>,
+            key: CoalesceKey,
         }
         impl Drop for InFlightGuard {
             fn drop(&mut self) {
@@ -1122,7 +1171,19 @@ impl SpotifyApiClient {
         body: Option<&B>,
         if_none_match: Option<&str>,
     ) -> Result<reqwest::Response, ApiError> {
-        let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
+        let mut parsed = url::Url::parse(self.base_url.trim_end_matches('/'))
+            .map_err(|e| ApiError::Network(format!("invalid API base URL: {e}")))?;
+        {
+            let mut segs = parsed
+                .path_segments_mut()
+                .map_err(|_| ApiError::Network("API base URL cannot be a base".to_owned()))?;
+            for seg in path.trim_start_matches('/').split('/') {
+                if !seg.is_empty() {
+                    segs.push(seg);
+                }
+            }
+        }
+        let url = parsed.to_string();
         let mut attempted_refresh = false;
         let mut failed_token: Option<String> = None;
         let mut rate_limit_retries = 0_u8;

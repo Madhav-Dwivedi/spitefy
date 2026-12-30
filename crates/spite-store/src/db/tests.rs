@@ -474,3 +474,48 @@ fn upgrade_from_v8_retains_playlist_membership_history_and_skip_counts() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn v10_schema_dedups_recent_spotify_and_upserts_playlist_pages() {
+    let store = Store::open_in_memory().unwrap();
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+
+    store
+        .record_play_at("spotify:track:real", "{}", None, 100)
+        .unwrap();
+    store
+        .record_play_at("spotify:imported:artist:title", "{}", None, 200)
+        .unwrap();
+    let sp = store.recent_spotify_history(10).unwrap();
+    assert_eq!(sp.len(), 1);
+    assert_eq!(sp[0].uri, "spotify:track:real");
+
+    store
+        .replace_playlist_snapshot("pl_paged", "s1", "{}", &["t0".into(), "t1".into()])
+        .unwrap();
+    store
+        .upsert_playlist_tracks_page("pl_paged", 2, &["t2".into(), "t3".into()])
+        .unwrap();
+    assert_eq!(
+        store.get_playlist_tracks("pl_paged").unwrap(),
+        vec!["t0", "t1", "t2", "t3"]
+    );
+
+    let (ins, dup, _) = store
+        .import_history_with_listened(
+            &[
+                ("spotify:track:x".into(), "{}".into(), None, 500, Some(42_000)),
+                ("spotify:track:x".into(), "{}".into(), None, 500, Some(99_000)),
+            ],
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!((ins, dup), (1, 1));
+    let row = store
+        .recent_history(10)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.uri == "spotify:track:x")
+        .unwrap();
+    assert_eq!(row.listened_ms, Some(42_000));
+}

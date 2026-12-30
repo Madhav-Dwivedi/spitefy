@@ -2,7 +2,7 @@ use rusqlite::Connection;
 
 use super::StoreError;
 
-pub(crate) const SCHEMA_VERSION: u32 = 9;
+pub(crate) const SCHEMA_VERSION: u32 = 10;
 
 pub(super) fn configure_and_migrate(conn: &mut Connection) -> Result<(), StoreError> {
     conn.execute_batch(
@@ -199,6 +199,42 @@ pub(super) fn configure_and_migrate(conn: &mut Connection) -> Result<(), StoreEr
         tx.execute_batch("ALTER TABLE play_history ADD COLUMN listened_ms INTEGER;
             CREATE TABLE imported_skips(uri TEXT NOT NULL, skipped_at INTEGER NOT NULL, PRIMARY KEY(uri, skipped_at));
             INSERT OR IGNORE INTO imported_skips SELECT track_uri,last_skipped_at FROM track_feedback WHERE last_skipped_at>0;")?;
+        tx.pragma_update(None, "user_version", 9_u32)?;
+        tx.commit()?;
+    }
+    if current_version < 10 {
+        let tx = conn.transaction()?;
+        // Remove pre-existing exact (uri, played_at) duplicates before creating the unique index,
+        // keeping the row with the largest listened_ms (or highest id).
+        tx.execute_batch(
+            "DELETE FROM play_history
+             WHERE id NOT IN (
+                 SELECT id FROM (
+                     SELECT id,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY uri, played_at
+                                ORDER BY COALESCE(listened_ms, -1) DESC, id DESC
+                            ) AS rn
+                     FROM play_history
+                 )
+                 WHERE rn = 1
+             );
+             DROP INDEX IF EXISTS idx_play_history_uri_played;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_play_history_uri_played_at
+                 ON play_history (uri, played_at);
+             CREATE INDEX IF NOT EXISTS idx_api_cache_expiry
+                 ON api_cache (updated_at + ttl_secs);
+             CREATE INDEX IF NOT EXISTS idx_discovery_uri_map_resolved
+                 ON discovery_uri_map (resolved_at);
+             CREATE INDEX IF NOT EXISTS idx_artist_releases_fetched
+                 ON artist_releases (fetched_at);
+             CREATE INDEX IF NOT EXISTS idx_similar_artists_updated
+                 ON similar_artists_cache (updated_at);
+             CREATE INDEX IF NOT EXISTS idx_audio_features_fetched
+                 ON audio_features_cache (source, fetched_at);
+             CREATE INDEX IF NOT EXISTS idx_playlist_snapshots_updated
+                 ON playlist_snapshots (updated_at);",
+        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
     }

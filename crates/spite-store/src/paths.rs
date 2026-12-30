@@ -114,8 +114,19 @@ fn migrate_database(src: &std::path::Path, dest: &std::path::Path) -> std::io::R
     if dest.try_exists()? {
         return Ok(());
     }
-    let source =
-        Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(Error::other)?;
+    let source = match Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(c) => c,
+        Err(ro_err) => {
+            // Uncheckpointed legacy WAL databases without a `-shm` index cannot recover read-only.
+            let rw = Connection::open_with_flags(
+                src,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|_| Error::other(ro_err))?;
+            let _ = rw.busy_timeout(std::time::Duration::from_secs(5));
+            rw
+        }
+    };
     let tmp = loop {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = dest.with_extension(format!("{}.{}.migrating", std::process::id(), seq));

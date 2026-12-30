@@ -320,7 +320,14 @@ impl SpotifyAuth {
             proxy_url,
         )
         .build()
-        .unwrap_or_else(|_| Client::new());
+        .unwrap_or_else(|e| {
+            log::error!("SpotifyAuth HTTP client build failed ({e}); failing closed");
+            let mut fc = Client::builder();
+            if let Ok(p) = reqwest::Proxy::all("http://127.0.0.1:0") {
+                fc = fc.proxy(p);
+            }
+            fc.build().expect("fail-closed reqwest client")
+        });
         Arc::new(Self {
             http,
             redirect_uri: REDIRECT_URI.to_owned(),
@@ -609,8 +616,13 @@ impl SpotifyAuth {
             (grant.client_id.clone(), grant)
         };
 
+        let mut matched_error: Option<String> = None;
         match self.refresh_grant(&client_id, &existing_grant).await {
             Ok(updated) => {
+                // Hold op_lock across checking session state + vault.save so concurrent
+                // disconnect()/configure_client_id()/start_authorization() cannot race
+                // and have its keyring state overwritten by a stale refresh.
+                let _op = self.op_lock.lock().await;
                 let still_current = {
                     let session = self.session.lock();
                     session.client_id == client_id
@@ -629,24 +641,14 @@ impl SpotifyAuth {
                 }
                 let token = updated.access_token.clone();
                 let mut session = self.session.lock();
-                if session.client_id == client_id
-                    && session
-                        .grant
-                        .as_ref()
-                        .is_some_and(|g| g.refresh_token == existing_grant.refresh_token)
-                {
-                    session.grant = Some(updated);
-                    session.error = None;
-                    self.publish_status(&session);
-                    Ok(token)
-                } else {
-                    Err(TokenError::NotAuthenticated(
-                        "Spotify session changed during token refresh.".to_owned(),
-                    ))
-                }
+                session.grant = Some(updated);
+                session.error = None;
+                self.publish_status(&session);
+                Ok(token)
             }
             Err(err) => {
                 if err.invalid_grant {
+                    let _op = self.op_lock.lock().await;
                     let still_current = {
                         let mut session = self.session.lock();
                         let matches = session.client_id == client_id
@@ -658,12 +660,14 @@ impl SpotifyAuth {
                             session.grant = None;
                             session.error = Some(err.message.clone());
                             self.publish_status(&session);
+                            matched_error = Some(err.message.clone());
                         }
                         matches
                     };
                     if still_current {
                         let _ = self.vault.erase().await;
                     }
+                    let _ = matched_error;
                     Err(TokenError::NotAuthenticated(err.message))
                 } else {
                     Err(TokenError::Transient(err.message))
@@ -724,6 +728,16 @@ impl SpotifyAuth {
         let exchanged = self.exchange_code(&client_id, &verifier, &code).await;
         match exchanged {
             Ok(grant) => {
+                // Serialize vault.save with disconnect()/configure_client_id()/start_authorization()
+                // and verify this flow is still active before writing to the OS keyring.
+                let _op = self.op_lock.lock().await;
+                let still_pending = {
+                    let session = self.session.lock();
+                    session.pending.as_ref().is_some_and(|p| p.id == flow_id)
+                };
+                if !still_pending {
+                    return;
+                }
                 if let Err(err) = self.vault.save(&grant).await {
                     self.fail_pending_flow(flow_id, err);
                     return;
@@ -916,6 +930,7 @@ async fn await_callback(
 ) -> Result<String, CallbackError> {
     let deadline = tokio::time::sleep(AUTH_TIMEOUT);
     tokio::pin!(deadline);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<CallbackOutcome>(8);
     loop {
         tokio::select! {
             biased;
@@ -927,27 +942,41 @@ async fn await_callback(
                 drop(listener);
                 return Err(CallbackError::Failed("Spotify sign-in timed out after 5 minutes.".to_owned()));
             }
+            outcome = rx.recv() => {
+                match outcome {
+                    Some(CallbackOutcome::Code(code)) => {
+                        drop(listener);
+                        return Ok(code);
+                    }
+                    Some(CallbackOutcome::Rejected(msg)) => {
+                        drop(listener);
+                        return Err(CallbackError::Failed(msg));
+                    }
+                    Some(CallbackOutcome::Ignore) | Some(CallbackOutcome::StaleState(_)) | None => {}
+                }
+            }
             accepted = listener.accept() => {
                 let Ok((mut stream, _)) = accepted else {
                     return Err(CallbackError::Failed("OAuth callback listener closed unexpectedly.".to_owned()));
                 };
-                match read_callback_request(&mut stream, expected_state).await {
-                    CallbackOutcome::Ignore => continue,
-                    CallbackOutcome::StaleState(msg) => {
-                        let _ = write_callback_html(&mut stream, false, &msg).await;
-                        continue;
+                let expected = expected_state.to_owned();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let outcome = read_callback_request(&mut stream, &expected).await;
+                    match &outcome {
+                        CallbackOutcome::StaleState(msg) => {
+                            let _ = write_callback_html(&mut stream, false, msg).await;
+                        }
+                        CallbackOutcome::Code(_) => {
+                            let _ = write_callback_html(&mut stream, true, "Signed in to spitefy. You can close this tab.").await;
+                        }
+                        CallbackOutcome::Rejected(msg) => {
+                            let _ = write_callback_html(&mut stream, false, msg).await;
+                        }
+                        CallbackOutcome::Ignore => {}
                     }
-                    CallbackOutcome::Code(code) => {
-                        let _ = write_callback_html(&mut stream, true, "Signed in to spitefy. You can close this tab.").await;
-                        drop(listener);
-                        return Ok(code);
-                    }
-                    CallbackOutcome::Rejected(msg) => {
-                        let _ = write_callback_html(&mut stream, false, &msg).await;
-                        drop(listener);
-                        return Err(CallbackError::Failed(msg));
-                    }
-                }
+                    let _ = tx.send(outcome).await;
+                });
             }
         }
     }
@@ -961,12 +990,27 @@ enum CallbackOutcome {
 }
 
 async fn read_callback_request(stream: &mut TcpStream, expected_state: &str) -> CallbackOutcome {
-    let mut buf = vec![0_u8; 8192];
-    let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => n,
-        _ => return CallbackOutcome::Ignore,
-    };
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    let read_res = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(2).any(|w| w == b"\r\n") || buf.len() >= 8192 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+    if (read_res.is_err() && buf.is_empty()) || buf.is_empty() {
+        return CallbackOutcome::Ignore;
+    }
+    let req = String::from_utf8_lossy(&buf[..buf.len().min(8192)]);
     let first_line = req.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let Some(method) = parts.next() else {

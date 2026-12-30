@@ -32,6 +32,7 @@ const MIN_CACHE_SIZE_MB: u64 = 100;
 const WS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_DISCOVERY_POLL: Duration = Duration::from_millis(50);
 const MAX_CRASH_RETRIES: u32 = 3;
+const MAX_ARCHIVE_BYTES: usize = 150 * 1024 * 1024;
 const API_KEY_MARKER: &str = ".spite_fy_api_key_ready";
 const RELEASE_TAG_FILE: &str = ".release_tag";
 
@@ -134,6 +135,8 @@ pub struct SoloistConfig {
     pub cache_limit_mb: u64,
     pub initial_volume: u8,
     pub audio_device_id: Option<String>,
+    pub proxy_mode: String,
+    pub proxy_url: String,
 }
 
 impl SoloistConfig {
@@ -144,6 +147,8 @@ impl SoloistConfig {
             cache_limit_mb: 0,
             initial_volume: 100,
             audio_device_id: None,
+            proxy_mode: "system".to_owned(),
+            proxy_url: String::new(),
         }
     }
 }
@@ -246,7 +251,43 @@ pub struct SoloistManager {
     cache_limit_mb: AtomicU64,
     initial_volume: AtomicU8,
     audio_device_id: Mutex<Option<String>>,
+    cached_device_id: Mutex<Option<String>>,
     vault: Arc<dyn KeyVault>,
+}
+
+fn build_soloist_http(proxy_mode: &str, proxy_url: &str) -> reqwest::Client {
+    let builder = reqwest::Client::builder()
+        .user_agent("spitefy/0.2.0")
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120));
+    let configured = match proxy_mode.trim().to_ascii_lowercase().as_str() {
+        "none" => builder.no_proxy(),
+        "manual" => {
+            let trimmed = proxy_url.trim();
+            match reqwest::Proxy::all(trimmed) {
+                Ok(p) => {
+                    builder.proxy(p.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1")))
+                }
+                Err(e) => {
+                    log::error!("Invalid manual proxy URL '{trimmed}' for Soloist: {e}; failing closed");
+                    let mut fc = reqwest::Client::builder();
+                    if let Ok(p) = reqwest::Proxy::all("http://127.0.0.1:0") {
+                        fc = fc.proxy(p);
+                    }
+                    fc
+                }
+            }
+        }
+        _ => builder,
+    };
+    configured.build().unwrap_or_else(|e| {
+        log::error!("Soloist HTTP client build failed ({e}); failing closed");
+        let mut fc = reqwest::Client::builder();
+        if let Ok(p) = reqwest::Proxy::all("http://127.0.0.1:0") {
+            fc = fc.proxy(p);
+        }
+        fc.build().expect("fail-closed reqwest client")
+    })
 }
 
 impl SoloistManager {
@@ -268,12 +309,11 @@ impl SoloistManager {
             SoloistStatus::initial(supported, installed, has_api_key, device_name.clone());
         let (status_tx, _) = watch::channel(initial);
         let (events_tx, _) = broadcast::channel(128);
-        let http = reqwest::Client::builder()
-            .user_agent("spitefy/0.2.0")
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = build_soloist_http(&config.proxy_mode, &config.proxy_url);
+        let cached_device_id = std::fs::read_to_string(paths.data_dir.join(".device_id"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Arc::new(Self {
             paths,
             configured_device_name: device_name,
@@ -287,6 +327,7 @@ impl SoloistManager {
             cache_limit_mb: AtomicU64::new(config.cache_limit_mb),
             initial_volume: AtomicU8::new(config.initial_volume.min(100)),
             audio_device_id: Mutex::new(config.audio_device_id.filter(|s| !s.trim().is_empty())),
+            cached_device_id: Mutex::new(cached_device_id),
             vault,
         })
     }
@@ -329,10 +370,17 @@ impl SoloistManager {
     }
 
     pub fn device_id(&self) -> Option<String> {
-        std::fs::read_to_string(self.paths.data_dir.join(".device_id"))
+        self.cached_device_id.lock().clone()
+    }
+
+    fn refresh_cached_device_id(&self) {
+        let id = std::fs::read_to_string(self.paths.data_dir.join(".device_id"))
             .ok()
             .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+        if id.is_some() {
+            *self.cached_device_id.lock() = id;
+        }
     }
 
     pub async fn activate_and_wait(&self, timeout: Duration) -> Result<bool, SoloistError> {
@@ -712,6 +760,7 @@ impl SoloistManager {
         let staged = dest.with_extension("staged");
         let binary_name = build.binary_name;
         let staged_for_extract = staged.clone();
+        let _install_guard = self.binary_install.lock().await;
         let extracted = tokio::task::spawn_blocking(move || -> Result<String, String> {
             let _ = std::fs::remove_file(&staged_for_extract);
             extract_binary_from_archive(&bytes, binary_name, &staged_for_extract)?;
@@ -720,6 +769,7 @@ impl SoloistManager {
         })
         .await
         .map_err(|e| SoloistError::Failed(format!("Soloist extraction task failed: {e}")))?;
+        drop(_install_guard);
 
         let version = match extracted {
             Ok(v) => v,
@@ -945,7 +995,7 @@ impl SoloistManager {
             s.error.clear();
         });
         log::info!("downloading Spotify Soloist from {url}");
-        let response = self
+        let mut response = self
             .http
             .get(url)
             .send()
@@ -958,11 +1008,27 @@ impl SoloistManager {
             ));
         }
         let release_tag = response_release_tag(&response);
-        let bytes = response
-            .bytes()
+        if let Some(len) = response.content_length()
+            && len > MAX_ARCHIVE_BYTES as u64
+        {
+            return Err(format!(
+                "Spotify Soloist archive exceeds maximum allowed size ({MAX_ARCHIVE_BYTES} bytes)."
+            ));
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|e| format!("Could not read Spotify Soloist download: {e}"))?;
-        Ok((bytes.to_vec(), release_tag))
+            .map_err(|e| format!("Could not read Spotify Soloist download: {e}"))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_ARCHIVE_BYTES {
+                return Err(format!(
+                    "Spotify Soloist archive exceeds maximum allowed size ({MAX_ARCHIVE_BYTES} bytes)."
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok((buf, release_tag))
     }
 
     async fn download_and_extract(&self, phase: SoloistState) -> Result<String, String> {
@@ -1075,8 +1141,7 @@ impl SoloistManager {
             configure_hidden(&mut cmd);
 
             let (stdout, stderr) = {
-                let mut ctl = self.control.lock();
-                if ctl.stopping() {
+                if self.control.lock().stopping() {
                     return;
                 }
                 let mut child = match cmd.spawn() {
@@ -1093,6 +1158,14 @@ impl SoloistManager {
                     j.assign_child(&child);
                 }
                 let pipes = (child.stdout.take(), child.stderr.take());
+                let mut ctl = self.control.lock();
+                if ctl.stopping() {
+                    if let Some(j) = job {
+                        j.terminate();
+                    }
+                    let _ = child.start_kill();
+                    return;
+                }
                 ctl.job = job;
                 ctl.child = Some(child);
                 pipes
@@ -1294,7 +1367,13 @@ impl SoloistManager {
             (ctl.job.take(), ctl.child.take())
         };
         if let Some(mut proc) = child {
-            let signaled = proc.id().is_some_and(send_graceful_stop);
+            let signaled = if let Some(pid) = proc.id() {
+                tokio::task::spawn_blocking(move || send_graceful_stop(pid))
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             let exited_gracefully = if signaled {
                 tokio::time::timeout(Duration::from_millis(2500), proc.wait())
                     .await
@@ -1394,6 +1473,7 @@ impl SoloistManager {
 
         let (mut write, mut read) = stream.split();
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SoloistCommand>(64);
+        self.refresh_cached_device_id();
         {
             let mut ctl = self.control.lock();
             if ctl.stopping() {
@@ -1452,6 +1532,7 @@ impl SoloistManager {
                 is_active,
                 device_name,
             } => {
+                self.refresh_cached_device_id();
                 self.update_status(|s| {
                     s.logged_in = *logged_in;
                     s.is_active = *is_active;

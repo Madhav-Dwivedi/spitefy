@@ -85,8 +85,7 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool, accent: Color32) -> Respon
         if stroke != Stroke::NONE {
             p.rect_stroke(draw_rect, CornerRadius::same(r), stroke, StrokeKind::Inside);
         }
-        let g = p.layout_no_wrap(label.to_owned(), fonts::weighted(w, 13.0), text_col);
-        p.galley(draw_rect.center() - g.size() * 0.5, g, text_col);
+        fonts::paint_centered(p, draw_rect.center(), galley, text_col);
     }
 
     if resp.hovered() {
@@ -109,8 +108,7 @@ pub fn primary_btn(ui: &mut Ui, label: &str, accent: Color32) -> Response {
     if ui.is_rect_visible(rect) {
         let fill = theme::lerp_color(accent, Color32::WHITE, 0.08 * hv);
         ui.painter().rect_filled(rect, r, fill);
-        ui.painter()
-            .galley(rect.center() - galley.size() * 0.5, galley, fg);
+        fonts::paint_centered(ui.painter(), rect.center(), galley, fg);
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -123,7 +121,7 @@ pub fn secondary_btn(ui: &mut Ui, label: &str) -> Response {
     let r = CornerRadius::same(preset::active().chrome.radius.clamp(6.0, 28.0) as u8);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), fonts::semibold(13.0), fg);
+        .layout_no_wrap(label.to_owned(), fonts::semibold(13.5), fg);
     let (rect, resp) = ui.allocate_exact_size(
         vec2((galley.size().x + 26.0).max(68.0), 34.0),
         Sense::click(),
@@ -151,8 +149,7 @@ pub fn secondary_btn(ui: &mut Ui, label: &str) -> Response {
                 StrokeKind::Inside,
             );
         }
-        ui.painter()
-            .galley(rect.center() - galley.size() * 0.5, galley, fg);
+        fonts::paint_centered(ui.painter(), rect.center(), galley, fg);
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -192,13 +189,7 @@ pub fn ghost_icon_btn_colored(
             );
         }
         let col = theme::lerp_color(idle_col, hover_col, hv);
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            glyph.to_string(),
-            fonts::icon_font(glyph_px),
-            col,
-        );
+        fonts::paint_icon(ui.painter(), rect.center(), glyph, glyph_px, col);
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -233,7 +224,8 @@ pub fn link_label(ui: &mut Ui, text: &str, color: Color32, size: f32) -> Respons
         } else {
             (galley, color)
         };
-        ui.painter().galley(rect.min, draw_gal, draw_col);
+        ui.painter()
+            .galley(rect.min + vec2(0.0, 1.0), draw_gal, draw_col);
         if hovered {
             ui.painter().hline(
                 rect.left()..=rect.right(),

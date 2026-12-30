@@ -119,11 +119,11 @@ pub(super) fn draw_appearance(
                                     vec2(22.0, 22.0),
                                 );
                                 painter.circle_filled(badge.center(), 11.0, accent);
-                                painter.text(
+                                fonts::paint_icon(
+                                    painter,
                                     badge.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    icon::CHECK.to_string(),
-                                    fonts::icon_font(12.5),
+                                    icon::CHECK,
+                                    12.5,
                                     theme::on_fill(accent),
                                 );
                             }
@@ -424,6 +424,18 @@ pub(super) fn draw_window(
                 ));
             });
         });
+        #[cfg(windows)]
+        if widgets::secondary_btn(ui, "Register Start menu shortcut")
+            .on_hover_text(
+                "Fix ‘Unknown app’ in Windows media controls for this portable copy of spitefy.",
+            )
+            .clicked()
+        {
+            match crate::win_identity::register_shortcut() {
+                Ok(()) => state.set_toast("Start menu shortcut registered. Restart spitefy to refresh Windows media controls."),
+                Err(err) => state.set_toast(format!("Could not register shortcut. {err}")),
+            }
+        }
         ui.add_space(12.0);
 
         widgets::row_centered(ui, 36.0, |ui| {

@@ -403,11 +403,11 @@ impl SpiteApp {
                                                     theme::text_faint(),
                                                 );
                                             } else if hv > 0.05 {
-                                                p.text(
+                                                fonts::paint_icon(
+                                                    p,
                                                     pos2(rect.right() - 14.0, rect.center().y),
-                                                    egui::Align2::CENTER_CENTER,
-                                                    icon::PLUS.to_string(),
-                                                    fonts::icon_font(14.0),
+                                                    icon::PLUS,
+                                                    14.0,
                                                     theme::accent_fg(accent),
                                                 );
                                             }

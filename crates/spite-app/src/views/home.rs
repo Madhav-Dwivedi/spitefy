@@ -176,39 +176,34 @@ fn draw_recent_playlists_section(
             "home_quick_playlists",
             "Recently Played Playlists",
             Some("Jump back in"),
-            192.0,
-            |ui| {
-                for pl in &pls {
-                    let is_playing = playing_ctx == pl.uri;
-                    let card = widgets::media_card(
-                        ui,
-                        covers,
-                        ("home_pl", &pl.id),
-                        148.0,
-                        &pl.name,
-                        &format!("{} tracks", pl.track_count),
-                        &pl.cover_url,
-                        false,
-                        is_playing,
-                        accent,
-                    );
-                    if card.play {
-                        reqs.push(UiRequest::PlayUri(pl.uri.clone()));
-                    } else if card.open {
-                        state.loading_detail = true;
-                        state.navigate(Route::Playlist(pl.id.clone()));
-                        reqs.push(UiRequest::LoadPlaylist(pl.id.clone()));
-                    } else if card.menu {
-                        let pos = card
-                            .menu_pos
-                            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                            .unwrap_or(ui.cursor().min);
-                        state.open_context_menu(
-                            ui.ctx(),
-                            pos,
-                            ContextMenuTarget::Playlist(pl.clone()),
-                        );
-                    }
+            148.0,
+            &pls,
+            |ui, pl, card_w| {
+                let is_playing = playing_ctx == pl.uri;
+                let card = widgets::media_card(
+                    ui,
+                    covers,
+                    ("home_pl", &pl.id),
+                    card_w,
+                    &pl.name,
+                    &format!("{} tracks", pl.track_count),
+                    &pl.cover_url,
+                    false,
+                    is_playing,
+                    accent,
+                );
+                if card.play {
+                    reqs.push(UiRequest::PlayUri(pl.uri.clone()));
+                } else if card.open {
+                    state.loading_detail = true;
+                    state.navigate(Route::Playlist(pl.id.clone()));
+                    reqs.push(UiRequest::LoadPlaylist(pl.id.clone()));
+                } else if card.menu {
+                    let pos = card
+                        .menu_pos
+                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        .unwrap_or(ui.cursor().min);
+                    state.open_context_menu(ui.ctx(), pos, ContextMenuTarget::Playlist(pl.clone()));
                 }
             },
         );
@@ -454,39 +449,34 @@ fn draw_saved_albums_section(
             "home_saved_albums",
             "Saved Albums",
             Some("From your library"),
-            192.0,
-            |ui| {
-                for alb in &albums {
-                    let is_playing = playing_ctx == alb.uri;
-                    let card = widgets::media_card(
-                        ui,
-                        covers,
-                        ("home_alb", &alb.id),
-                        148.0,
-                        &alb.name,
-                        &alb.artists.join(", "),
-                        &alb.cover_url,
-                        false,
-                        is_playing,
-                        accent,
-                    );
-                    if card.play {
-                        reqs.push(UiRequest::PlayUri(alb.uri.clone()));
-                    } else if card.open {
-                        state.loading_detail = true;
-                        state.navigate(Route::Album(alb.id.clone()));
-                        reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
-                    } else if card.menu {
-                        let pos = card
-                            .menu_pos
-                            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                            .unwrap_or(ui.cursor().min);
-                        state.open_context_menu(
-                            ui.ctx(),
-                            pos,
-                            ContextMenuTarget::Album(alb.clone()),
-                        );
-                    }
+            148.0,
+            &albums,
+            |ui, alb, card_w| {
+                let is_playing = playing_ctx == alb.uri;
+                let card = widgets::media_card(
+                    ui,
+                    covers,
+                    ("home_alb", &alb.id),
+                    card_w,
+                    &alb.name,
+                    &alb.artists.join(", "),
+                    &alb.cover_url,
+                    false,
+                    is_playing,
+                    accent,
+                );
+                if card.play {
+                    reqs.push(UiRequest::PlayUri(alb.uri.clone()));
+                } else if card.open {
+                    state.loading_detail = true;
+                    state.navigate(Route::Album(alb.id.clone()));
+                    reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
+                } else if card.menu {
+                    let pos = card
+                        .menu_pos
+                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        .unwrap_or(ui.cursor().min);
+                    state.open_context_menu(ui.ctx(), pos, ContextMenuTarget::Album(alb.clone()));
                 }
             },
         );
@@ -522,39 +512,38 @@ fn draw_top_artists_section(
             "home_top_artists",
             "Top Artists",
             Some("Your heavy rotation"),
-            180.0,
-            |ui| {
-                for artist in &artists {
-                    let is_playing = playing_ctx == artist.uri;
-                    let card = widgets::media_card(
-                        ui,
-                        covers,
-                        ("home_art", &artist.id),
-                        136.0,
-                        &artist.name,
-                        "Artist",
-                        &artist.image_url,
-                        true,
-                        is_playing,
-                        accent,
+            136.0,
+            &artists,
+            |ui, artist, card_w| {
+                let is_playing = playing_ctx == artist.uri;
+                let card = widgets::media_card(
+                    ui,
+                    covers,
+                    ("home_art", &artist.id),
+                    card_w,
+                    &artist.name,
+                    "Artist",
+                    &artist.image_url,
+                    true,
+                    is_playing,
+                    accent,
+                );
+                if card.play {
+                    reqs.push(UiRequest::PlayUri(artist.uri.clone()));
+                } else if card.open {
+                    state.loading_detail = true;
+                    state.navigate(Route::Artist(artist.id.clone()));
+                    reqs.push(UiRequest::LoadArtist(artist.id.clone()));
+                } else if card.menu {
+                    let pos = card
+                        .menu_pos
+                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        .unwrap_or(ui.cursor().min);
+                    state.open_context_menu(
+                        ui.ctx(),
+                        pos,
+                        ContextMenuTarget::Artist(artist.clone()),
                     );
-                    if card.play {
-                        reqs.push(UiRequest::PlayUri(artist.uri.clone()));
-                    } else if card.open {
-                        state.loading_detail = true;
-                        state.navigate(Route::Artist(artist.id.clone()));
-                        reqs.push(UiRequest::LoadArtist(artist.id.clone()));
-                    } else if card.menu {
-                        let pos = card
-                            .menu_pos
-                            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                            .unwrap_or(ui.cursor().min);
-                        state.open_context_menu(
-                            ui.ctx(),
-                            pos,
-                            ContextMenuTarget::Artist(artist.clone()),
-                        );
-                    }
                 }
             },
         );
@@ -765,34 +754,33 @@ pub fn draw_made_for_you_shelf(
         salt,
         "Made For You",
         Some("Daylist & Daily Mixes from your listening"),
-        192.0,
-        |ui| {
-            for mix in filtered {
-                let art_url = mix.cover_urls.first().map(String::as_str).unwrap_or("");
-                let is_playing =
-                    !current_uri.is_empty() && mix.tracks.iter().any(|t| t.uri == current_uri);
-                let card = widgets::media_card(
-                    ui,
-                    covers,
-                    (salt, &mix.id),
-                    148.0,
-                    &mix.title,
-                    &mix.subtitle,
-                    art_url,
-                    false,
-                    is_playing,
-                    accent,
-                );
-                if card.play && !mix.tracks.is_empty() {
-                    let uris: Vec<String> = mix.tracks.iter().map(|t| t.uri.clone()).collect();
-                    reqs.push(UiRequest::PlayTrackList {
-                        uris,
-                        start_index: 0,
-                    });
-                } else if card.open {
-                    state.active_mix = Some(mix.clone());
-                    state.navigate(Route::Mix(mix.id.clone()));
-                }
+        148.0,
+        &filtered,
+        |ui, &mix, card_w| {
+            let art_url = mix.cover_urls.first().map(String::as_str).unwrap_or("");
+            let is_playing =
+                !current_uri.is_empty() && mix.tracks.iter().any(|t| t.uri == current_uri);
+            let card = widgets::media_card(
+                ui,
+                covers,
+                (salt, &mix.id),
+                card_w,
+                &mix.title,
+                &mix.subtitle,
+                art_url,
+                false,
+                is_playing,
+                accent,
+            );
+            if card.play && !mix.tracks.is_empty() {
+                let uris: Vec<String> = mix.tracks.iter().map(|t| t.uri.clone()).collect();
+                reqs.push(UiRequest::PlayTrackList {
+                    uris,
+                    start_index: 0,
+                });
+            } else if card.open {
+                state.active_mix = Some(mix.clone());
+                state.navigate(Route::Mix(mix.id.clone()));
             }
         },
     );

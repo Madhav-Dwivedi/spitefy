@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, RichText};
 
@@ -127,7 +127,6 @@ static LIGHT: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("light".i
 static EXTRABOLD: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("extrabold".into()));
 static ICONS: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("icons".into()));
 
-static INSTALLED_UI_KEY: Mutex<Option<&'static str>> = Mutex::new(None);
 #[cfg(windows)]
 static SYS_FONTS_CACHE: OnceLock<Vec<(&'static str, Arc<FontData>)>> = OnceLock::new();
 #[cfg(windows)]
@@ -195,14 +194,12 @@ pub fn install_for_preset(ctx: &egui::Context, preset: &Preset) {
 }
 
 pub fn install_ui_font(ctx: &egui::Context, ui_key: &'static str) {
-    {
-        let mut cur = INSTALLED_UI_KEY.lock().unwrap();
-        if *cur == Some(ui_key) {
-            return;
-        }
-        *cur = Some(ui_key);
+    // Font definitions belong to the context. A second window or test
+    // context still needs its own icon family even with the same preset.
+    let installed = egui::Id::unique("spitefy_installed_ui_font");
+    if ctx.data(|data| data.get_temp::<&'static str>(installed)) == Some(ui_key) {
+        return;
     }
-
     let mut defs = FontDefinitions::default();
     let egui_default = defs
         .families
@@ -287,6 +284,7 @@ pub fn install_ui_font(ctx: &egui::Context, ui_key: &'static str) {
     }
 
     ctx.set_fonts(defs);
+    ctx.data_mut(|data| data.insert_temp(installed, ui_key));
 }
 
 pub fn regular(size: f32) -> FontId {
@@ -338,6 +336,35 @@ pub fn weighted(w: Weight, size: f32) -> FontId {
 
 pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
+}
+
+/// The line box includes leading and side bearings. Position the actual
+/// painted pixels in the control, then snap once at the current display scale.
+pub fn paint_centered(
+    p: &egui::Painter,
+    center: egui::Pos2,
+    galley: Arc<egui::Galley>,
+    color: Color32,
+) {
+    use egui::emath::GuiRounding as _;
+    let bounds = galley.mesh_bounds;
+    if bounds.is_positive() && bounds.is_finite() {
+        let origin = (center - bounds.center().to_vec2()).round_to_pixels(p.pixels_per_point());
+        p.galley_with_override_text_color(origin, galley, color);
+    }
+}
+
+pub fn paint_icon(p: &egui::Painter, center: egui::Pos2, glyph: char, size: f32, color: Color32) {
+    let galley = p.layout_no_wrap(glyph.to_string(), icon_font(size), color);
+    paint_centered(p, center, galley, color);
+}
+
+/// Allocate a square slot so inline icons share the row center with nearby buttons.
+pub fn inline_icon(ui: &mut egui::Ui, glyph: char, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size.ceil()), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        paint_icon(ui.painter(), rect.center(), glyph, size, color);
+    }
 }
 
 pub fn icon_font(size: f32) -> FontId {

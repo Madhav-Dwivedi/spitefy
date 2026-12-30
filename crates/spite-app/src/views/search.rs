@@ -318,13 +318,19 @@ pub fn draw(
         .cloned()
         .collect();
     if matches!(state.search_scope, 0 | 3) && !artists.is_empty() {
-        widgets::horizontal_shelf(ui, "search_artists", "Artists", None, 180.0, |ui| {
-            for artist in &artists {
+        widgets::horizontal_shelf(
+            ui,
+            "search_artists",
+            "Artists",
+            None,
+            136.0,
+            &artists,
+            |ui, artist, card_w| {
                 let card = widgets::media_card(
                     ui,
                     covers,
                     ("search_art", &artist.id),
-                    136.0,
+                    card_w,
                     &artist.name,
                     "Artist",
                     &artist.image_url,
@@ -349,8 +355,8 @@ pub fn draw(
                         ContextMenuTarget::Artist(artist.clone()),
                     );
                 }
-            }
-        });
+            },
+        );
         if let Some(next_off) = state.search.artists_next_offset {
             ui.add_space(6.0);
             if widgets::secondary_btn(ui, "Load more artists").clicked() && !state.loading_more {
@@ -373,13 +379,19 @@ pub fn draw(
         .cloned()
         .collect();
     if matches!(state.search_scope, 0 | 4) && !albums.is_empty() {
-        widgets::horizontal_shelf(ui, "search_albums", "Albums", None, 192.0, |ui| {
-            for alb in &albums {
+        widgets::horizontal_shelf(
+            ui,
+            "search_albums",
+            "Albums",
+            None,
+            148.0,
+            &albums,
+            |ui, alb, card_w| {
                 let card = widgets::media_card(
                     ui,
                     covers,
                     ("search_alb", &alb.id),
-                    148.0,
+                    card_w,
                     &alb.name,
                     &alb.artists.join(", "),
                     &alb.cover_url,
@@ -400,8 +412,8 @@ pub fn draw(
                         .unwrap_or(ui.cursor().min);
                     state.open_context_menu(ui.ctx(), pos, ContextMenuTarget::Album(alb.clone()));
                 }
-            }
-        });
+            },
+        );
         if let Some(next_off) = state.search.albums_next_offset {
             ui.add_space(6.0);
             if widgets::secondary_btn(ui, "Load more albums").clicked() && !state.loading_more {
@@ -424,13 +436,19 @@ pub fn draw(
         .cloned()
         .collect();
     if matches!(state.search_scope, 0 | 5) && !pls.is_empty() {
-        widgets::horizontal_shelf(ui, "search_playlists", "Playlists", None, 192.0, |ui| {
-            for pl in &pls {
+        widgets::horizontal_shelf(
+            ui,
+            "search_playlists",
+            "Playlists",
+            None,
+            148.0,
+            &pls,
+            |ui, pl, card_w| {
                 let card = widgets::media_card(
                     ui,
                     covers,
                     ("search_pl", &pl.id),
-                    148.0,
+                    card_w,
                     &pl.name,
                     &format!("{} tracks", pl.track_count),
                     &pl.cover_url,
@@ -451,8 +469,8 @@ pub fn draw(
                         .unwrap_or(ui.cursor().min);
                     state.open_context_menu(ui.ctx(), pos, ContextMenuTarget::Playlist(pl.clone()));
                 }
-            }
-        });
+            },
+        );
         if let Some(next_off) = state.search.playlists_next_offset {
             ui.add_space(6.0);
             if widgets::secondary_btn(ui, "Load more playlists").clicked() && !state.loading_more {

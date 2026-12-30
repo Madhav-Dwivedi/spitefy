@@ -139,15 +139,11 @@ pub(super) fn draw_devices(
                     let jam = &state.app.jam;
                     widgets::row_centered(ui, 24.0, |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(
-                            egui::RichText::new(icon::USERS.to_string())
-                                .font(fonts::icon_font(15.0))
-                                .color(if jam.is_active() {
+                        fonts::inline_icon(ui, icon::USERS, 15.0, if jam.is_active() {
                                     theme::accent_fg(accent)
                                 } else {
                                     theme::text_dim()
-                                }),
-                        );
+                                });
                         ui.label(fonts::rich_semibold(
                             "Spotify Jam Companion",
                             14.0,
@@ -313,15 +309,11 @@ pub(super) fn draw_devices(
                             ui.set_min_width(ui.available_width());
                             widgets::row_centered(ui, 34.0, |ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
-                                ui.label(
-                                    egui::RichText::new(icon::MONITOR_SPEAKER.to_string())
-                                        .font(fonts::icon_font(16.0))
-                                        .color(if is_cur {
+                                fonts::inline_icon(ui, icon::MONITOR_SPEAKER, 16.0, if is_cur {
                                             theme::accent_fg(accent)
                                         } else {
                                             theme::text_dim()
-                                        }),
-                                );
+                                        });
                                 ui.vertical(|ui| {
                                     ui.label(fonts::rich_semibold(
                                         widgets::ellipsis(&dev.name, 20),

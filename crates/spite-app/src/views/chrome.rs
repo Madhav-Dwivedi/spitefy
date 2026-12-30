@@ -149,86 +149,15 @@ pub(super) fn draw_top_bar(
                     || state.loading_library
                     || state.loading_search
                     || state.loading_detail;
-                let right_reserve = r_gap
-                    + 170.0
-                    + if state.app.soloist.state == spite_soloist::SoloistState::Ready {
-                        64.0
-                    } else {
-                        0.0
-                    }
-                    + if state.app.jam.is_active() { 96.0 } else { 0.0 }
-                    + if loading_any { 28.0 } else { 0.0 };
-                let home_btn_w = if state.app.settings.centered_search {
-                    38.0
-                } else {
-                    0.0
-                };
-                let avail_for_search =
-                    (rect.right() - right_reserve - ui.cursor().left() - 16.0 - home_btn_w)
-                        .max(150.0);
-                let max_search_w = sl.max_px.clamp(240.0, 460.0);
-                let search_w = if state.app.settings.centered_search {
-                    (rect.width() * 0.34)
-                        .clamp(200.0, max_search_w)
-                        .min(avail_for_search)
-                } else {
-                    (rect.width() * 0.28)
-                        .clamp(180.0, 340.0)
-                        .min(avail_for_search)
-                };
-                if state.app.settings.centered_search {
-                    let ideal_pad =
-                        (rect.center().x - search_w * 0.5 - home_btn_w - ui.cursor().left())
-                            .max(8.0);
-                    let max_pad = (avail_for_search - search_w).max(0.0);
-                    ui.add_space(ideal_pad.min(max_pad));
-                    let home_active = state.route == Route::Home;
-                    let (h_rect, h_resp) =
-                        ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::click());
-                    let h_hv =
-                        theme::anim_bool(ui.ctx(), h_resp.id.with("h"), h_resp.hovered(), 0.12);
-                    if ui.is_rect_visible(h_rect) {
-                        let p = ui.painter();
-                        let fill = if home_active {
-                            theme::with_alpha(accent, 0.22)
-                        } else {
-                            theme::glass(0.08 + 0.08 * h_hv)
-                        };
-                        p.circle_filled(h_rect.center(), 16.0, fill);
-                        if home_active {
-                            p.circle_stroke(
-                                h_rect.center(),
-                                15.5,
-                                Stroke::new(1.0, theme::with_alpha(accent, 0.45)),
-                            );
-                        }
-                        p.text(
-                            h_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            icon::HOUSE.to_string(),
-                            fonts::icon_font(15.5),
-                            if home_active {
-                                theme::accent_fg(accent)
-                            } else {
-                                theme::lerp_color(theme::text_dim(), theme::text(), h_hv)
-                            },
-                        );
-                    }
-                    if h_resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if h_resp.on_hover_text("Home").clicked() {
-                        state.navigate(Route::Home);
-                        route_changed = true;
-                    }
-                } else {
-                    ui.add_space(8.0);
-                }
-
-                let search_rect = draw_search_pill(ui, state, search_w, sl, accent, reqs);
-                titlebar::set_search_box(ui.ctx(), search_rect);
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Measure the actual status group before positioning search. Its width
+                // varies with the account name, connection state and active font.
+                let mut right = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(ui.available_rect_before_wrap())
+                        .layout(Layout::right_to_left(Align::Center)),
+                );
+                {
+                    let ui = &mut right;
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.spacing_mut().interact_size.y = 38.0;
                     if r_gap > 0.0 {
@@ -317,7 +246,77 @@ pub(super) fn draw_top_bar(
                             .0;
                         widgets::paint_loader(ui, r.center(), 7.0, accent);
                     }
-                });
+                }
+                let search_end = right.min_rect().left() - 12.0;
+                let home_btn_w = if state.app.settings.centered_search {
+                    38.0
+                } else {
+                    0.0
+                };
+                let avail_for_search =
+                    (search_end - ui.cursor().left() - 8.0 - home_btn_w).max(1.0);
+                let max_search_w = sl.max_px.clamp(240.0, 460.0);
+                let search_w = if state.app.settings.centered_search {
+                    (rect.width() * 0.34)
+                        .clamp(200.0, max_search_w)
+                        .min(((search_end - rect.center().x) * 2.0).max(200.0))
+                        .min(avail_for_search)
+                } else {
+                    (rect.width() * 0.28)
+                        .clamp(180.0, 340.0)
+                        .min(avail_for_search)
+                };
+                if state.app.settings.centered_search {
+                    let ideal_pad =
+                        (rect.center().x - search_w * 0.5 - home_btn_w - ui.cursor().left())
+                            .max(8.0);
+                    let max_pad = (avail_for_search - search_w).max(0.0) + 8.0;
+                    ui.add_space(ideal_pad.min(max_pad));
+                    let home_active = state.route == Route::Home;
+                    let (h_rect, h_resp) =
+                        ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::click());
+                    let h_hv =
+                        theme::anim_bool(ui.ctx(), h_resp.id.with("h"), h_resp.hovered(), 0.12);
+                    if ui.is_rect_visible(h_rect) {
+                        let p = ui.painter();
+                        let fill = if home_active {
+                            theme::with_alpha(accent, 0.22)
+                        } else {
+                            theme::glass(0.08 + 0.08 * h_hv)
+                        };
+                        p.circle_filled(h_rect.center(), 16.0, fill);
+                        if home_active {
+                            p.circle_stroke(
+                                h_rect.center(),
+                                15.5,
+                                Stroke::new(1.0, theme::with_alpha(accent, 0.45)),
+                            );
+                        }
+                        fonts::paint_icon(
+                            p,
+                            h_rect.center(),
+                            icon::HOUSE,
+                            15.5,
+                            if home_active {
+                                theme::accent_fg(accent)
+                            } else {
+                                theme::lerp_color(theme::text_dim(), theme::text(), h_hv)
+                            },
+                        );
+                    }
+                    if h_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if h_resp.on_hover_text("Home").clicked() {
+                        state.navigate(Route::Home);
+                        route_changed = true;
+                    }
+                } else {
+                    ui.add_space(8.0);
+                }
+
+                let search_rect = draw_search_pill(ui, state, search_w, sl, accent, reqs);
+                titlebar::set_search_box(ui.ctx(), search_rect);
             });
         });
     route_changed
@@ -374,11 +373,7 @@ pub(super) fn draw_jam_connect_banner(
                         } else {
                             icon::MONITOR_SPEAKER
                         };
-                        ui.label(
-                            egui::RichText::new(glyph.to_string())
-                                .font(fonts::icon_font(15.5))
-                                .color(accent_fg),
-                        );
+                        fonts::inline_icon(ui, glyph, 15.5, accent_fg);
 
                         let (title, sub) = if jam_active {
                             let dev = if !state.app.jam.output_device_name.is_empty() {
@@ -536,14 +531,16 @@ fn draw_search_pill(
     );
     inner_ui.set_clip_rect(ui.clip_rect().intersect(box_rect));
     inner_ui.spacing_mut().item_spacing.x = 6.0;
-    inner_ui.label(
-        egui::RichText::new(icon::SEARCH.to_string())
-            .font(fonts::icon_font(14.5))
-            .color(if sl.accent_icon {
-                theme::accent_fg(accent)
-            } else {
-                theme::text_dim()
-            }),
+    inner_ui.spacing_mut().interact_size.y = inner_rect.height();
+    fonts::inline_icon(
+        &mut inner_ui,
+        icon::SEARCH,
+        14.5,
+        if sl.accent_icon {
+            theme::accent_fg(accent)
+        } else {
+            theme::text_dim()
+        },
     );
 
     let clear_reserve = if !state.title_search_input.is_empty() {
@@ -551,11 +548,12 @@ fn draw_search_pill(
     } else {
         0.0
     };
-    let input_w = (inner_rect.width() - 22.0 - clear_reserve).max(60.0);
+    let input_w = (inner_ui.available_width() - clear_reserve).max(1.0);
     let resp = inner_ui.add_sized(
-        vec2(input_w, 24.0),
+        vec2(input_w, inner_rect.height()),
         TextEdit::singleline(&mut state.title_search_input)
             .frame(Frame::NONE)
+            .align(egui::Align2::LEFT_CENTER)
             .hint_text("Search Spotify (Ctrl+K)")
             .font(fonts::regular(13.5)),
     );

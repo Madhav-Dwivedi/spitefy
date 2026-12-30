@@ -59,8 +59,8 @@ Source: "{#DistDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignorevers
 Source: "{#DistDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\spitefy"; Filename: "{app}\spitefy.exe"
-Name: "{autodesktop}\spitefy"; Filename: "{app}\spitefy.exe"; Tasks: desktopicon
+Name: "{autoprograms}\spitefy"; Filename: "{app}\spitefy.exe"; AppUserModelID: Spitefy.Desktop
+Name: "{autodesktop}\spitefy"; Filename: "{app}\spitefy.exe"; AppUserModelID: Spitefy.Desktop; Tasks: desktopicon
 
 [Registry]
 ; Register a private ProgID. Windows owns the user's choice of default app.

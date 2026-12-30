@@ -49,11 +49,11 @@ pub fn paint_cover(
             .paint_at(ui, img_rect);
     } else {
         painter.rect_filled(rect, r, theme::glass(0.08));
-        painter.text(
+        fonts::paint_icon(
+            painter,
             rect.center(),
-            egui::Align2::CENTER_CENTER,
-            icon::MUSIC.to_string(),
-            fonts::icon_font((rect.width().min(rect.height()) * 0.34).clamp(14.0, 36.0)),
+            icon::MUSIC,
+            (rect.width().min(rect.height()) * 0.34).clamp(14.0, 36.0),
             theme::text_faint(),
         );
     }
@@ -227,11 +227,11 @@ pub fn media_card(
                 Color32::WHITE
             };
             let glyph = if is_playing { icon::PAUSE } else { icon::PLAY };
-            p.text(
-                draw_r.center() + vec2(if is_playing { 0.0 } else { 1.0 }, 0.0),
-                egui::Align2::CENTER_CENTER,
-                glyph.to_string(),
-                fonts::icon_font((look.play_glyph_px * 1.45).clamp(13.0, 22.0)),
+            fonts::paint_icon(
+                p,
+                draw_r.center(),
+                glyph,
+                (look.play_glyph_px * 1.45).clamp(13.0, 22.0),
                 theme::with_alpha(glyph_col, play_vis),
             );
             if play_resp.hovered() {
@@ -251,11 +251,11 @@ pub fn media_card(
             let menu_resp = ui.interact(menu_r, id.with("menu"), Sense::click());
             let mh = theme::anim_bool(ui.ctx(), id.with("mh"), menu_resp.hovered(), 0.1);
             p.circle_filled(menu_r.center(), 13.0, theme::shade((0.55 + 0.2 * mh) * h));
-            p.text(
+            fonts::paint_icon(
+                p,
                 menu_r.center(),
-                egui::Align2::CENTER_CENTER,
-                icon::ELLIPSIS_VERTICAL.to_string(),
-                fonts::icon_font(14.0),
+                icon::ELLIPSIS_VERTICAL,
+                14.0,
                 Color32::WHITE.gamma_multiply(h),
             );
             if menu_resp.hovered() {
@@ -322,53 +322,106 @@ pub fn media_card(
     out
 }
 
-/// Horizontal scrolling shelf with hover left/right scroll buttons, matching `ytm-rs`.
-pub fn horizontal_shelf(
+#[derive(Clone, Copy, Default)]
+struct ShelfMotion {
+    offset: f32,
+    target: f32,
+}
+
+impl ShelfMotion {
+    fn advance(&mut self, dt: f32, period: f32) {
+        // Keep the destination unwrapped while easing across either seam.
+        self.offset += (self.target - self.offset) * (1.0 - (-18.0 * dt).exp());
+        if (self.target - self.offset).abs() < 0.5 {
+            self.offset = self.target;
+        }
+        let shift = (self.offset / period).floor() * period;
+        self.offset -= shift;
+        self.target -= shift;
+    }
+}
+
+/// Use the middle of three virtual copies for native wheel/drag scrolling.
+/// Only lay out visible cards, including the neighboring copy at a seam.
+pub fn horizontal_shelf<T>(
     ui: &mut Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
     title: &str,
     subtitle: Option<&str>,
-    height: f32,
-    add_contents: impl FnOnce(&mut Ui),
+    card_w: f32,
+    items: &[T],
+    mut draw: impl FnMut(&mut Ui, &T, f32),
 ) {
-    let salt = Id::unique(id);
-    let offset_id = salt.with("scroll_x");
-    let last_x = ui.data(|d| d.get_temp::<f32>(offset_id).unwrap_or(0.0));
-    let mut pending_x: Option<f32> = None;
-
+    const GAP: f32 = 12.0;
+    let salt = ui.make_persistent_id(id);
+    let motion_id = salt.with(("motion", items.len()));
+    let step = card_w + GAP;
+    let period = items.len() as f32 * step;
+    let avail = ui.available_width();
+    let looping = items.len() > 1 && period - GAP > avail;
+    let mut motion = ui
+        .data(|d| d.get_temp::<ShelfMotion>(motion_id))
+        .unwrap_or_default();
     ui.horizontal(|ui| {
         section_heading(ui, title, subtitle);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let btn_right = ghost_icon_btn(ui, icon::CHEVRON_RIGHT, 16.0, 28.0, "Scroll right");
-            let btn_left = ghost_icon_btn(ui, icon::CHEVRON_LEFT, 16.0, 28.0, "Scroll left");
-            if btn_right.clicked() {
-                pending_x = Some(last_x + 380.0);
-            }
-            if btn_left.clicked() {
-                pending_x = Some((last_x - 380.0).max(0.0));
-            }
-        });
+        if looping {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let page = ((avail / step).floor() * 0.5).ceil().max(1.0) * step;
+                if ghost_icon_btn(ui, icon::CHEVRON_RIGHT, 16.0, 28.0, "Scroll right").clicked() {
+                    motion.target = (motion.target / step).round() * step + page;
+                }
+                if ghost_icon_btn(ui, icon::CHEVRON_LEFT, 16.0, 28.0, "Scroll left").clicked() {
+                    motion.target = (motion.target / step).round() * step - page;
+                }
+            });
+        }
     });
     ui.add_space(6.0);
-
-    let mut area = ScrollArea::horizontal()
-        .id_salt(salt.with("area"))
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-    if let Some(target) = pending_x {
-        area = area.horizontal_scroll_offset(target);
+    if items.is_empty() {
+        return;
     }
 
-    let scroll = area.show(ui, |ui| {
-        ui.set_min_height(height + 10.0);
-        ui.add_space(5.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            add_contents(ui);
+    if looping {
+        motion.advance(ui.input(|i| i.stable_dt.min(0.05)), period);
+        if motion.offset != motion.target {
+            ui.ctx().request_repaint();
+        }
+    } else {
+        motion = ShelfMotion::default();
+    }
+    let base = if looping { period } else { 0.0 };
+    let x = base + motion.offset;
+    let count = items.len() * if looping { 3 } else { 1 };
+    let height = card_w + 44.0;
+    let scroll = ScrollArea::horizontal()
+        .id_salt(salt.with("area"))
+        .max_width(avail)
+        .auto_shrink([false, true])
+        .horizontal_scroll_offset(x)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show_viewport(ui, |ui, view| {
+            ui.set_min_size(vec2(count as f32 * step - GAP, height + 10.0));
+            let origin = ui.min_rect().min;
+            let first = (view.left() / step).floor() as usize;
+            let end = (view.right() / step).ceil() as usize;
+            for slot in first..end.min(count) {
+                let pos = origin + vec2(slot as f32 * step, 5.0);
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(slot)
+                        .max_rect(Rect::from_min_size(pos, vec2(card_w, height)))
+                        .layout(Layout::top_down(Align::LEFT)),
+                );
+                draw(&mut child, &items[slot % items.len()], card_w);
+            }
         });
-    });
-
-    let clamped = scroll.state.clamped_offset().x.max(0.0);
-    ui.data_mut(|d| d.insert_temp(offset_id, clamped));
+    let actual = scroll.state.clamped_offset().x;
+    if looping && (actual - x).abs() > 0.5 {
+        // Wheel or drag input takes over from an arrow animation.
+        motion.offset = (actual - base).rem_euclid(period);
+        motion.target = motion.offset;
+    }
+    ui.data_mut(|d| d.insert_temp(motion_id, motion));
 }
 
 /// Computes `(visible_cols, col_width)` for `ytm-rs`-style multi-column compact song grids.
@@ -502,4 +555,80 @@ pub fn song_grid_shelf(
 
     let clamped = scroll.state.clamped_offset().x.clamp(0.0, max_scroll);
     ui.data_mut(|d| d.insert_temp(offset_id, clamped));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shelf_eases_across_both_seams_and_handles_repeated_clicks() {
+        let mut m = ShelfMotion {
+            offset: 0.0,
+            target: -160.0,
+        };
+        m.advance(1.0 / 60.0, 1600.0);
+        assert!((1440.0..1600.0).contains(&m.offset));
+        for _ in 0..60 {
+            m.advance(1.0 / 60.0, 1600.0);
+        }
+        assert_eq!(m.offset, 1440.0);
+        m.target += 480.0;
+        m.advance(1.0 / 60.0, 1600.0);
+        m.target += 480.0;
+        for _ in 0..60 {
+            m.advance(1.0 / 60.0, 1600.0);
+        }
+        assert_eq!(m.offset, 800.0);
+    }
+
+    #[test]
+    fn shelf_wraps_visible_cards_without_a_blank_tail() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        for (offset, count, expected) in [
+            (0.0, 5, vec![0, 1, 2]),
+            (640.0, 5, vec![4, 0, 1]),
+            (640.0, 2, vec![0, 1]),
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(470.0, 330.0))),
+                ..Default::default()
+            };
+            let mut shown = vec![];
+            ctx.run_ui(input, |ui| {
+                shown.clear();
+                let items: Vec<usize> = (0..count).collect();
+                let key = ui.make_persistent_id("test").with(("motion", items.len()));
+                ui.data_mut(|d| {
+                    d.insert_temp(
+                        key,
+                        ShelfMotion {
+                            offset,
+                            target: offset,
+                        },
+                    )
+                });
+                horizontal_shelf(
+                    ui,
+                    "test",
+                    "Cards",
+                    None,
+                    148.0,
+                    &items,
+                    |ui, &item, width| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(width, 160.0), Sense::hover());
+                        assert!(
+                            (rect.left() - shown.len() as f32 * 160.0).abs() <= 0.5,
+                            "{rect:?}"
+                        );
+                        shown.push(item);
+                    },
+                );
+            })
+            .textures_delta
+            .clear();
+            assert_eq!(shown, expected);
+        }
+    }
 }

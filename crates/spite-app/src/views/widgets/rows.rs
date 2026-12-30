@@ -275,11 +275,11 @@ fn track_row_inner(
             let num_rect =
                 Rect::from_center_size(pos2(x + 12.0, rect.center().y), vec2(24.0, 24.0));
             if hovered {
-                p.text(
+                fonts::paint_icon(
+                    p,
                     num_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    if show_pause { icon::PAUSE } else { icon::PLAY }.to_string(),
-                    fonts::icon_font(13.5),
+                    if show_pause { icon::PAUSE } else { icon::PLAY },
+                    13.5,
                     if is_current { accent_fg } else { theme::text() },
                 );
             } else {
@@ -288,13 +288,8 @@ fn track_row_inner(
                 } else {
                     theme::text_faint()
                 };
-                p.text(
-                    num_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    format!("{}", idx + 1),
-                    fonts::mono(12.0),
-                    num_col,
-                );
+                let number = p.layout_no_wrap((idx + 1).to_string(), fonts::mono(12.0), num_col);
+                fonts::paint_centered(p, num_rect.center(), number, num_col);
             }
             x += 30.0;
         }
@@ -323,13 +318,7 @@ fn track_row_inner(
             );
             if (hovered || is_current) && index.is_none() {
                 let play_glyph = if show_pause { icon::PAUSE } else { icon::PLAY };
-                p.text(
-                    thumb_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    play_glyph.to_string(),
-                    fonts::icon_font(15.0),
-                    Color32::WHITE,
-                );
+                fonts::paint_icon(p, thumb_rect.center(), play_glyph, 15.0, Color32::WHITE);
             }
             thumb_rect.right() + 12.0
         } else {
@@ -346,11 +335,11 @@ fn track_row_inner(
                 p.circle_filled(menu_r.center(), 13.0, theme::glass(0.10));
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            p.text(
+            fonts::paint_icon(
+                p,
                 menu_r.center(),
-                egui::Align2::CENTER_CENTER,
-                icon::ELLIPSIS_VERTICAL.to_string(),
-                fonts::icon_font(14.5),
+                icon::ELLIPSIS_VERTICAL,
+                14.5,
                 theme::text_dim(),
             );
             if m_resp.clicked() {
@@ -379,13 +368,7 @@ fn track_row_inner(
             } else {
                 theme::text_faint()
             };
-            p.text(
-                heart_r.center(),
-                egui::Align2::CENTER_CENTER,
-                icon::HEART.to_string(),
-                fonts::icon_font(14.5),
-                heart_col,
-            );
+            fonts::paint_icon(p, heart_r.center(), icon::HEART, 14.5, heart_col);
             if l_resp.clicked() {
                 out.toggle_save = true;
             }
@@ -606,13 +589,7 @@ pub fn compact_track_row(
             } else {
                 icon::PLAY
             };
-            p.text(
-                thumb_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                play_glyph.to_string(),
-                fonts::icon_font(14.5),
-                Color32::WHITE,
-            );
+            fonts::paint_icon(p, thumb_rect.center(), play_glyph, 14.5, Color32::WHITE);
         }
 
         let mut right_x = rect.right() - pad;
@@ -624,11 +601,11 @@ pub fn compact_track_row(
                 p.circle_filled(menu_r.center(), 11.5, theme::glass(0.10));
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            p.text(
+            fonts::paint_icon(
+                p,
                 menu_r.center(),
-                egui::Align2::CENTER_CENTER,
-                icon::ELLIPSIS_VERTICAL.to_string(),
-                fonts::icon_font(14.0),
+                icon::ELLIPSIS_VERTICAL,
+                14.0,
                 theme::text_dim(),
             );
             if m_resp.clicked() {
@@ -651,13 +628,7 @@ pub fn compact_track_row(
             } else {
                 theme::text_dim()
             };
-            p.text(
-                heart_r.center(),
-                egui::Align2::CENTER_CENTER,
-                icon::HEART.to_string(),
-                fonts::icon_font(13.5),
-                heart_col,
-            );
+            fonts::paint_icon(p, heart_r.center(), icon::HEART, 13.5, heart_col);
             if l_resp.clicked() {
                 out.toggle_save = true;
             }

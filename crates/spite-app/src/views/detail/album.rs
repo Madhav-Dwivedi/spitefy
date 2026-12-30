@@ -230,11 +230,7 @@ fn draw_album_tracks(
             }
             widgets::row_centered(ui, 26.0, |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    egui::RichText::new(icon::DISC_3.to_string())
-                        .font(fonts::icon_font(13.0))
-                        .color(theme::text_dim()),
-                );
+                fonts::inline_icon(ui, icon::DISC_3, 13.0, theme::text_dim());
                 ui.label(fonts::rich_semibold(
                     format!("Disc {disc}"),
                     12.5,

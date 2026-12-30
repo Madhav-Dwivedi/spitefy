@@ -74,12 +74,30 @@ pub fn draw(
             bottom: 10,
         })
         .show(ui, |ui| {
-            draw_primary_nav(ui, state, app, collapsed, accent, reqs);
-            draw_playlists_header(ui, state, app, collapsed, reqs);
-
-            let footer_h = if collapsed { 72.0 } else { 80.0 } + pill_clear;
-            let list_h = (ui.available_height() - footer_h).max(60.0);
-            draw_playlists_scroll(ui, state, covers, accent, collapsed, list_h, reqs);
+            let gap = ui.spacing().item_spacing.y;
+            let nav_h = nav_height(app, collapsed);
+            // Settings and the attribution stay pinned. When a short window
+            // cannot fit one playlist row, scroll the navigation with the list.
+            let footer_h = nav_h + 22.0 + 6.0 + 2.0 * gap + pill_clear;
+            let body_h = (ui.available_height() - footer_h).max(1.0);
+            let compact = body_h < 5.0 * (nav_h + gap) + 20.0 + 36.0 + gap + 48.0;
+            if !compact {
+                draw_primary_nav(ui, state, app, collapsed, accent, reqs);
+                draw_playlists_header(ui, state, app, collapsed, reqs);
+            }
+            let list_h = (ui.available_height() - footer_h).max(1.0);
+            ScrollArea::vertical()
+                .id_salt(("sidebar_playlists_scroll", compact))
+                .max_height(list_h)
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if compact {
+                        draw_primary_nav(ui, state, app, collapsed, accent, reqs);
+                        draw_playlists_header(ui, state, app, collapsed, reqs);
+                    }
+                    draw_playlists(ui, state, covers, accent, collapsed, reqs);
+                });
             draw_sidebar_footer(ui, state, collapsed, pill_clear, accent);
         });
 }
@@ -281,114 +299,110 @@ fn draw_playlists_header(
     }
 }
 
-fn draw_playlists_scroll(
+fn draw_playlists(
     ui: &mut Ui,
     state: &mut UiState,
     covers: &mut CoverCache,
     accent: Color32,
     collapsed: bool,
-    list_h: f32,
     reqs: &mut Vec<UiRequest>,
 ) {
-    ScrollArea::vertical()
-        .id_salt("sidebar_playlists_scroll")
-        .max_height(list_h)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let mut ordered = Vec::with_capacity(state.library.playlists.len());
-            for pid in &state.app.settings.pinned_playlists {
-                if let Some(pl) = state.library.playlists.iter().find(|p| &p.id == pid) {
-                    ordered.push((true, pl.clone()));
-                }
-            }
-            for pl in &state.library.playlists {
-                if !state.is_pinned(&pl.id) {
-                    ordered.push((false, pl.clone()));
-                }
-            }
+    let mut ordered = Vec::with_capacity(state.library.playlists.len());
+    for pid in &state.app.settings.pinned_playlists {
+        if let Some(pl) = state.library.playlists.iter().find(|p| &p.id == pid) {
+            ordered.push((true, pl.clone()));
+        }
+    }
+    for pl in &state.library.playlists {
+        if !state.is_pinned(&pl.id) {
+            ordered.push((false, pl.clone()));
+        }
+    }
 
-            if ordered.is_empty() && state.playlist_folders.is_empty() {
-                if !collapsed {
-                    ui.add_space(6.0);
-                    ui.label(fonts::rich_regular(
-                        if state.loading_library {
-                            "Loading playlists…"
-                        } else {
-                            "No playlists yet"
-                        },
-                        12.0,
-                        theme::text_faint(),
-                    ));
-                }
-                return;
-            }
+    if ordered.is_empty() && state.playlist_folders.is_empty() {
+        if !collapsed {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.label(fonts::rich_regular(
+                    if state.loading_library {
+                        "Loading playlists…"
+                    } else {
+                        "No playlists yet"
+                    },
+                    12.0,
+                    theme::text_faint(),
+                ));
+            });
+        }
+        return;
+    }
 
-            if collapsed {
-                for (pinned, pl) in &ordered {
-                    draw_playlist_row(ui, state, covers, accent, true, *pinned, pl, 0.0, reqs);
-                }
-                return;
-            }
+    if collapsed {
+        for (pinned, pl) in &ordered {
+            draw_playlist_row(ui, state, covers, accent, true, *pinned, pl, 0.0, reqs);
+        }
+        return;
+    }
 
-            let mut foldered_ids: HashSet<String> = HashSet::new();
-            for f in &state.playlist_folders {
-                for pid in &f.playlist_ids {
-                    foldered_ids.insert(pid.clone());
-                }
-            }
+    let mut foldered_ids: HashSet<String> = HashSet::new();
+    for f in &state.playlist_folders {
+        for pid in &f.playlist_ids {
+            foldered_ids.insert(pid.clone());
+        }
+    }
 
-            let pointer_up = !ui.input(|i| i.pointer.primary_down());
-            let mut pending_drop: Option<(String, Option<String>)> = None;
-            let folders_snapshot = state.playlist_folders.clone();
-            let mut toggle_collapse: Option<(String, bool)> = None;
+    let pointer_up = !ui.input(|i| i.pointer.primary_down());
+    let mut pending_drop: Option<(String, Option<String>)> = None;
+    let folders_snapshot = state.playlist_folders.clone();
+    let mut toggle_collapse: Option<(String, bool)> = None;
 
-            for folder in &folders_snapshot {
-                let actions = draw_folder_row(ui, state, covers, accent, folder, pointer_up, reqs);
-                if actions.pending_drop.is_some() {
-                    pending_drop = actions.pending_drop;
-                }
-                if actions.toggle_collapse.is_some() {
-                    toggle_collapse = actions.toggle_collapse;
-                }
-            }
+    for folder in &folders_snapshot {
+        let actions = draw_folder_row(ui, state, covers, accent, folder, pointer_up, reqs);
+        if actions.pending_drop.is_some() {
+            pending_drop = actions.pending_drop;
+        }
+        if actions.toggle_collapse.is_some() {
+            toggle_collapse = actions.toggle_collapse;
+        }
+    }
 
-            if let Some((fid, next_collapsed)) = toggle_collapse {
-                if let Some(f) = state.playlist_folders.iter_mut().find(|f| f.id == fid) {
-                    f.collapsed = next_collapsed;
-                }
-                reqs.push(UiRequest::SetPlaylistFolderCollapsed {
-                    id: fid,
-                    collapsed: next_collapsed,
-                });
-            }
-
-            if let Some(drag_pid) = state.sidebar_drag_playlist_id.clone()
-                && foldered_ids.contains(&drag_pid)
-                && draw_unfolder_drop_zone(ui, accent)
-                && pointer_up
-            {
-                pending_drop = Some((drag_pid, None));
-            }
-
-            for (pinned, pl) in &ordered {
-                if foldered_ids.contains(&pl.id) {
-                    continue;
-                }
-                draw_playlist_row(ui, state, covers, accent, false, *pinned, pl, 0.0, reqs);
-            }
-
-            if let Some((pid, fid)) = pending_drop {
-                reqs.push(UiRequest::MovePlaylistToFolder {
-                    playlist_id: pid,
-                    folder_id: fid,
-                });
-                state.sidebar_drag_playlist_id = None;
-            } else if pointer_up {
-                state.sidebar_drag_playlist_id = None;
-            } else {
-                draw_drag_chip(ui, state, accent);
-            }
+    if let Some((fid, next_collapsed)) = toggle_collapse {
+        if let Some(f) = state.playlist_folders.iter_mut().find(|f| f.id == fid) {
+            f.collapsed = next_collapsed;
+        }
+        reqs.push(UiRequest::SetPlaylistFolderCollapsed {
+            id: fid,
+            collapsed: next_collapsed,
         });
+    }
+
+    if let Some(drag_pid) = state.sidebar_drag_playlist_id.clone()
+        && foldered_ids.contains(&drag_pid)
+        && draw_unfolder_drop_zone(ui, accent)
+        && pointer_up
+    {
+        pending_drop = Some((drag_pid, None));
+    }
+
+    for (pinned, pl) in &ordered {
+        if foldered_ids.contains(&pl.id) {
+            continue;
+        }
+        draw_playlist_row(ui, state, covers, accent, false, *pinned, pl, 0.0, reqs);
+    }
+
+    if let Some((pid, fid)) = pending_drop {
+        reqs.push(UiRequest::MovePlaylistToFolder {
+            playlist_id: pid,
+            folder_id: fid,
+        });
+        state.sidebar_drag_playlist_id = None;
+    } else if pointer_up {
+        state.sidebar_drag_playlist_id = None;
+    } else {
+        draw_drag_chip(ui, state, accent);
+    }
 }
 
 struct FolderRowActions {
@@ -478,18 +492,18 @@ fn draw_folder_row(
         } else {
             icon::CHEVRON_DOWN
         };
-        p.text(
+        fonts::paint_icon(
+            p,
             pos2(f_rect.left() + 10.0, f_rect.center().y),
-            egui::Align2::CENTER_CENTER,
-            chev.to_string(),
-            fonts::icon_font(12.5),
+            chev,
+            12.5,
             theme::text_dim(),
         );
-        p.text(
+        fonts::paint_icon(
+            p,
             pos2(f_rect.left() + 26.0, f_rect.center().y),
-            egui::Align2::CENTER_CENTER,
-            icon::FOLDER_OPEN.to_string(),
-            fonts::icon_font(14.5),
+            icon::FOLDER_OPEN,
+            14.5,
             if drop_hot {
                 accent
             } else {
@@ -512,26 +526,30 @@ fn draw_folder_row(
         );
 
         if hovered && !dragging {
-            p.text(
+            fonts::paint_icon(
+                p,
                 pos2(f_rect.right() - 36.0, f_rect.center().y),
-                egui::Align2::CENTER_CENTER,
-                icon::ELLIPSIS_VERTICAL.to_string(),
-                fonts::icon_font(13.0),
+                icon::ELLIPSIS_VERTICAL,
+                13.0,
                 theme::text_dim(),
             );
-            p.text(
+            fonts::paint_icon(
+                p,
                 pos2(f_rect.right() - 14.0, f_rect.center().y),
-                egui::Align2::CENTER_CENTER,
-                icon::TRASH_2.to_string(),
-                fonts::icon_font(13.0),
+                icon::TRASH_2,
+                13.0,
                 Color32::from_rgb(225, 95, 95),
             );
         } else {
-            p.text(
-                pos2(f_rect.right() - 12.0, f_rect.center().y),
-                egui::Align2::CENTER_CENTER,
+            let count = p.layout_no_wrap(
                 folder_playlists.len().to_string(),
                 fonts::regular(11.0),
+                theme::text_faint(),
+            );
+            fonts::paint_centered(
+                p,
+                pos2(f_rect.right() - 12.0, f_rect.center().y),
+                count,
                 theme::text_faint(),
             );
         }
@@ -590,17 +608,19 @@ fn draw_unfolder_drop_zone(ui: &mut Ui, accent: Color32) -> bool {
             Stroke::new(1.0, if u_hot { accent } else { theme::glass(0.14) }),
             StrokeKind::Inside,
         );
-        p.text(
-            u_rect.center(),
-            egui::Align2::CENTER_CENTER,
+        let color = if u_hot {
+            theme::text()
+        } else {
+            theme::text_dim()
+        };
+        let label = widgets::truncate_to_width(
+            p,
             "Drop here to remove from folder",
             fonts::regular(11.0),
-            if u_hot {
-                theme::text()
-            } else {
-                theme::text_dim()
-            },
+            color,
+            u_rect.width() - 8.0,
         );
+        fonts::paint_centered(p, u_rect.center(), label, color);
     }
     ui.add_space(4.0);
     u_hot
@@ -678,6 +698,16 @@ fn draw_sidebar_footer(
     });
 }
 
+fn nav_height(app: &AppStyle, collapsed: bool) -> f32 {
+    let item = &app.nav_item;
+    if collapsed {
+        item.rail_height.unwrap_or(item.height)
+    } else {
+        item.height
+    }
+    .clamp(36.0, 52.0)
+}
+
 fn nav_item(
     ui: &mut Ui,
     route: &Route,
@@ -689,12 +719,7 @@ fn nav_item(
 ) -> egui::Response {
     let app = &preset::active().app;
     let item = &app.nav_item;
-    let h = if collapsed {
-        item.rail_height.unwrap_or(item.height)
-    } else {
-        item.height
-    }
-    .clamp(36.0, 52.0);
+    let h = nav_height(app, collapsed);
     let w = ui.available_width().max(38.0);
     let (alloc_rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let hv = theme::anim_bool(
@@ -759,22 +784,10 @@ fn nav_item(
         }
 
         if collapsed {
-            p.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                glyph.to_string(),
-                fonts::icon_font(19.0),
-                text_col,
-            );
+            fonts::paint_icon(p, rect.center(), glyph, 19.0, text_col);
         } else {
             let icon_center = pos2(rect.left() + 18.0, rect.center().y);
-            p.text(
-                icon_center,
-                egui::Align2::CENTER_CENTER,
-                glyph.to_string(),
-                fonts::icon_font(18.0),
-                text_col,
-            );
+            fonts::paint_icon(p, icon_center, glyph, 18.0, text_col);
             let font = if selected {
                 fonts::semibold(14.0)
             } else {
@@ -902,11 +915,11 @@ fn draw_playlist_row(
                 egui::Id::unique(("sb_pl_play", &pl.id)),
                 Sense::click(),
             );
-            p.text(
+            fonts::paint_icon(
+                p,
                 thumb_r.center(),
-                egui::Align2::CENTER_CENTER,
-                icon::PLAY.to_string(),
-                fonts::icon_font(if collapsed { 14.0 } else { 12.5 }),
+                icon::PLAY,
+                if collapsed { 14.0 } else { 12.5 },
                 Color32::WHITE,
             );
             if play_hit.clicked() && !pl.uri.is_empty() {
@@ -935,11 +948,11 @@ fn draw_playlist_row(
             p.galley(text_pos, g, col);
 
             if pinned {
-                p.text(
+                fonts::paint_icon(
+                    p,
                     pos2(row_rect.right() - 12.0, row_rect.center().y),
-                    egui::Align2::CENTER_CENTER,
-                    icon::PIN.to_string(),
-                    fonts::icon_font(12.0),
+                    icon::PIN,
+                    12.0,
                     accent,
                 );
             }

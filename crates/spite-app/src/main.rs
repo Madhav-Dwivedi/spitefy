@@ -15,8 +15,11 @@ mod theme;
 mod views;
 mod win_backdrop;
 mod win_hotkeys;
+#[cfg(windows)]
+mod win_identity;
 mod win_smtc;
 mod win_startup;
+#[cfg(windows)]
 mod win_taskbar;
 mod win_tray;
 
@@ -63,6 +66,20 @@ fn load_window_icon() -> Option<egui::IconData> {
 
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    #[cfg(windows)]
+    {
+        win_identity::identify_process();
+        if std::env::args_os().nth(1).as_deref()
+            == Some(std::ffi::OsStr::new("--register-media-shortcut"))
+        {
+            if let Err(err) = win_identity::register_shortcut() {
+                log::error!("Cannot register Start menu shortcut: {err}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+    }
 
     let mut instance_guard = match single_instance::acquire_or_forward() {
         single_instance::AcquireResult::Primary(guard) => Some(guard),

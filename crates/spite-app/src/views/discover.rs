@@ -148,38 +148,37 @@ pub fn draw(
                 "discover_release_radar",
                 "Followed-Artist Release Radar",
                 Some("New drops from artists you follow"),
-                192.0,
-                |ui| {
-                    for alb in radar.iter().take(16) {
-                        let card = widgets::media_card(
-                            ui,
-                            covers,
-                            ("radar_alb", &alb.id),
-                            148.0,
-                            &alb.name,
-                            &alb.artists.join(", "),
-                            &alb.cover_url,
-                            false,
-                            playing_ctx == alb.uri,
-                            accent,
+                148.0,
+                &radar[..radar.len().min(16)],
+                |ui, alb, card_w| {
+                    let card = widgets::media_card(
+                        ui,
+                        covers,
+                        ("radar_alb", &alb.id),
+                        card_w,
+                        &alb.name,
+                        &alb.artists.join(", "),
+                        &alb.cover_url,
+                        false,
+                        playing_ctx == alb.uri,
+                        accent,
+                    );
+                    if card.play {
+                        reqs.push(UiRequest::PlayUri(alb.uri.clone()));
+                    } else if card.open {
+                        state.loading_detail = true;
+                        state.navigate(Route::Album(alb.id.clone()));
+                        reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
+                    } else if card.menu {
+                        let pos = card
+                            .menu_pos
+                            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                            .unwrap_or(ui.cursor().min);
+                        state.open_context_menu(
+                            ui.ctx(),
+                            pos,
+                            ContextMenuTarget::Album(alb.clone()),
                         );
-                        if card.play {
-                            reqs.push(UiRequest::PlayUri(alb.uri.clone()));
-                        } else if card.open {
-                            state.loading_detail = true;
-                            state.navigate(Route::Album(alb.id.clone()));
-                            reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
-                        } else if card.menu {
-                            let pos = card
-                                .menu_pos
-                                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                                .unwrap_or(ui.cursor().min);
-                            state.open_context_menu(
-                                ui.ctx(),
-                                pos,
-                                ContextMenuTarget::Album(alb.clone()),
-                            );
-                        }
                     }
                 },
             );

@@ -407,6 +407,7 @@ pub struct UiState {
     pub last_frame: f64,
     pub page_changed_secs: f64,
     pub page_scrolled: f32,
+    pub reset_page_scroll: bool,
     #[allow(dead_code)]
     pub page_insets: [f32; 2],
 
@@ -661,6 +662,7 @@ impl UiState {
             last_frame: 0.0,
             page_changed_secs: 0.0,
             page_scrolled: 0.0,
+            reset_page_scroll: true,
             page_insets: [72.0, 96.0],
             setup_step,
             setup_saving: false,
@@ -788,6 +790,7 @@ impl UiState {
     }
 
     fn reset_page_transient(&mut self) {
+        self.reset_page_scroll = true;
         self.page_filter_open = false;
         self.page_filter_query.clear();
         self.page_filter_focus = false;

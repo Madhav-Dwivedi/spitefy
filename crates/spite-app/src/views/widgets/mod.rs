@@ -114,13 +114,7 @@ pub fn truncate_to_width(
 }
 
 pub fn row_centered<R>(ui: &mut Ui, min_h: f32, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.horizontal(|ui| {
-        ui.set_min_height(min_h);
-        ui.spacing_mut().interact_size.y = min_h;
-        ui.with_layout(Layout::left_to_right(Align::Center), add_contents)
-            .inner
-    })
-    .inner
+    control_row(ui, min_h, false, add_contents)
 }
 
 pub fn row_wrapped_centered<R>(
@@ -128,10 +122,21 @@ pub fn row_wrapped_centered<R>(
     min_h: f32,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> R {
+    control_row(ui, min_h, true, add_contents)
+}
+
+// Give the row its actual height before the first widget is positioned.
+// A nested horizontal layout otherwise starts at the parent's interaction height.
+fn control_row<R>(
+    ui: &mut Ui,
+    min_h: f32,
+    wrap: bool,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
     let init = vec2(ui.available_size_before_wrap().x.max(1.0), min_h);
     ui.allocate_ui_with_layout(
         init,
-        Layout::left_to_right(Align::Center).with_main_wrap(true),
+        Layout::left_to_right(Align::Center).with_main_wrap(wrap),
         |ui| {
             ui.set_min_height(min_h);
             ui.spacing_mut().interact_size.y = min_h;
@@ -190,7 +195,11 @@ fn text_input_inner(
 
     let mut cleared = false;
     let show_clear = clearable && !value.is_empty();
-    let clear_reserve = if show_clear { 26.0 } else { 0.0 };
+    let clear_reserve = if show_clear {
+        22.0 + ui.spacing().item_spacing.x
+    } else {
+        0.0
+    };
     let inner_rect = rect.shrink2(vec2(12.0, 6.0));
     let edit_rect = Rect::from_min_max(
         inner_rect.min,
@@ -204,9 +213,11 @@ fn text_input_inner(
             .max_rect(inner_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
+    child.spacing_mut().interact_size.y = edit_rect.height();
     let mut te = egui::TextEdit::singleline(value)
         .id(te_id)
         .frame(Frame::NONE)
+        .align(egui::Align2::LEFT_CENTER)
         .hint_text(hint)
         .font(fonts::regular(13.5))
         .desired_width(edit_rect.width());
@@ -263,13 +274,19 @@ pub fn section_heading(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
+        // Use the shaped baseline of each font, including theme-specific metrics.
+        let baseline = |g: &egui::Galley| {
+            g.rows
+                .first()
+                .and_then(|row| row.glyphs.first().map(|glyph| row.pos.y + glyph.pos.y))
+                .unwrap_or(g.size().y)
+        };
         let title_pos = rect.min;
-        let title_h = title_gal.size().y;
+        let title_baseline = title_pos.y + baseline(&title_gal);
         let title_w = title_gal.size().x;
         p.galley(title_pos, title_gal, title_col);
         if let Some(sub) = sub_gal {
-            // Align typographic baselines (~78% down the font box across sizes).
-            let sub_y = title_pos.y + (title_h - sub.size().y) * 0.78;
+            let sub_y = title_baseline - baseline(&sub);
             p.galley(pos2(rect.left() + title_w + gap, sub_y), sub, sub_col);
         }
     }

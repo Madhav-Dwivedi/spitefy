@@ -121,17 +121,14 @@ pub fn draw_command_palette(
 
                     // Top search input row
                     widgets::row_centered(ui, 34.0, |ui| {
-                        ui.label(
-                            egui::RichText::new(icon::SEARCH.to_string())
-                                .font(fonts::icon_font(16.0))
-                                .color(theme::accent_fg(accent)),
-                        );
+                        fonts::inline_icon(ui, icon::SEARCH, 16.0, theme::accent_fg(accent));
                         ui.add_space(4.0);
                         let prev_q = state.command_palette_query.clone();
                         let edit = ui.add_sized(
-                            vec2((inner_w - 86.0).max(160.0), 28.0),
+                            vec2((inner_w - 86.0).max(160.0), 34.0),
                             TextEdit::singleline(&mut state.command_palette_query)
                                 .frame(Frame::NONE)
+                                .align(egui::Align2::LEFT_CENTER)
                                 .hint_text("Jump to playlists, tracks, themes, actions, or search…")
                                 .font(fonts::regular(14.5)),
                         );
@@ -220,11 +217,11 @@ pub fn draw_command_palette(
                                                 StrokeKind::Inside,
                                             );
                                         }
-                                        p.text(
+                                        fonts::paint_icon(
+                                            p,
                                             pos2(rect.left() + 18.0, rect.center().y),
-                                            egui::Align2::CENTER_CENTER,
-                                            entry.glyph.to_string(),
-                                            fonts::icon_font(15.5),
+                                            entry.glyph,
+                                            15.5,
                                             if selected {
                                                 theme::accent_fg(accent)
                                             } else {
@@ -871,15 +868,12 @@ pub fn draw_page_filter_bar(ctx: &egui::Context, state: &mut UiState, accent: Co
                 .show(ui, |ui| {
                     widgets::row_centered(ui, 28.0, |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(
-                            egui::RichText::new(icon::SEARCH.to_string())
-                                .font(fonts::icon_font(14.0))
-                                .color(theme::accent_fg(accent)),
-                        );
+                        fonts::inline_icon(ui, icon::SEARCH, 14.0, theme::accent_fg(accent));
                         let edit = ui.add_sized(
-                            vec2(204.0, 24.0),
+                            vec2(204.0, 28.0),
                             TextEdit::singleline(&mut state.page_filter_query)
                                 .frame(Frame::NONE)
+                                .align(egui::Align2::LEFT_CENTER)
                                 .hint_text("Filter this page (Esc)")
                                 .font(fonts::regular(13.0)),
                         );

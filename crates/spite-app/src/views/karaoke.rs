@@ -17,6 +17,7 @@ use crate::views::widgets;
 pub struct KaraokeState {
     pub last_track_key: String,
     pub last_active_line: Option<usize>,
+    last_compact: bool,
     pub manual_scroll_until: Option<Instant>,
     pub show_romanized: bool,
 }
@@ -26,6 +27,7 @@ impl Default for KaraokeState {
         Self {
             last_track_key: String::new(),
             last_active_line: None,
+            last_compact: false,
             manual_scroll_until: None,
             show_romanized: true,
         }
@@ -211,6 +213,14 @@ fn draw_loaded_lyrics(
 
     let adjusted_ms = (playhead_ms as i64 + i64::from(lyrics.offset_ms)).max(0) as u32;
     let active_idx = lyrics.active_line_at(playhead_ms);
+    let resume = karaoke
+        .manual_scroll_until
+        .is_some_and(|until| until <= Instant::now());
+    if resume || compact != karaoke.last_compact {
+        karaoke.manual_scroll_until = None;
+        karaoke.last_active_line = None;
+        karaoke.last_compact = compact;
+    }
     let line_changed = active_idx != karaoke.last_active_line;
     if line_changed {
         karaoke.last_active_line = active_idx;
@@ -261,6 +271,7 @@ fn draw_loaded_lyrics(
                     ui,
                     line,
                     adjusted_ms,
+                    lyrics.lines.get(idx + 1).map(|next| next.start_ms),
                     is_active,
                     is_past,
                     timed,
@@ -337,7 +348,10 @@ fn draw_loaded_lyrics(
             theme::text_faint()
         };
         let badge = format!("{} · {}", lyrics.provider.label(), lyrics.sync_kind.label());
-        ui.label(fonts::rich_regular(badge, 11.5, meta_col));
+        let badge = ui.label(fonts::rich_regular(badge, 11.5, meta_col));
+        if lyrics.sync_kind == SyncKind::Line {
+            badge.on_hover_text("Word highlighting is estimated from line timestamps.");
+        }
 
         if lyrics.sync_kind != SyncKind::Unsynced {
             if small_chip(ui, "-100ms", on_dark_stage).clicked() {
@@ -405,6 +419,7 @@ fn draw_lyric_line(
     ui: &mut Ui,
     line: &LyricLine,
     adjusted_ms: u32,
+    next_start: Option<u32>,
     is_active: bool,
     is_past: bool,
     timed: bool,
@@ -544,7 +559,7 @@ fn draw_lyric_line(
         return resp;
     }
 
-    let color = if !timed || is_active {
+    let color = if !timed {
         fg_bright
     } else if is_past {
         fg_past
@@ -582,14 +597,80 @@ fn draw_lyric_line(
         } else {
             rect.left() + 4.0
         };
-        ui.painter()
-            .galley(pos2(x, rect.top() + pad_y), galley, color);
+        let origin = pos2(x, rect.top() + pad_y);
+        ui.painter().galley(origin, galley.clone(), color);
+        if is_active && timed {
+            let progress = estimated_progress(line, next_start, adjusted_ms);
+            for region in sweep_regions(&galley, progress) {
+                ui.painter()
+                    .with_clip_rect(region.translate(origin.to_vec2()))
+                    .galley_with_override_text_color(origin, galley.clone(), fg_bright);
+            }
+        }
     }
 
     if timed && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+// Line-only LRC has no word clock. Use the playback position directly so
+// pauses, seeks and manual offsets never drift. Cap long instrumental breaks.
+fn estimated_progress(line: &LyricLine, next_start: Option<u32>, now: u32) -> f32 {
+    let end = next_start
+        .filter(|&ms| ms > line.start_ms)
+        .map_or(line.end_ms, |next| next.min(line.end_ms));
+    let words = line.text.split_whitespace().count() as u32;
+    let chars = line.text.chars().count() as u32;
+    let cap = words
+        .saturating_mul(850)
+        .max(chars.saturating_mul(145))
+        .clamp(3000, 15000);
+    let duration = end.saturating_sub(line.start_ms).clamp(1, cap);
+    (now.saturating_sub(line.start_ms) as f32 / duration as f32).min(1.0)
+}
+
+/// Reuse the shaped galley so highlighting never changes line breaks or spacing.
+/// Allow a beat per word, with extra time for longer words. Only one word
+/// is partially filled at a time, even when a line wraps onto multiple rows.
+fn sweep_regions(galley: &egui::Galley, progress: f32) -> Vec<egui::Rect> {
+    let weight = |word: &[egui::epaint::text::Glyph]| 2.0 + word.len() as f32;
+    let words = |g: &egui::epaint::text::Glyph| g.chr.is_whitespace();
+    let total: f32 = galley
+        .rows
+        .iter()
+        .flat_map(|row| row.glyphs.split(words))
+        .filter(|word| !word.is_empty())
+        .map(weight)
+        .sum();
+    let mut remaining = progress * total;
+    let mut regions = Vec::new();
+    for row in &galley.rows {
+        let mut right = None;
+        for word in row.glyphs.split(words).filter(|word| !word.is_empty()) {
+            if remaining <= 0.0 {
+                break;
+            }
+            let from = word[0].pos.x;
+            let last = &word[word.len() - 1];
+            let to = last.pos.x + last.advance_width;
+            let fraction = (remaining / weight(word)).min(1.0);
+            right = Some(row.pos.x + egui::lerp(from..=to, fraction));
+            remaining -= weight(word);
+        }
+        if let Some(x) = right {
+            let mut clip = row.rect().expand2(vec2(2.0, 0.0));
+            if remaining <= 0.0 && progress < 1.0 {
+                clip.max.x = x;
+            }
+            regions.push(clip);
+        }
+        if remaining <= 0.0 {
+            break;
+        }
+    }
+    regions
 }
 
 fn small_chip(ui: &mut Ui, label: &str, on_dark_stage: bool) -> egui::Response {
@@ -621,11 +702,62 @@ fn small_chip(ui: &mut Ui, label: &str, on_dark_stage: bool) -> egui::Response {
                 fill
             },
         );
-        ui.painter()
-            .galley(rect.center() - galley.size() * 0.5, galley, fg);
+        fonts::paint_centered(ui.painter(), rect.center(), galley, fg);
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimated_word_clock_tracks_seeks_and_limits_long_gaps() {
+        let mut line = LyricLine {
+            start_ms: 1000,
+            end_ms: 25000,
+            text: "One two".into(),
+            words: vec![],
+            agent: None,
+            romanized: None,
+            translation: None,
+        };
+        assert_eq!(estimated_progress(&line, None, 900), 0.0);
+        assert_eq!(estimated_progress(&line, Some(3000), 2000), 0.5);
+        assert_eq!(estimated_progress(&line, None, 4000), 1.0);
+        assert_eq!(estimated_progress(&line, Some(3000), 1500), 0.25);
+        line.end_ms = 1000;
+        assert_eq!(estimated_progress(&line, None, 1001), 1.0);
+    }
+
+    #[test]
+    fn sweep_lights_only_sung_words_and_wraps_sequentially() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        ctx.run_ui(Default::default(), |ui| {
+            let g =
+                ui.painter()
+                    .layout_no_wrap("one two".into(), fonts::mono(16.0), Color32::WHITE);
+            assert!(sweep_regions(&g, 0.0).is_empty());
+            let boundary = sweep_regions(&g, 0.5)[0].right();
+            assert!(boundary < g.rows[0].glyphs[4].pos.x && boundary > 0.0);
+            assert!(sweep_regions(&g, 0.25)[0].right() < boundary);
+            assert!(sweep_regions(&g, 0.75)[0].right() > boundary);
+            let wrapped = ui.painter().layout(
+                "one two".into(),
+                fonts::mono(16.0),
+                Color32::WHITE,
+                g.size().x * 0.7,
+            );
+            assert_eq!(wrapped.rows.len(), 2);
+            assert_eq!(sweep_regions(&wrapped, 0.25).len(), 1);
+            assert_eq!(sweep_regions(&wrapped, 0.75).len(), 2);
+            assert!(sweep_regions(&wrapped, 1.0)[1].right() >= wrapped.rows[1].rect().right());
+        })
+        .textures_delta
+        .clear();
+    }
 }

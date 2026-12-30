@@ -871,19 +871,22 @@ fn stage_btn(ui: &mut Ui, glyph: Option<char>, label: &str, active: bool) -> egu
             Color32::from_rgba_unmultiplied(255, 255, 255, 16)
         };
         ui.painter().rect_filled(rect, CornerRadius::same(16), fill);
-        let mut x = rect.left() + 12.0;
+        // Center the icon and label as one group, with a six point gap.
         if let Some(g) = glyph {
-            ui.painter().text(
-                pos2(x + 6.0, rect.center().y),
-                egui::Align2::CENTER_CENTER,
-                g.to_string(),
-                fonts::icon_font(14.0),
+            fonts::paint_icon(
+                ui.painter(),
+                pos2(rect.left() + 13.0 + 7.0, rect.center().y),
+                g,
+                14.0,
                 fg,
             );
-            x += 18.0;
         }
-        ui.painter()
-            .galley(pos2(x, rect.center().y - galley.size().y * 0.5), galley, fg);
+        fonts::paint_centered(
+            ui.painter(),
+            rect.center() + vec2(extra * 0.5, 0.0),
+            galley,
+            fg,
+        );
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -942,9 +945,7 @@ fn stage_segmented<T: Copy + PartialEq>(ui: &mut Ui, items: &[(T, &str)], curren
                     Color32::from_rgba_unmultiplied(255, 255, 255, 16),
                 );
             }
-            inner_ui
-                .painter()
-                .galley(rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
+            fonts::paint_centered(inner_ui.painter(), rect.center(), galley, Color32::WHITE);
         }
         if resp.hovered() {
             inner_ui.ctx().set_cursor_icon(CursorIcon::PointingHand);

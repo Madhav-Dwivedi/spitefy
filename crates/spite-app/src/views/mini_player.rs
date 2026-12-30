@@ -325,11 +325,11 @@ pub fn draw(
                         ui.painter()
                             .circle_filled(draw_r.center(), draw_r.width() * 0.5, accent);
                         let glyph = if is_playing { icon::PAUSE } else { icon::PLAY };
-                        ui.painter().text(
-                            draw_r.center() + vec2(if is_playing { 0.0 } else { 1.0 }, 0.0),
-                            egui::Align2::CENTER_CENTER,
-                            glyph.to_string(),
-                            fonts::icon_font(16.0),
+                        fonts::paint_icon(
+                            ui.painter(),
+                            draw_r.center(),
+                            glyph,
+                            16.0,
                             theme::on_fill(accent),
                         );
                     }

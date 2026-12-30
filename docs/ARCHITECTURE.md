@@ -7,8 +7,8 @@ This document captures the codebase boundaries, runtime model, storage schema, W
 ```text
 spite-app (egui/eframe UI, cached/virtualized TrackTable, OpenGL + wgpu shaders, Win32 Tray/SMTC/Taskbar/Hotkeys/Startup/IPC, crash logger)
   |
-  v  UiRequest / UiResponse channel (bridge/ -> Tokio runtime, FIFO playlist & playback lanes)
-spite-core (AppEngine engine/, PlaybackController + VirtualQueue + advance.rs, JamCoordinator, Multi-Seed Autoplay, HistoryImport, Stats, SmartPlaylists, Updater, Scrobbler, DiscordRpc)
+  v  UiRequest / UiResponse channel (bridge/ -> Tokio runtime, FIFO setup, liked, playlist & playback lanes)
+spite-core (AppEngine engine/, PlaybackController + VirtualQueue + advance.rs + listening.rs, JamCoordinator, Multi-Seed Autoplay, HistoryImport, Stats, SmartPlaylists, Updater, Scrobbler, DiscordRpc)
   |
   +--> spite-api        Personal-tier Spotify OpenAPI client + PKCE OAuth (127.0.0.1:5589) + GET coalescing
   +--> spite-soloist    Spotify Soloist downloader/updater, KeyVault, Job Object supervisor, WS client
@@ -26,8 +26,8 @@ Architectural rules:
 
 ## 2. Async Bridge and Playback Routing
 
-- **UI <-> Engine separation (`crates/spite-app/src/bridge/`):** The `eframe` render thread never blocks on network I/O or mutexes held across awaits. All actions are dispatched via an `mpsc` `UiRequest` channel (`protocol.rs`) into domain handlers (`settings.rs`, `playback.rs`, `library.rs`, `discovery.rs`) on a background multi-threaded Tokio worker and returned via `UiResponse` events that trigger `ctx.request_repaint()`.
-- **Playback serialization & Virtual Queue (`crates/spite-core/src/playback/`):** Split into `mod.rs`, `routing.rs`, `local.rs`, `queue.rs`, `advance.rs`, `state.rs`, and `commands.rs`. Mutating playback commands acquire `cmd_lock` in order and select one active backend:
+- **UI <-> Engine separation (`crates/spite-app/src/bridge/`):** The `eframe` render thread never blocks on network I/O or mutexes held across awaits. All actions are dispatched via an `mpsc` `UiRequest` channel (`protocol.rs`) into domain handlers (`settings.rs`, `playback.rs`, `library.rs`, `discovery.rs`) on a background multi-threaded Tokio worker and returned via `UiResponse` events that trigger `ctx.request_repaint()`. Dependent operations are serialized onto dedicated FIFO lanes (`setup_tx` for auth/onboarding/Soloist lifecycle, `liked_tx` for saved-tracks paging and toggles, `playlist_tx` for playlist loads and snapshot-checked mutations, and `playback_tx` for playback commands). First-run onboarding uses a standalone 3-step wizard (`views/setup.rs`, documented in `docs/SETUP.md`).
+- **Playback serialization & Virtual Queue (`crates/spite-core/src/playback/`):** Split into `mod.rs`, `routing.rs`, `local.rs`, `queue.rs`, `advance.rs`, `listening.rs`, `state.rs`, and `commands.rs`. `listening.rs` accumulates wall-clock audible `listened_ms` independently of seek positions and checkpoints it into `play_history`. Mutating playback commands acquire `cmd_lock` in order and select one active backend:
   - **Virtual Queue (`queue.rs`, `advance.rs`):** Maintains `user_up_next` and `context_upcoming` across Soloist and Local sessions, supporting Play Next, reorder, remove, clear, save-as-playlist, and seamless mixed Local <-> Spotify handoff while yielding cleanly to remote Connect/Jam devices.
   - **Local Audio (`spite-audio`):** Activated for `spite:local:` URIs and local play queues (`LocalPlaybackBackend`), with true gapless pre-queueing (pre-buffered onto the active `rodio::Sink` with `gapless_offset_ms` tracking), `0–12s` dual-sink crossfade blending, backward seeking, Mono Audio downmix, per-track ReplayGain with `Quiet`/`Normal`/`Loud` normalization levels + 10-band biquad EQ (`DspSource`), live audio output device hot-switching via `rodio::cpal`, and incremental `notify` folder watching.
   - **Spotify Soloist (`spite-soloist`):** Managed child process attached to a Windows `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` handle so Soloist terminates automatically if `spitefy` exits or crashes. Uses a `KeyVault` trait (`KeyringVault` in production, `MemoryKeyVault` in tests) for credential isolation.
@@ -59,8 +59,8 @@ Architectural rules:
 
 - **Dual Renderer (`crates/spite-app/src/renderer.rs`, `shader.rs`):** Defaults to `OpenGL` (`glow`) for Windows 11 DWM Mica / Mica Alt / Acrylic window backdrop compatibility (`win_backdrop.rs`). Supports opt-in `wgpu` (used automatically in headless/RDP verification via `SPITE_RENDERER=wgpu`), and automatically retries once with `--renderer-retry` on the alternate backend if startup fails.
 - **Single-Instance & Deep Links (`crates/spite-app/src/single_instance.rs`):** Acquires `Local\spitefy_v2_single_instance_mutex` and listens on `\\.\pipe\spitefy_v2_ipc` (with `PIPE_REJECT_REMOTE_CLIENTS`) for `"SHOW"` and strictly validated `"URI:spotify:..."` messages. Any `--renderer-retry` handoff explicitly drops the mutex guard before spawning the fallback process.
-- **SMTC, System Tray, Taskbar, Startup & Global Hotkeys (`win_smtc.rs`, `win_tray.rs`, `win_taskbar.rs`, `win_startup.rs`, `win_hotkeys.rs`):** Syncs WinRT `SystemMediaTransportControls` metadata, album art thumbnails, status, and hardware media keys; registers a notification area icon supporting close-to-tray hide/restore while keeping tray, media keys, hotkeys, and sleep timer active; shows tray balloon notifications (`NIF_INFO`) for Release Radar drops and optional track-change alerts; manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`"spitefy"`) with optional `--minimized` launch; hooks the main HWND WndProc subclass (`views/titlebar.rs`) on the UI thread for `ITaskbarList3` thumbnail toolbar buttons + taskbar progress and Win32 `RegisterHotKey` global shortcuts.
-- **In-App Updater & Windows Installer (`crates/spite-core/src/updater.rs`, `packaging/windows/spitefy.iss`):** Checks GitHub Releases (`ETag`-aware, 24h throttled), validates release tag/asset names and trusted GitHub HTTPS URLs, requires and verifies `SHA256SUMS.txt` before extracting, and performs an atomic `.exe` -> `.old` swap and relaunch on Windows. Releases ship both a portable `.zip` and a per-user Inno Setup installer (`%LOCALAPPDATA%\Programs\spitefy`, `PrivilegesRequired=lowest`) so the in-app updater works without UAC.
+- **SMTC, App Identity, System Tray, Taskbar, Startup & Global Hotkeys (`win_identity.rs`, `win_smtc.rs`, `win_tray.rs`, `win_taskbar.rs`, `win_startup.rs`, `win_hotkeys.rs`):** Sets the stable `Spitefy.Desktop` AppUserModelID (`SetCurrentProcessExplicitAppUserModelID`) before window creation—matching both Inno Setup shortcuts in `packaging/windows/spitefy.iss` and optional portable Start menu registration (`--register-media-shortcut` or Settings)—so Windows SMTC resolves the app name; syncs WinRT `SystemMediaTransportControls` metadata, album art thumbnails, status, and hardware media keys; registers a notification area icon supporting close-to-tray hide/restore while keeping tray, media keys, hotkeys, and sleep timer active; shows tray balloon notifications (`NIF_INFO`) for Release Radar drops and optional track-change alerts; manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`"spitefy"`) with optional `--minimized` launch; attaches a dedicated `SetWindowSubclass` hook in `win_taskbar.rs` (compatible with both native and custom title bars) that signals `TaskbarButtonCreated`, theme/DPI changes, and `THBN_CLICKED` while running `ITaskbarList3` thumbnail button and progress COM updates in `eframe`'s logic pass (including while minimized); and hooks the main HWND WndProc subclass (`views/titlebar.rs`) on the UI thread for Win32 `RegisterHotKey` global shortcuts and `WM_APPCOMMAND`.
+- **In-App Updater & Windows Installer (`crates/spite-core/src/updater.rs`, `packaging/windows/spitefy.iss`):** Checks GitHub Releases (`ETag`-aware, 24h throttled), validates release tag/asset names and trusted GitHub HTTPS URLs, requires and verifies `SHA256SUMS.txt` before extracting, syncs staged binaries (`spitefy.exe` and optional `spite-cli.exe`), and performs a staged `.exe` -> `.old` swap with rollback if swapping or relaunch fails on Windows. Releases ship both a portable `.zip` and a per-user Inno Setup installer (`%LOCALAPPDATA%\Programs\spitefy`, `PrivilegesRequired=lowest`) verified via `packaging/windows/test-installer.ps1`, `test-release.ps1`, and `docs/RELEASE_CHECKS.md` so the in-app updater works without UAC.
 - **Crash Hook (`crates/spite-app/src/crash.rs`):** Installs a panic hook and fatal startup logger targeting `<data_dir>/logs/last-crash.log` (scrubbing bearer tokens, query secrets, and proxy credentials) with rotation up to 10 `crash-*.log` files.
 
 ## 5. Spotify Personal-Tier Constraints & Quotas
@@ -76,3 +76,32 @@ Architectural rules:
 - Set `SPITE_RENDERER=wgpu` (and send the `seed_demo` token to populate deterministic mock playlists, folders, mixes, local files, lyrics, and queue state).
 - Point `SPITE_QA_CMD_FILE` at a file holding `<seq>|<token>;<token>;…`. Increase `<seq>` to run the next batch. Tokens include `seed_demo`, `route:home|discover|library|search|settings|stats|theme_studio|shortcuts`, `library_tab:local`, `settings_tab:integrations`, `drawer:queue|devices|history`, `scroll:<px>`, `theme:<id>`, `appearance:dark|light` and `close` (see `views/qa.rs`).
 - `single_instance` and `win_tray` automatically bypass global mutexes and tray icon registration whenever `SPITE_QA_CMD_FILE` or `SPITE_QA_CMDS` is set.
+- **Headless UI alignment tests (`crates/spite-app/src/views/alignment_tests.rs`):** Exercises actual `egui::Context` layout output (text/icon ink bounds, clip rects, and row centering across fractional DPI scales) without opening a native window or requiring a Spotify account.
+
+## 7. Code Knowledge Graph Community Map
+
+The workspace graph (`.code-review-graph/graph.db`) partitions cleanly into 10 directory-aligned communities (9 workspace crates + `.github/workflows`) with **0 cross-community coupling warnings**:
+
+```mermaid
+flowchart TD
+    App["src-draw (crates/spite-app)"]
+    Cli["commands-cmd (crates/spite-cli)"]
+    Engine["engine-local (crates/spite-core)"]
+    Api["src-playlist (crates/spite-api)"]
+    Soloist["src-soloist (crates/spite-soloist)"]
+    Store["db-playlist (crates/spite-store)"]
+    Discovery["src-artist (crates/spite-discovery)"]
+    Audio["src-local (crates/spite-audio)"]
+    Lyrics["src-parse (crates/spite-lyrics)"]
+    Workflows["workflows (.github/workflows)"]
+
+    App -->|"bridge / render / main"| Engine
+    App -.->|"DTOs / auth state"| Api
+    Cli -.->|"headless commands"| Engine
+    Engine -->|"REST / playback / quota"| Api
+    Engine -.->|"process & WS"| Soloist
+    Engine -.->|"SQLite & settings"| Store
+    Engine -.->|"mixes / radio / radar"| Discovery
+    Engine -.->|"gapless / DSP / local"| Audio
+    Lyrics -->|"fetch_lyrics"| Engine
+```

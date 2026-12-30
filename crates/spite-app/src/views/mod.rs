@@ -42,6 +42,18 @@ use crate::state::{DrawerTab, Route, UiState};
 use crate::theme::{self, AccentSource, Appearance};
 use karaoke::KaraokeState;
 
+/// Clear the stored offset, kinetic velocity and any pending scroll animation
+/// exactly once per visit, including when a cached page is opened again.
+fn page_scroll(ui: &egui::Ui, state: &mut UiState, salt: &'static str) -> ScrollArea {
+    if std::mem::take(&mut state.reset_page_scroll) {
+        egui::scroll_area::State::default()
+            .store(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(salt)));
+    }
+    ScrollArea::vertical()
+        .id_salt(salt)
+        .auto_shrink([false, false])
+}
+
 enum SafeJamAction {
     Forward(UiRequest),
     Rewrite { req: UiRequest, toast: &'static str },
@@ -125,6 +137,8 @@ pub struct SpiteApp {
     last_preset_id: String,
     last_theme_light: Option<bool>,
     smtc: Option<crate::win_smtc::WinSmtc>,
+    #[cfg(windows)]
+    taskbar: Option<crate::win_taskbar::Taskbar>,
     force_quit: bool,
     /// Hotkey settings that are registered with Windows; `None` while none are.
     registered_hotkeys: Option<BTreeMap<String, String>>,
@@ -155,11 +169,9 @@ impl SpiteApp {
         crate::single_instance::set_egui_ctx(&cc.egui_ctx);
         crate::win_tray::set_egui_ctx(&cc.egui_ctx);
         crate::win_hotkeys::set_egui_ctx(&cc.egui_ctx);
-        crate::win_taskbar::set_egui_ctx(&cc.egui_ctx);
         let smtc = raw_hwnd.and_then(|h| {
             let _ = crate::win_tray::init(h);
             crate::win_hotkeys::init(h);
-            crate::win_taskbar::init(h);
             match crate::win_smtc::WinSmtc::new(h) {
                 Ok(s) => Some(s),
                 Err(err) => {
@@ -202,6 +214,8 @@ impl SpiteApp {
             last_preset_id: p.id.clone(),
             last_theme_light: Some(is_light),
             smtc,
+            #[cfg(windows)]
+            taskbar: raw_hwnd.and_then(|h| crate::win_taskbar::Taskbar::new(h, &cc.egui_ctx)),
             force_quit: false,
             registered_hotkeys: None,
             last_ui_at: Instant::now(),
@@ -433,21 +447,10 @@ impl SpiteApp {
             };
             crate::win_tray::update_tooltip(&tip);
         }
-        let (pos_ms, dur_ms, is_playing) = self.state.playback_progress();
-        crate::win_taskbar::update_progress(is_playing, pos_ms, dur_ms);
-
-        for tb_act in crate::win_taskbar::drain_actions() {
-            match tb_act {
-                crate::win_taskbar::TaskbarAction::Prev => reqs.push(UiRequest::Prev),
-                crate::win_taskbar::TaskbarAction::Next => reqs.push(UiRequest::Next),
-                crate::win_taskbar::TaskbarAction::PlayPause => {
-                    reqs.push(if is_playing {
-                        UiRequest::Pause
-                    } else {
-                        UiRequest::Play
-                    });
-                }
-            }
+        #[cfg(windows)]
+        if let Some(taskbar) = &mut self.taskbar {
+            let (pos_ms, dur_ms, playing) = self.state.playback_progress();
+            taskbar.sync(playing, pos_ms, dur_ms, &self.state.app.jam);
         }
         for action in crate::win_hotkeys::drain_actions() {
             if !matches!(
@@ -804,9 +807,7 @@ impl SpiteApp {
                 });
             CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
                 #[allow(unused_mut)]
-                let mut scroll_area = ScrollArea::vertical()
-                    .id_salt("setup_content_scroll")
-                    .auto_shrink([false, false]);
+                let mut scroll_area = page_scroll(ui, &mut self.state, "setup_content_scroll");
                 #[cfg(debug_assertions)]
                 if let Some(y) = self.qa.scroll_y {
                     scroll_area = scroll_area.vertical_scroll_offset(y);
@@ -829,7 +830,10 @@ impl SpiteApp {
                             );
                         });
                 });
-                self.state.page_scrolled = scroll_out.state.clamped_offset().y;
+                // A card may have navigated while we drew the outgoing page.
+                if !self.state.reset_page_scroll {
+                    self.state.page_scrolled = scroll_out.state.clamped_offset().y;
+                }
             });
             chrome::draw_toast(ctx, &mut self.state, accent, 18.0);
             titlebar::resize_edges(ctx);
@@ -1005,9 +1009,7 @@ impl SpiteApp {
                     chrome::draw_jam_connect_banner(ui, &mut self.state, accent, reqs);
                 }
                 #[allow(unused_mut)]
-                let mut scroll_area = ScrollArea::vertical()
-                    .id_salt("main_content_scroll")
-                    .auto_shrink([false, false]);
+                let mut scroll_area = page_scroll(ui, &mut self.state, "main_content_scroll");
                 #[cfg(debug_assertions)]
                 if let Some(y) = self.qa.scroll_y {
                     scroll_area = scroll_area.vertical_scroll_offset(y);
@@ -1093,7 +1095,10 @@ impl SpiteApp {
                         });
                     ui.add_space(bottom_pad);
                 });
-                self.state.page_scrolled = scroll_out.state.clamped_offset().y;
+                // A card may have navigated while we drew the outgoing page.
+                if !self.state.reset_page_scroll {
+                    self.state.page_scrolled = scroll_out.state.clamped_offset().y;
+                }
             });
 
             if show_shell && floating_bar {
@@ -1412,3 +1417,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod alignment_tests;

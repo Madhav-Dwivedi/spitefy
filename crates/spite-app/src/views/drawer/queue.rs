@@ -119,11 +119,7 @@ pub(super) fn draw_queue(
                 ui.set_min_width(ui.available_width());
                 widgets::row_centered(ui, 22.0, |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(
-                        egui::RichText::new(icon::USERS.to_string())
-                            .font(fonts::icon_font(13.5))
-                            .color(theme::accent_fg(accent)),
-                    );
+                    fonts::inline_icon(ui, icon::USERS, 13.5, theme::accent_fg(accent));
                     ui.label(fonts::rich_semibold(
                         "Jam Shared Queue · Autoplay paused",
                         11.5,

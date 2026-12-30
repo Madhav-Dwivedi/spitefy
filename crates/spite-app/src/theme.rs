@@ -299,7 +299,7 @@ fn system_light() -> Option<bool> {
     match *cached {
         Some((at, m)) if at.elapsed() < Duration::from_secs(2) => m,
         _ => {
-            let m = read_system_light();
+            let m = read_light_preference(windows::core::w!("AppsUseLightTheme"));
             *cached = Some((Instant::now(), m));
             m
         }
@@ -307,7 +307,7 @@ fn system_light() -> Option<bool> {
 }
 
 #[cfg(windows)]
-fn read_system_light() -> Option<bool> {
+pub(crate) fn read_light_preference(value: windows::core::PCWSTR) -> Option<bool> {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::core::w;
     let mut v = 0u32;
@@ -316,7 +316,7 @@ fn read_system_light() -> Option<bool> {
         RegGetValueW(
             HKEY_CURRENT_USER,
             w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
-            w!("AppsUseLightTheme"),
+            value,
             RRF_RT_REG_DWORD,
             None,
             Some(&mut v as *mut u32 as *mut _),
@@ -975,15 +975,23 @@ pub fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Resp
     };
     let fill = with_alpha(fg, 0.12);
     let border = with_alpha(fg, 0.45);
-    egui::Frame::NONE
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(255))
-        .inner_margin(Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.label(fonts::rich_semibold(label, 11.0, fg));
-        })
-        .response
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), fonts::semibold(11.0), fg);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(galley.size().x + 18.0, 26.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let radius = CornerRadius::same(13);
+        ui.painter().rect_filled(rect, radius, fill);
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        fonts::paint_centered(ui.painter(), rect.center(), galley, fg);
+    }
+    response
 }
 
 /// Official vector Spotify green emblem for required Spotify content attribution.

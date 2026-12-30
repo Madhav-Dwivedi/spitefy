@@ -588,11 +588,11 @@ fn menu_item(
         } else {
             theme::text_dim()
         };
-        p.text(
+        fonts::paint_icon(
+            p,
             pos2(rect.left() + 14.0, rect.center().y),
-            egui::Align2::CENTER_CENTER,
-            glyph.to_string(),
-            fonts::icon_font(14.0),
+            glyph,
+            14.0,
             icon_col,
         );
         p.text(

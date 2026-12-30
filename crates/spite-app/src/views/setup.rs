@@ -181,21 +181,20 @@ fn draw_stepper(ui: &mut Ui, state: &mut UiState, accent: Color32) {
                             ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
                         ui.painter().circle_filled(brect.center(), 10.0, badge_bg);
                         if done {
-                            let g = ui.painter().layout_no_wrap(
-                                fonts::icon::CHECK.to_string(),
-                                fonts::icon_font(12.0),
+                            fonts::paint_icon(
+                                ui.painter(),
+                                brect.center(),
+                                fonts::icon::CHECK,
+                                12.0,
                                 badge_fg,
                             );
-                            ui.painter()
-                                .galley(brect.center() - g.size() * 0.5, g, badge_fg);
                         } else {
                             let g = ui.painter().layout_no_wrap(
                                 num.to_owned(),
                                 fonts::semibold(11.5),
                                 badge_fg,
                             );
-                            ui.painter()
-                                .galley(brect.center() - g.size() * 0.5, g, badge_fg);
+                            fonts::paint_centered(ui.painter(), brect.center(), g, badge_fg);
                         }
 
                         let text_col = if active || done {
@@ -217,11 +216,7 @@ fn draw_stepper(ui: &mut Ui, state: &mut UiState, accent: Color32) {
             }
 
             if idx + 1 < 3 {
-                ui.label(
-                    egui::RichText::new(fonts::icon::CHEVRON_RIGHT.to_string())
-                        .font(fonts::icon_font(14.0))
-                        .color(theme::text_faint()),
-                );
+                fonts::inline_icon(ui, fonts::icon::CHEVRON_RIGHT, 14.0, theme::text_faint());
             }
         }
     });
@@ -252,8 +247,7 @@ fn numbered_step(ui: &mut Ui, num: &str, accent: Color32, add_body: impl FnOnce(
             fonts::semibold(11.5),
             theme::accent_fg(accent),
         );
-        ui.painter()
-            .galley(rect.center() - g.size() * 0.5, g, theme::accent_fg(accent));
+        fonts::paint_centered(ui.painter(), rect.center(), g, theme::accent_fg(accent));
         ui.vertical(|ui| {
             ui.add_space(1.0);
             add_body(ui);
@@ -991,12 +985,7 @@ fn summary_row(ui: &mut Ui, label: &str, detail: String, color: Color32, checked
         if checked {
             ui.painter().circle_filled(rect.center(), 9.0, color);
             let fg = theme::on_fill(color);
-            let g = ui.painter().layout_no_wrap(
-                fonts::icon::CHECK.to_string(),
-                fonts::icon_font(11.0),
-                fg,
-            );
-            ui.painter().galley(rect.center() - g.size() * 0.5, g, fg);
+            fonts::paint_icon(ui.painter(), rect.center(), fonts::icon::CHECK, 11.0, fg);
         } else {
             ui.painter()
                 .circle_filled(rect.center(), 5.0, theme::with_alpha(color, 0.85));

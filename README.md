@@ -56,6 +56,11 @@ cargo run -p spite-cli -- soloist save-key <YOUR_SOLOIST_API_KEY>
 
 ### Optional integrations
 
+- **Taskbar playback controls** are available in the Windows thumbnail preview. Hover over spitefy on the taskbar to skip back, play or pause, or skip ahead. They work while the window is minimized. If you close to the system tray, use the tray icon instead.
+
+- **Windows media controls** use the Start menu shortcut to identify spitefy. The installer creates it. For a portable copy, put the executable in its permanent location, choose **Settings → System Tray & Media Integration → Register Start menu shortcut**, then quit and reopen spitefy. You can also run `.\spitefy.exe --register-media-shortcut` once. If a shortcut already points to a different copy, the app leaves it unchanged.
+- **Lyrics** use word or syllable timestamps when provided. For line-synced tracks, the drawer and Now Playing estimate the sweep from line timing and word length. Plain lyrics stay untimed.
+
 - To open Spotify links on Windows, select the optional installer task that registers spitefy in Windows Default Apps. Choose spitefy there to open `spotify:` links. Installing or removing spitefy leaves the shared protocol registration alone.
 
 - **Local Files (Offline):** Click **Use Offline (Local Files only)** in the Setup Wizard or open **Library -> Local Files** to index `FLAC`, `MP3`, `OGG`, `WAV`, `M4A`, and `AAC` folders without signing in to Spotify.

@@ -235,11 +235,11 @@ pub fn notch_button(ui: &mut Ui, glyph: char, size: f32, name: &str, on: bool) -
     let resp = widgets::named(resp, name).on_hover_cursor(CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || on, 0.12);
     notch_highlight(ui, r, h, resp.is_pointer_button_down_on());
-    ui.painter().text(
+    fonts::paint_icon(
+        ui.painter(),
         r.center(),
-        egui::Align2::CENTER_CENTER,
-        glyph.to_string(),
-        fonts::icon_font(size),
+        glyph,
+        size,
         theme::lerp_color(theme::text_dim(), theme::text(), h),
     );
     resp
@@ -1059,10 +1059,6 @@ mod frame {
                 return res;
             }
             if let Some(res) = crate::win_hotkeys::handle_window_message(hwnd, msg, wparam, lparam)
-            {
-                return res;
-            }
-            if let Some(res) = crate::win_taskbar::handle_window_message(hwnd, msg, wparam, lparam)
             {
                 return res;
             }

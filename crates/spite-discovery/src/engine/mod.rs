@@ -346,12 +346,21 @@ pub struct DiscoveryEngine {
 
 impl DiscoveryEngine {
     pub fn new(api: Arc<SpotifyApiClient>, store: Arc<Store>) -> Arc<Self> {
+        Self::new_with_proxy(api, store, "system", "")
+    }
+
+    pub fn new_with_proxy(
+        api: Arc<SpotifyApiClient>,
+        store: Arc<Store>,
+        proxy_mode: &str,
+        proxy_url: &str,
+    ) -> Arc<Self> {
         Arc::new(Self {
             api,
             store,
-            lb: ListenBrainzClient::new(),
-            lastfm: LastFmClient::new(),
-            reccobeats: ReccoBeatsClient::new(),
+            lb: ListenBrainzClient::new_with_proxy(proxy_mode, proxy_url),
+            lastfm: LastFmClient::new_with_proxy(proxy_mode, proxy_url),
+            reccobeats: ReccoBeatsClient::new_with_proxy(proxy_mode, proxy_url),
         })
     }
 
@@ -476,7 +485,17 @@ impl DiscoveryEngine {
         };
 
         mix.flow_mode = flow_mode;
-        mix.tracks = sequence_tracks(mix.tracks, &features, flow_mode);
+        // Preserve Song Radio's seed track at index 0 when flow-sequencing.
+        if matches!(mix.seed, RadioSeed::Track { .. }) && mix.tracks.len() > 1 {
+            let seed_track = mix.tracks.remove(0);
+            let rest = sequence_tracks(mix.tracks, &features, flow_mode);
+            let mut out = Vec::with_capacity(rest.len() + 1);
+            out.push(seed_track);
+            out.extend(rest);
+            mix.tracks = out;
+        } else {
+            mix.tracks = sequence_tracks(mix.tracks, &features, flow_mode);
+        }
         mix.audio_badges = features
             .iter()
             .filter_map(|(id, row)| TrackAudioBadge::from_row(row).map(|b| (id.clone(), b)))
@@ -496,6 +515,39 @@ impl DiscoveryEngine {
         popularity: DiscoveryPopularity,
         limit: usize,
     ) -> RadioMixResult {
+        if limit == 0 {
+            mix.tracks.clear();
+            return mix;
+        }
+        self.enrich_radio_with_acoustic_dials_filtered(
+            mix,
+            target_energy,
+            target_valence,
+            target_bpm,
+            popularity,
+            limit,
+            &[],
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enrich_radio_with_acoustic_dials_filtered(
+        &self,
+        mut mix: RadioMixResult,
+        target_energy: Option<f32>,
+        target_valence: Option<f32>,
+        target_bpm: Option<f32>,
+        popularity: DiscoveryPopularity,
+        limit: usize,
+        exclude_uris: &[String],
+        preserve_seed: bool,
+    ) -> RadioMixResult {
+        if limit == 0 {
+            mix.tracks.clear();
+            return mix;
+        }
         if (target_energy.is_none() && target_valence.is_none() && target_bpm.is_none())
             || !self.api.auth().status().connected
         {
@@ -534,8 +586,10 @@ impl DiscoveryEngine {
             Ok(v) => v,
             Err(_) => return mix,
         };
+        let excluded: HashSet<&str> = exclude_uris.iter().map(String::as_str).collect();
         let ids: Vec<String> = recs
             .into_iter()
+            .filter(|r| !excluded.contains(r.uri.as_str()) && !excluded.contains(r.spotify_id.as_str()))
             .map(|r| r.spotify_id)
             .take(limit.min(50))
             .collect();
@@ -547,8 +601,10 @@ impl DiscoveryEngine {
             let blocklist = BlocklistFilter::load(&self.store).unwrap_or_default();
             let mut merged = Vec::new();
             let mut seen = HashSet::new();
-            // Keep seed track first if present.
-            if let Some(first) = mix.tracks.first().cloned()
+            // Keep seed track first only when requested (e.g. Song Radio).
+            if preserve_seed
+                && matches!(mix.seed, RadioSeed::Track { .. })
+                && let Some(first) = mix.tracks.first().cloned()
                 && seen.insert(first.uri.clone())
             {
                 merged.push(first);
@@ -558,6 +614,7 @@ impl DiscoveryEngine {
                     break;
                 }
                 if tr.uri.starts_with("spotify:track:")
+                    && !excluded.contains(tr.uri.as_str())
                     && !blocklist.blocks_track(&tr)
                     && seen.insert(tr.uri.clone())
                 {
@@ -568,7 +625,10 @@ impl DiscoveryEngine {
                 if merged.len() >= limit {
                     break;
                 }
-                if seen.insert(tr.uri.clone()) {
+                if !excluded.contains(tr.uri.as_str())
+                    && !blocklist.blocks_track(&tr)
+                    && seen.insert(tr.uri.clone())
+                {
                     merged.push(tr);
                 }
             }
@@ -617,7 +677,12 @@ impl DiscoveryEngine {
         if let Some(y) = year {
             query.push_str(&format!(" year:{y}"));
         }
-        Ok(self.api.search_tracks_paginated(&query, limit).await?)
+        let blocklist = BlocklistFilter::load(&self.store).unwrap_or_default();
+        let tracks = self.api.search_tracks_paginated(&query, limit).await?;
+        Ok(tracks
+            .into_iter()
+            .filter(|t| !blocklist.blocks_track(t))
+            .collect())
     }
 
     /// Resolves "Fans Also Like" similar artists using Last.fm `artist.getSimilar`
@@ -631,11 +696,16 @@ impl DiscoveryEngine {
     ) -> Vec<Artist> {
         const TTL_7D: i64 = 7 * 24 * 3600;
         let max_items = limit.clamp(1, 12);
+        let blocklist = BlocklistFilter::load(&self.store).unwrap_or_default();
         if let Ok(Some(cached_json)) = self.store.get_similar_artists_cache(artist_id, TTL_7D)
             && let Ok(artists) = serde_json::from_str::<Vec<Artist>>(&cached_json)
             && !artists.is_empty()
         {
-            return artists.into_iter().take(max_items).collect();
+            return artists
+                .into_iter()
+                .filter(|a| !blocklist.blocks_candidate(&a.name))
+                .take(max_items)
+                .collect();
         }
 
         let mut candidate_names: Vec<String> = Vec::new();
@@ -707,6 +777,11 @@ impl DiscoveryEngine {
             && let Ok(tracks) = serde_json::from_str::<Vec<Track>>(&cached_json)
             && !tracks.is_empty()
         {
+            let blocklist = BlocklistFilter::load(&self.store).unwrap_or_default();
+            let tracks: Vec<Track> = tracks
+                .into_iter()
+                .filter(|t| !blocklist.blocks_track(t))
+                .collect();
             let cover_urls: Vec<String> = tracks
                 .iter()
                 .filter_map(|t| t.album.images.first().map(|i| i.url.clone()))
@@ -728,6 +803,7 @@ impl DiscoveryEngine {
             });
         }
 
+        let blocklist = BlocklistFilter::load(&self.store).unwrap_or_default();
         let mut tracks: Vec<Track> = Vec::new();
         let mut seen_uris: HashSet<String> = HashSet::new();
 
@@ -742,8 +818,12 @@ impl DiscoveryEngine {
                 if tracks.len() >= 20 {
                     break;
                 }
+                if blocklist.blocks_candidate(&hit.artist) {
+                    continue;
+                }
                 if let Ok(Some(t)) = self.resolve_track(&hit.artist, &hit.name, true).await
                     && !t.uri.is_empty()
+                    && !blocklist.blocks_track(&t)
                     && seen_uris.insert(t.uri.clone())
                 {
                     tracks.push(t);

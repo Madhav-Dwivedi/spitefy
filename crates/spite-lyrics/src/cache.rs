@@ -34,8 +34,55 @@ fn cache_file(base_dir: &Path, track_key: &str) -> PathBuf {
     lyrics_dir(base_dir).join(format!("{}.json", sha256_hex(track_key)))
 }
 
+pub fn offsets_file_name() -> &'static str {
+    "lyrics_offsets.json"
+}
+
 fn offsets_file(base_dir: &Path) -> PathBuf {
-    lyrics_dir(base_dir).join("offsets.json")
+    let preferred = base_dir.join(offsets_file_name());
+    if preferred.is_file() {
+        return preferred;
+    }
+    let legacy = lyrics_dir(base_dir).join("offsets.json");
+    if legacy.is_file() {
+        return legacy;
+    }
+    preferred
+}
+
+/// Migrates any legacy `cache_dir/lyrics/offsets.json` into `data_dir/lyrics_offsets.json`
+/// so clearing `cache_dir/lyrics` never destroys user timing offsets.
+pub fn migrate_offsets_if_needed(cache_base_dir: &Path, data_base_dir: &Path) {
+    let target = data_base_dir.join(offsets_file_name());
+    if target.is_file() {
+        return;
+    }
+    let legacy = lyrics_dir(cache_base_dir).join("offsets.json");
+    if legacy.is_file()
+        && let Ok(bytes) = std::fs::read(&legacy)
+    {
+        write_atomic(&target, &bytes);
+    }
+}
+
+/// Clears cached lyrics JSON files inside `base_dir/lyrics` while preserving
+/// any legacy `offsets.json` if it lives in the same directory.
+pub fn clear_cached_lyrics(base_dir: &Path) {
+    let dir = lyrics_dir(base_dir);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name().and_then(|n| n.to_str()) == Some("offsets.json") {
+            continue;
+        }
+        if path.is_file() {
+            let _ = std::fs::remove_file(&path);
+        } else if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) {

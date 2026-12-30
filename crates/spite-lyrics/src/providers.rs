@@ -194,11 +194,11 @@ async fn fetch_lrclib(http: &Client, query: &TrackQuery) -> Option<Lyrics> {
 
 fn select_best_lrclib_match(items: Vec<LrclibTrack>, query: &TrackQuery) -> Option<LrclibTrack> {
     let target_secs = query.duration_ms as f64 / 1000.0;
-    let query_title_tokens = normalized_tokens(&query.title);
+    let query_title_tokens = normalized_tokens(&strip_edition_suffix(&query.title));
     let query_artist_tokens = normalized_tokens(&query.artist);
     items
         .into_iter()
-        .filter(|item| {
+        .filter_map(|item| {
             let has_lyrics = item
                 .synced_lyrics
                 .as_deref()
@@ -208,57 +208,117 @@ fn select_best_lrclib_match(items: Vec<LrclibTrack>, query: &TrackQuery) -> Opti
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty());
             if !has_lyrics {
-                return false;
+                return None;
             }
             if query.duration_ms > 0
                 && let Some(d) = item.duration
                 && ((d * 1000.0) - query.duration_ms as f64).abs() > 15_000.0
             {
-                return false;
+                return None;
             }
-            if !query_title_tokens.is_empty()
-                && let Some(cand_title) = item.track_name.as_deref()
-                && !cand_title.trim().is_empty()
-                && !tokens_overlap(&query_title_tokens, &normalized_tokens(cand_title))
-            {
-                return false;
-            }
-            if !query_artist_tokens.is_empty()
-                && let Some(cand_artist) = item.artist_name.as_deref()
-                && !cand_artist.trim().is_empty()
-                && !tokens_overlap(&query_artist_tokens, &normalized_tokens(cand_artist))
-            {
-                return false;
-            }
-            true
-        })
-        .min_by_key(|item| {
-            let has_sync_penalty = if item
+            let title_score = if !query_title_tokens.is_empty() {
+                let cand_title = item.track_name.as_deref().unwrap_or("");
+                if cand_title.trim().is_empty() {
+                    0.5
+                } else {
+                    let cand_tokens = normalized_tokens(&strip_edition_suffix(cand_title));
+                    let s = token_overlap_ratio(&query_title_tokens, &cand_tokens);
+                    if s < 0.5 {
+                        return None;
+                    }
+                    s
+                }
+            } else {
+                1.0
+            };
+            let artist_score = if !query_artist_tokens.is_empty() {
+                let cand_artist = item.artist_name.as_deref().unwrap_or("");
+                if cand_artist.trim().is_empty() {
+                    0.5
+                } else {
+                    let cand_tokens = normalized_tokens(cand_artist);
+                    let s = token_overlap_ratio(&query_artist_tokens, &cand_tokens);
+                    if s < 0.5 {
+                        return None;
+                    }
+                    s
+                }
+            } else {
+                1.0
+            };
+            let has_sync = item
                 .synced_lyrics
                 .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            {
-                0_i64
-            } else {
-                100_000
-            };
+                .is_some_and(|s| !s.trim().is_empty());
+            // Weight title/artist similarity heavily ahead of sync bonus so an unrelated
+            // synced track sharing one common word cannot beat an exact plain match.
+            let similarity_penalty = ((2.0 - (title_score + artist_score)).max(0.0) * 10_000.0)
+                .round() as i64;
+            let sync_penalty = if has_sync { 0_i64 } else { 2_500 };
             let dur_diff = match (query.duration_ms > 0, item.duration) {
                 (true, Some(d)) => ((d - target_secs).abs() * 100.0).round() as i64,
                 _ => 500,
             };
-            has_sync_penalty + dur_diff
+            Some((similarity_penalty + sync_penalty + dur_diff, item))
         })
+        .min_by_key(|(score, _)| *score)
+        .map(|(_, item)| item)
+}
+
+fn strip_edition_suffix(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth_paren = 0_usize;
+    let mut depth_bracket = 0_usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => depth_paren += 1,
+            ')' if depth_paren > 0 => depth_paren -= 1,
+            '[' => depth_bracket += 1,
+            ']' if depth_bracket > 0 => depth_bracket -= 1,
+            _ if depth_paren == 0 && depth_bracket == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        raw.to_owned()
+    } else {
+        out
+    }
+}
+
+fn is_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "the" | "a" | "an" | "and" | "or" | "of" | "in" | "to" | "for" | "on" | "at" | "by"
+            | "feat" | "ft" | "remaster" | "remastered" | "version" | "edit" | "mix" | "radio"
+            | "deluxe" | "bonus" | "track" | "live"
+    )
 }
 
 fn normalized_tokens(raw: &str) -> Vec<String> {
-    raw.split(|c: char| !c.is_alphanumeric())
+    let all: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect()
+        .map(str::to_lowercase)
+        .collect();
+    let filtered: Vec<String> = all.iter().filter(|t| !is_stopword(t)).cloned().collect();
+    if filtered.is_empty() { all } else { filtered }
 }
 
-fn tokens_overlap(a: &[String], b: &[String]) -> bool {
-    a.iter().any(|tok| b.iter().any(|other| other == tok))
+fn token_overlap_ratio(a: &[String], b: &[String]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let matches_a = a.iter().filter(|tok| b.iter().any(|o| o == *tok)).count() as f64;
+    let matches_b = b.iter().filter(|tok| a.iter().any(|o| o == *tok)).count() as f64;
+    let recall = matches_a / a.len() as f64;
+    let precision = matches_b / b.len() as f64;
+    if recall + precision == 0.0 {
+        0.0
+    } else {
+        2.0 * recall * precision / (recall + precision)
+    }
 }
 
 fn parse_lrclib_item(item: &LrclibTrack) -> Option<Lyrics> {

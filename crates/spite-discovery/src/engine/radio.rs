@@ -31,6 +31,10 @@ impl DiscoveryEngine {
         artist_name: &str,
         limit: usize,
     ) -> Result<Vec<Track>, DiscoveryError> {
+        let blocklist = BlocklistFilter::load(&self.store).unwrap_or_default();
+        if blocklist.blocks_candidate(artist_name) {
+            return Ok(Vec::new());
+        }
         let mut resolved = Vec::new();
         let mut seen_uris = HashSet::new();
         let authenticated = self.api.auth().status().connected;
@@ -57,6 +61,7 @@ impl DiscoveryEngine {
                         &mut lb_search_budget,
                     )
                     .await?
+                    && !blocklist.blocks_track(&track)
                     && seen_uris.insert(track.uri.clone())
                 {
                     resolved.push(track);
@@ -79,6 +84,7 @@ impl DiscoveryEngine {
                                 break;
                             }
                             if artist_matches(artist_name, &track.artists)
+                                && !blocklist.blocks_track(&track)
                                 && seen_uris.insert(track.uri.clone())
                             {
                                 resolved.push(track);

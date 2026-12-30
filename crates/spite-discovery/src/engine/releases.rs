@@ -93,11 +93,17 @@ impl DiscoveryEngine {
             }
         }
 
+        let blocklist = BlocklistFilter::load(&self.store)?;
         let rows = self.store.latest_artist_releases(limit.saturating_mul(3))?;
         let albums: Vec<SimpleAlbum> = rows
             .into_iter()
             .filter(|row| row.album_id != EMPTY_ARTIST_RELEASE_SENTINEL_ID)
             .filter_map(|row| serde_json::from_str::<SimpleAlbum>(&row.album_json).ok())
+            .filter(|alb| {
+                !alb.artists
+                    .iter()
+                    .any(|a| blocklist.blocks_candidate(&a.name))
+            })
             .collect();
         Ok(merge_and_sort_releases(albums, limit))
     }
@@ -125,10 +131,22 @@ impl DiscoveryEngine {
             fetched
         };
 
+        let blocklist = BlocklistFilter::load(&self.store)?;
         let authenticated = self.api.auth().status().connected;
         let mut out = Vec::with_capacity(resolve_limit.min(releases.len()));
         for release in releases.into_iter().take(resolve_limit) {
+            if blocklist.blocks_candidate(&release.artist_credit_name) {
+                continue;
+            }
             let spotify_album = self.resolve_album(&release, authenticated).await?;
+            if let Some(ref alb) = spotify_album
+                && alb
+                    .artists
+                    .iter()
+                    .any(|a| blocklist.blocks_candidate(&a.name))
+            {
+                continue;
+            }
             if authenticated && spotify_album.is_none() {
                 continue;
             }
@@ -402,17 +420,33 @@ fn release_within_days(release_date: &str, days: u16, now_secs: i64) -> bool {
     let Some(year) = parts.next().and_then(|s| s.parse::<i64>().ok()) else {
         return false;
     };
-    let month = parts
-        .next()
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(6)
-        .clamp(1, 12);
-    let day = parts
-        .next()
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(15)
-        .clamp(1, 31);
-    let rel_days = spite_store::days_from_civil(year, month, day);
+    let month_opt = parts.next().and_then(|s| s.parse::<i64>().ok());
+    let day_opt = parts.next().and_then(|s| s.parse::<i64>().ok());
     let today_days = now_secs.div_euclid(86_400);
-    today_days - rel_days <= i64::from(days)
+
+    match (month_opt, day_opt) {
+        (Some(m), Some(d)) => {
+            let rel_days = spite_store::days_from_civil(year, m.clamp(1, 12), d.clamp(1, 31));
+            let delta = today_days - rel_days;
+            delta >= 0 && delta <= i64::from(days)
+        }
+        (Some(m), None) => {
+            // Year-month precision: accept if any day in that month falls within `[today - days, today]`.
+            let start = spite_store::days_from_civil(year, m.clamp(1, 12), 1);
+            let end = spite_store::days_from_civil(
+                if m == 12 { year + 1 } else { year },
+                if m == 12 { 1 } else { m.clamp(1, 12) + 1 },
+                1,
+            ) - 1;
+            let earliest = today_days - i64::from(days);
+            start <= today_days && end >= earliest
+        }
+        (None, _) => {
+            // Year-only precision: accept only if that year overlaps `[today - days, today]`.
+            let start = spite_store::days_from_civil(year, 1, 1);
+            let end = spite_store::days_from_civil(year + 1, 1, 1) - 1;
+            let earliest = today_days - i64::from(days);
+            start <= today_days && end >= earliest
+        }
+    }
 }

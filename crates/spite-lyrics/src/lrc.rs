@@ -63,7 +63,7 @@ fn parse_enhanced_words(body: &str, line_start_ms: u32) -> Option<(String, Vec<L
             words.push(LyricWord {
                 text: unclosed.to_owned(),
                 start_ms: current_start,
-                end_ms: current_start.saturating_add(500),
+                end_ms: current_start,
                 is_background: false,
             });
             cursor = body.len();
@@ -99,7 +99,8 @@ fn parse_enhanced_words(body: &str, line_start_ms: u32) -> Option<(String, Vec<L
         words.push(LyricWord {
             text: tail.to_owned(),
             start_ms: current_start,
-            end_ms: current_start.saturating_add(500),
+            // Leave end_ms == start_ms so parse_lrc assigns the true line boundary.
+            end_ms: current_start,
             is_background: false,
         });
     }
@@ -151,11 +152,12 @@ pub fn parse_lrc(input: &str, provider: LyricsProvider) -> Option<Lyrics> {
             continue;
         }
         let body = rest.trim();
-        if body.is_empty() {
-            continue;
-        }
         for ts in timestamps {
-            if let Some((plain, words)) = parse_enhanced_words(body, ts) {
+            if body.is_empty() {
+                // Keep empty timestamp markers through sorting so they terminate the
+                // preceding lyric line before instrumental breaks.
+                entries.push((ts, String::new(), Vec::new()));
+            } else if let Some((plain, words)) = parse_enhanced_words(body, ts) {
                 any_words = true;
                 entries.push((ts, plain, words));
             } else {
@@ -173,6 +175,9 @@ pub fn parse_lrc(input: &str, provider: LyricsProvider) -> Option<Lyrics> {
     let mut lines = Vec::with_capacity(len);
     for i in 0..len {
         let (start_ms, text, mut words) = entries[i].clone();
+        if text.is_empty() {
+            continue;
+        }
         let next_start = entries
             .get(i + 1)
             .map(|e| e.0)
@@ -192,6 +197,10 @@ pub fn parse_lrc(input: &str, provider: LyricsProvider) -> Option<Lyrics> {
             romanized: None,
             translation: None,
         });
+    }
+
+    if lines.is_empty() {
+        return None;
     }
 
     Some(Lyrics {

@@ -45,12 +45,27 @@ pub struct LastFmClient {
 
 impl LastFmClient {
     pub fn new() -> Self {
-        let http = Client::builder()
-            .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        Self::new_with_proxy("system", "")
+    }
+
+    pub fn new_with_proxy(proxy_mode: &str, proxy_url: &str) -> Self {
+        let http = spite_api::apply_proxy(
+            Client::builder()
+                .user_agent(USER_AGENT)
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(15)),
+            proxy_mode,
+            proxy_url,
+        )
+        .build()
+        .unwrap_or_else(|e| {
+            log::error!("LastFmClient build failed ({e}); failing closed");
+            let mut fc = Client::builder();
+            if let Ok(p) = reqwest::Proxy::all("http://127.0.0.1:0") {
+                fc = fc.proxy(p);
+            }
+            fc.build().expect("fail-closed reqwest client")
+        });
         Self { http }
     }
 

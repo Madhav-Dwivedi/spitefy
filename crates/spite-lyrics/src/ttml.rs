@@ -51,6 +51,24 @@ fn attr_local<'a>(node: &'a Node<'a, 'a>, local_name: &str) -> Option<&'a str> {
         .map(|a| a.value())
 }
 
+fn collect_node_text(node: Node<'_, '_>, out: &mut String) {
+    for child in node.children() {
+        if child.is_text() {
+            if let Some(t) = child.text() {
+                out.push_str(t);
+            }
+        } else if child.is_element() {
+            if child.tag_name().name() == "br" {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            } else {
+                collect_node_text(child, out);
+            }
+        }
+    }
+}
+
 fn collect_spans(
     node: Node<'_, '_>,
     in_bg: bool,
@@ -83,7 +101,16 @@ fn collect_spans(
         let role_bg = attr_local(&child, "role").is_some_and(|r| r == "x-bg");
         let is_bg = in_bg || role_bg;
         let tag = child.tag_name().name();
-        if tag == "span" {
+        if tag == "br" {
+            if let Some(last) = out_words.last_mut()
+                && !last.text.ends_with(' ')
+            {
+                last.text.push(' ');
+            }
+            if !plain.is_empty() && !plain.ends_with(' ') {
+                plain.push(' ');
+            }
+        } else if tag == "span" {
             let begin = attr_local(&child, "begin").and_then(parse_ttml_time_ms);
             let end = attr_local(&child, "end").and_then(parse_ttml_time_ms);
             let has_child_spans = child
@@ -92,12 +119,13 @@ fn collect_spans(
             if has_child_spans {
                 collect_spans(child, is_bg, out_words, plain);
             } else {
-                let text = child.text().unwrap_or("");
+                let mut text = String::new();
+                collect_node_text(child, &mut text);
                 if !text.is_empty() {
-                    plain.push_str(text);
+                    plain.push_str(&text);
                     if let (Some(start_ms), Some(end_ms)) = (begin, end) {
                         out_words.push(LyricWord {
-                            text: text.to_owned(),
+                            text,
                             start_ms,
                             end_ms: end_ms.max(start_ms),
                             is_background: is_bg,

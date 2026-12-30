@@ -65,11 +65,26 @@ impl Default for ReccoBeatsClient {
 
 impl ReccoBeatsClient {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(format!("spitefy/{}", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(12))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        Self::new_with_proxy("system", "")
+    }
+
+    pub fn new_with_proxy(proxy_mode: &str, proxy_url: &str) -> Self {
+        let http = spite_api::apply_proxy(
+            reqwest::Client::builder()
+                .user_agent(format!("spitefy/{}", env!("CARGO_PKG_VERSION")))
+                .timeout(Duration::from_secs(12)),
+            proxy_mode,
+            proxy_url,
+        )
+        .build()
+        .unwrap_or_else(|e| {
+            log::error!("ReccoBeatsClient build failed ({e}); failing closed");
+            let mut fc = reqwest::Client::builder();
+            if let Ok(p) = reqwest::Proxy::all("http://127.0.0.1:0") {
+                fc = fc.proxy(p);
+            }
+            fc.build().expect("fail-closed reqwest client")
+        });
         Self {
             http,
             base_url: DEFAULT_BASE_URL.to_owned(),
@@ -119,33 +134,41 @@ impl ReccoBeatsClient {
                     .await
                 {
                     Ok(payload) => {
+                        let Some(items) = extract_items_strict(&payload) else {
+                            log::debug!("ReccoBeats audio-features returned unrecognized payload shape; skipping cache write");
+                            break;
+                        };
                         let requested: HashSet<&str> = chunk.iter().map(String::as_str).collect();
                         let mut matched = HashSet::new();
-                        for row in parse_audio_features_payload(&payload, &requested, now) {
+                        for row in parse_audio_features_items(items, &requested, now) {
                             matched.insert(row.track_id.clone());
                             cached.insert(row.track_id.clone(), row.clone());
                             newly_fetched.push(row);
                         }
-                        for id in chunk {
-                            if !matched.contains(id) {
-                                let nf = AudioFeaturesRow {
-                                    track_id: id.clone(),
-                                    bpm: None,
-                                    energy: None,
-                                    danceability: None,
-                                    valence: None,
-                                    acousticness: None,
-                                    instrumentalness: None,
-                                    speechiness: None,
-                                    liveness: None,
-                                    loudness: None,
-                                    key_pc: None,
-                                    mode: None,
-                                    source: "not_found".to_owned(),
-                                    fetched_at: now,
-                                };
-                                cached.insert(id.clone(), nf.clone());
-                                newly_fetched.push(nf);
+                        // Only negative-cache unmatched IDs when the response actually had items,
+                        // preventing an empty upstream glitch from poisoning the cache for 14 days.
+                        if !matched.is_empty() {
+                            for id in chunk {
+                                if !matched.contains(id) {
+                                    let nf = AudioFeaturesRow {
+                                        track_id: id.clone(),
+                                        bpm: None,
+                                        energy: None,
+                                        danceability: None,
+                                        valence: None,
+                                        acousticness: None,
+                                        instrumentalness: None,
+                                        speechiness: None,
+                                        liveness: None,
+                                        loudness: None,
+                                        key_pc: None,
+                                        mode: None,
+                                        source: "not_found".to_owned(),
+                                        fetched_at: now,
+                                    };
+                                    cached.insert(id.clone(), nf.clone());
+                                    newly_fetched.push(nf);
+                                }
                             }
                         }
                     }
@@ -195,34 +218,34 @@ impl ReccoBeatsClient {
         if let Some(pop) = params.popularity {
             query.push(("popularity".to_owned(), pop.min(100).to_string()));
         }
-        if let Some(bpm) = params.target_bpm {
+        if let Some(bpm) = params.target_bpm.filter(|v| v.is_finite()) {
             query.push(("tempo".to_owned(), format!("{:.1}", bpm.clamp(40.0, 240.0))));
         }
-        if let Some(energy) = params.target_energy {
+        if let Some(energy) = params.target_energy.filter(|v| v.is_finite()) {
             query.push((
                 "energy".to_owned(),
                 format!("{:.3}", energy.clamp(0.0, 1.0)),
             ));
         }
-        if let Some(valence) = params.target_valence {
+        if let Some(valence) = params.target_valence.filter(|v| v.is_finite()) {
             query.push((
                 "valence".to_owned(),
                 format!("{:.3}", valence.clamp(0.0, 1.0)),
             ));
         }
-        if let Some(dance) = params.target_danceability {
+        if let Some(dance) = params.target_danceability.filter(|v| v.is_finite()) {
             query.push((
                 "danceability".to_owned(),
                 format!("{:.3}", dance.clamp(0.0, 1.0)),
             ));
         }
-        if let Some(acoustic) = params.target_acousticness {
+        if let Some(acoustic) = params.target_acousticness.filter(|v| v.is_finite()) {
             query.push((
                 "acousticness".to_owned(),
                 format!("{:.3}", acoustic.clamp(0.0, 1.0)),
             ));
         }
-        if let Some(weight) = params.feature_weight {
+        if let Some(weight) = params.feature_weight.filter(|v| v.is_finite()) {
             query.push((
                 "featureWeight".to_owned(),
                 format!("{:.3}", weight.clamp(0.0, 5.0)),
@@ -324,18 +347,22 @@ fn dedupe_valid_spotify_ids(ids: &[String]) -> Vec<String> {
     out
 }
 
-fn extract_items(payload: &serde_json::Value) -> &[serde_json::Value] {
+fn extract_items_strict(payload: &serde_json::Value) -> Option<&[serde_json::Value]> {
     if let Some(arr) = payload.as_array() {
-        return arr.as_slice();
+        return Some(arr.as_slice());
     }
     if let Some(obj) = payload.as_object() {
         for key in ["content", "audio_features", "data"] {
             if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
-                return arr.as_slice();
+                return Some(arr.as_slice());
             }
         }
     }
-    &[]
+    None
+}
+
+fn extract_items(payload: &serde_json::Value) -> &[serde_json::Value] {
+    extract_items_strict(payload).unwrap_or(&[])
 }
 
 fn f32_field(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<f32> {
@@ -351,8 +378,16 @@ pub fn parse_audio_features_payload(
     requested: &HashSet<&str>,
     fetched_at: i64,
 ) -> Vec<AudioFeaturesRow> {
+    parse_audio_features_items(extract_items(payload), requested, fetched_at)
+}
+
+fn parse_audio_features_items(
+    items: &[serde_json::Value],
+    requested: &HashSet<&str>,
+    fetched_at: i64,
+) -> Vec<AudioFeaturesRow> {
     let mut out = Vec::new();
-    for item in extract_items(payload) {
+    for item in items {
         let Some(obj) = item.as_object() else {
             continue;
         };

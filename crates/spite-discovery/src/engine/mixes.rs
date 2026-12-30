@@ -242,7 +242,77 @@ impl DiscoveryEngine {
         now_secs: i64,
     ) -> Vec<MadeForYouMix> {
         let mut out = Vec::new();
-        let clusters = cluster_top_artists(&profile.top_artists, 3);
+        let unblocked_top_artists: Vec<Artist> = profile
+            .top_artists
+            .iter()
+            .filter(|a| !blocklist.blocks_candidate(&a.name))
+            .cloned()
+            .collect();
+        let mut clusters = cluster_top_artists(&unblocked_top_artists, 3);
+        // Cold-start fallback: derive artist clusters from recent/saved/history pools
+        // when Spotify `top_artists` is empty.
+        if clusters.is_empty() {
+            let mut seen_names = HashSet::new();
+            let mut fallback_artists: Vec<Artist> = Vec::new();
+            for tr in profile
+                .short_term_tracks
+                .iter()
+                .chain(profile.recently_played.iter())
+                .chain(profile.saved_tracks.iter())
+                .chain(playlist_sample.iter())
+            {
+                for a in &tr.artists {
+                    let name = a.name.trim();
+                    if !name.is_empty()
+                        && !blocklist.blocks_candidate(name)
+                        && seen_names.insert(name.to_lowercase())
+                    {
+                        fallback_artists.push(Artist {
+                            id: a.id.clone(),
+                            uri: a.uri.clone(),
+                            name: name.to_owned(),
+                            images: Vec::new(),
+                            genres: Vec::new(),
+                            popularity: None,
+                            followers: None,
+                        });
+                    }
+                    if fallback_artists.len() >= 12 {
+                        break;
+                    }
+                }
+                if fallback_artists.len() >= 12 {
+                    break;
+                }
+            }
+            if fallback_artists.is_empty() {
+                for row in history_rows.iter().take(60) {
+                    if let Some(tr) = hydrate_cached_track_json(&row.track_json) {
+                        for a in tr.artists {
+                            let name = a.name.trim();
+                            if !name.is_empty()
+                                && !blocklist.blocks_candidate(name)
+                                && seen_names.insert(name.to_lowercase())
+                            {
+                                fallback_artists.push(Artist {
+                                    id: a.id,
+                                    uri: a.uri,
+                                    name: name.to_owned(),
+                                    images: Vec::new(),
+                                    genres: Vec::new(),
+                                    popularity: None,
+                                    followers: None,
+                                });
+                            }
+                        }
+                    }
+                    if fallback_artists.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+            clusters = cluster_top_artists(&fallback_artists, 3);
+        }
         let accents = ["#38BDF8", "#F97316", "#A855F7"];
 
         let mut history_timestamps: HashMap<&str, Vec<i64>> = HashMap::new();

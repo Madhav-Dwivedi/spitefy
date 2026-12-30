@@ -120,13 +120,42 @@ pub struct ListenBrainzClient {
 
 impl ListenBrainzClient {
     pub fn new() -> Self {
-        let http = Client::builder()
-            .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        Self::new_with_proxy("system", "")
+    }
+
+    pub fn new_with_proxy(proxy_mode: &str, proxy_url: &str) -> Self {
+        let http = spite_api::apply_proxy(
+            Client::builder()
+                .user_agent(USER_AGENT)
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(20)),
+            proxy_mode,
+            proxy_url,
+        )
+        .build()
+        .unwrap_or_else(|e| {
+            log::error!("ListenBrainzClient build failed ({e}); failing closed");
+            let mut fc = Client::builder();
+            if let Ok(p) = reqwest::Proxy::all("http://127.0.0.1:0") {
+                fc = fc.proxy(p);
+            }
+            fc.build().expect("fail-closed reqwest client")
+        });
         Self { http }
+    }
+
+    fn lb_url(segments: &[&str]) -> Result<url::Url, ListenBrainzError> {
+        let mut parsed = url::Url::parse(LB_API_BASE)
+            .map_err(|e| ListenBrainzError::Network(format!("invalid ListenBrainz URL: {e}")))?;
+        {
+            let mut segs = parsed
+                .path_segments_mut()
+                .map_err(|_| ListenBrainzError::Network("invalid ListenBrainz base URL".into()))?;
+            for s in segments {
+                segs.push(s);
+            }
+        }
+        Ok(parsed)
     }
 
     pub async fn fresh_releases(
@@ -163,10 +192,10 @@ impl ListenBrainzClient {
             return Ok(Vec::new());
         }
         let days = days.clamp(1, 90).to_string();
-        let url = format!("{LB_API_BASE}/user/{trimmed}/fresh_releases");
+        let url = Self::lb_url(&["user", trimmed, "fresh_releases"])?;
         let resp = self
             .http
-            .get(&url)
+            .get(url)
             .query(&[
                 ("days", days.as_str()),
                 ("sort", sort),
@@ -189,7 +218,8 @@ impl ListenBrainzClient {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let query = format!("artist:\"{trimmed}\"");
+        let escaped = escape_lucene_phrase(trimmed);
+        let query = format!("artist:\"{escaped}\"");
         let resp = self
             .http
             .get(format!("{MB_API_BASE}/artist/"))
@@ -212,10 +242,10 @@ impl ListenBrainzClient {
         &self,
         artist_mbid: &str,
     ) -> Result<Vec<TopRecording>, ListenBrainzError> {
-        let url = format!("{LB_API_BASE}/popularity/top-recordings-for-artist/{artist_mbid}");
+        let url = Self::lb_url(&["popularity", "top-recordings-for-artist", artist_mbid.trim()])?;
         let resp = self
             .http
-            .get(&url)
+            .get(url)
             .send()
             .await
             .map_err(|e| ListenBrainzError::Network(e.to_string()))?;
@@ -241,7 +271,7 @@ impl ListenBrainzClient {
         pop_begin: u8,
         pop_end: u8,
     ) -> Result<(Vec<SimilarArtist>, Vec<LbRadioTrack>), ListenBrainzError> {
-        let url = format!("{LB_API_BASE}/lb-radio/artist/{artist_mbid}");
+        let url = Self::lb_url(&["lb-radio", "artist", artist_mbid.trim()])?;
         let max_sim = max_similar_artists.clamp(1, 25).to_string();
         let begin = pop_begin.min(100);
         let end = pop_end.min(100).max(begin);
@@ -249,7 +279,7 @@ impl ListenBrainzClient {
         let end_s = end.to_string();
         let resp = self
             .http
-            .get(&url)
+            .get(url)
             .query(&[
                 ("mode", mode),
                 ("max_similar_artists", max_sim.as_str()),
@@ -299,10 +329,10 @@ impl ListenBrainzClient {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        let url = format!("{LB_API_BASE}/user/{trimmed}/playlists/createdfor");
+        let url = Self::lb_url(&["user", trimmed, "playlists", "createdfor"])?;
         let resp = self
             .http
-            .get(&url)
+            .get(url)
             .send()
             .await
             .map_err(|e| ListenBrainzError::Network(e.to_string()))?;
@@ -317,10 +347,10 @@ impl ListenBrainzClient {
         let Some(mbid) = extract_playlist_mbid(identifier_or_mbid) else {
             return Ok(Vec::new());
         };
-        let url = format!("{LB_API_BASE}/playlist/{mbid}");
+        let url = Self::lb_url(&["playlist", mbid])?;
         let resp = self
             .http
-            .get(&url)
+            .get(url)
             .send()
             .await
             .map_err(|e| ListenBrainzError::Network(e.to_string()))?;
@@ -329,16 +359,34 @@ impl ListenBrainzClient {
     }
 }
 
+fn escape_lucene_phrase(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '"') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub fn extract_playlist_mbid(identifier: &str) -> Option<&str> {
-    let trimmed = identifier.trim().trim_end_matches('/');
+    let trimmed = identifier.trim();
     if trimmed.is_empty() {
         return None;
     }
-    trimmed
-        .rsplit('/')
+    let without_query = trimmed
+        .split(['?', '#'])
         .next()
-        .map(str::trim)
-        .filter(|seg| !seg.is_empty())
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let seg = without_query.rsplit('/').next()?.trim();
+    let is_safe_id = !seg.is_empty()
+        && seg.len() <= 64
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    is_safe_id.then_some(seg)
 }
 
 impl Default for ListenBrainzClient {

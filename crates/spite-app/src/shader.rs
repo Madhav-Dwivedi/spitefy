@@ -1,7 +1,7 @@
 //! Animated album-art background (Kawarp GLSL for OpenGL + WGSL for wgpu)
 //! and OpenGL Dual-Kawase frosted glass surfaces, adapted from ytm-rs (GPL-3.0).
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -945,15 +945,9 @@ struct GlassGl {
 }
 
 static GLASS: OnceLock<Mutex<Option<GlassGl>>> = OnceLock::new();
-static GLASS_ON: AtomicBool = AtomicBool::new(true);
-
-#[allow(dead_code)]
-pub fn set_glass_on(on: bool) {
-    GLASS_ON.store(on, Ordering::Relaxed);
-}
 
 pub fn glass_ready() -> bool {
-    GLASS_ON.load(Ordering::Relaxed) && GLASS.get().is_some_and(|g| g.lock().is_some())
+    GLASS.get().is_some_and(|g| g.lock().is_some())
 }
 
 pub fn install_glass(gl: &glow::Context) {
@@ -1072,25 +1066,6 @@ fn make_glass(gl: &glow::Context) -> Result<GlassGl, String> {
 
 pub fn frost(painter: &egui::Painter, rect: Rect, f: Frost) {
     frost_with(painter, rect, f, 1.0, Edges::default());
-}
-
-#[allow(dead_code)]
-pub fn frost_contained(painter: &egui::Painter, rect: Rect, f: Frost, feather: f32) {
-    frost_with(
-        painter,
-        rect,
-        f,
-        1.0,
-        Edges {
-            contained: true,
-            feather,
-        },
-    );
-}
-
-#[allow(dead_code)]
-pub fn frost_bright(painter: &egui::Painter, rect: Rect, f: Frost, bright: f32) {
-    frost_with(painter, rect, f, bright, Edges::default());
 }
 
 fn frost_with(painter: &egui::Painter, rect: Rect, f: Frost, bright: f32, edges: Edges) {

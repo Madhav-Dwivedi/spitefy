@@ -503,35 +503,6 @@ impl DiscoveryEngine {
         mix
     }
 
-    /// Blends acoustic-targeted ReccoBeats recommendations into an existing radio mix
-    /// when acoustic vibe dials (energy/valence/BPM) are requested.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn enrich_radio_with_acoustic_dials(
-        &self,
-        mut mix: RadioMixResult,
-        target_energy: Option<f32>,
-        target_valence: Option<f32>,
-        target_bpm: Option<f32>,
-        popularity: DiscoveryPopularity,
-        limit: usize,
-    ) -> RadioMixResult {
-        if limit == 0 {
-            mix.tracks.clear();
-            return mix;
-        }
-        self.enrich_radio_with_acoustic_dials_filtered(
-            mix,
-            target_energy,
-            target_valence,
-            target_bpm,
-            popularity,
-            limit,
-            &[],
-            true,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub async fn enrich_radio_with_acoustic_dials_filtered(
         &self,

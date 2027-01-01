@@ -64,6 +64,24 @@ pub fn floating_capsule_rect(screen: Rect) -> Rect {
     )
 }
 
+struct BarColors {
+    prog_track: Color32,
+    prog_fill: Color32,
+    thumb_px: f32,
+}
+
+struct BarMetrics {
+    content_rect: Rect,
+    total_w: f32,
+    mid_w: f32,
+    side_max: f32,
+    actions: ActionSizes,
+    time_w: f32,
+    pos_ms: u32,
+    duration_ms: u32,
+    is_playing: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     ui: &mut Ui,
@@ -90,7 +108,107 @@ pub fn draw(
         outer
     };
 
-    let painter = ui.painter();
+    paint_bar_surface(
+        ui.painter(),
+        bar_rect,
+        floating,
+        on_now_playing,
+        app,
+        ch,
+        accent,
+    );
+
+    let (pos_ms, duration_ms, is_playing) = state.playback_progress();
+    let has_track = state.app.playback.current_track.is_some();
+    let is_jam_participant = state.app.jam.role == JamRole::Participant;
+    let seek_locked = is_jam_participant && state.app.jam.disallows.seeking;
+    let colors = BarColors {
+        prog_track: theme::glass(ch.progress_track.max(0.14)),
+        prog_fill: if !ch.progress_color.is_empty() {
+            if theme::light() && ch.progress_color.eq_ignore_ascii_case("white") {
+                Color32::from_gray(24)
+            } else {
+                preset::paint(&ch.progress_color, accent)
+            }
+        } else {
+            accent
+        },
+        thumb_px: if ch.progress_thumb {
+            ch.progress_thumb_px.max(6.0)
+        } else {
+            0.0
+        },
+    };
+
+    let content_rect = draw_edge_scrubber(
+        ui,
+        bar_rect,
+        floating,
+        pos_ms,
+        duration_ms,
+        has_track && duration_ms > 0 && !seek_locked,
+        ch,
+        &colors,
+        reqs,
+    );
+
+    let total_w = content_rect.width().max(320.0);
+    let mid_w = if ch.progress_at == ProgressAt::AboveTransport {
+        (total_w * 0.34).clamp(240.0, 460.0)
+    } else {
+        210.0
+    };
+    let side_max = ((total_w - mid_w) * 0.5 - 10.0).max(0.0);
+    let actions = ActionSizes::new(side_max, !ch.hide_volume && total_w >= 760.0);
+    // Budget both timestamps at full length so the transport never shifts
+    // when another digit appears in the elapsed time.
+    let time_w = if duration_ms > 0 && total_w >= 880.0 {
+        ui.painter()
+            .layout_no_wrap(
+                format!(
+                    "{} / {}",
+                    theme::format_ms(duration_ms),
+                    theme::format_ms(duration_ms)
+                ),
+                fonts::mono(11.0),
+                theme::text_faint(),
+            )
+            .size()
+            .x
+            + 10.0
+    } else {
+        0.0
+    };
+
+    let metrics = BarMetrics {
+        content_rect,
+        total_w,
+        mid_w,
+        side_max,
+        actions,
+        time_w,
+        pos_ms,
+        duration_ms,
+        is_playing,
+    };
+
+    match ch.bar_layout {
+        BarLayout::SongLeft => {
+            layout_song_left(ui, state, covers, accent, ch, &colors, metrics, reqs)
+        }
+        BarLayout::SongMiddle => layout_song_middle(ui, state, covers, accent, ch, metrics, reqs),
+    }
+}
+
+fn paint_bar_surface(
+    painter: &egui::Painter,
+    bar_rect: Rect,
+    floating: bool,
+    on_now_playing: bool,
+    app: &preset::AppStyle,
+    ch: &preset::Chrome,
+    accent: Color32,
+) {
     let bar_r = if floating {
         CornerRadius::same(ch.bar_radius.clamp(6.0, 36.0) as u8)
     } else {
@@ -107,7 +225,6 @@ pub fn draw(
         );
     }
 
-    // Optional frosted glass blur under the bar
     if let Some(glass) = app.glass.bar
         && shader::glass_ready()
     {
@@ -180,288 +297,269 @@ pub fn draw(
             Stroke::new(1.0, theme::glass(ch.bar_border_alpha.unwrap_or(0.09))),
         );
     }
+}
 
-    let (pos_ms, duration_ms, is_playing) = state.playback_progress();
-    let has_track = state.app.playback.current_track.is_some();
-
-    // Scrubber track placement (Top / Bottom / AboveTransport)
-    let is_jam_participant = state.app.jam.role == JamRole::Participant;
-    let seek_locked = is_jam_participant && state.app.jam.disallows.seeking;
-    let prog_track_col = theme::glass(ch.progress_track.max(0.14));
-    let prog_fill_col = if !ch.progress_color.is_empty() {
-        if theme::light() && ch.progress_color.eq_ignore_ascii_case("white") {
-            Color32::from_gray(24)
-        } else {
-            preset::paint(&ch.progress_color, accent)
-        }
-    } else {
-        accent
-    };
-    let thumb_px = if ch.progress_thumb {
-        ch.progress_thumb_px.max(6.0)
-    } else {
-        0.0
-    };
-
-    let mut content_rect = bar_rect.shrink2(vec2(16.0, 6.0));
-    if ch.progress_at == ProgressAt::Top {
-        let inset = if floating {
-            ch.progress_inset.max(12.0)
-        } else {
-            0.0
-        };
-        let scrub_y = if floating {
-            bar_rect.top() - 4.0
-        } else {
-            bar_rect.top()
-        };
-        let scrub_rect = Rect::from_min_size(
-            pos2(bar_rect.left() + inset, scrub_y),
-            vec2((bar_rect.width() - inset * 2.0).max(40.0), 10.0),
-        );
-        let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(scrub_rect));
-        let scrub = widgets::scrubber(
-            &mut s_ui,
-            "bar_scrub_top",
-            pos_ms,
-            duration_ms.max(1),
-            scrub_rect.width(),
-            ch.progress_px.max(2.5),
-            prog_track_col,
-            prog_fill_col,
-            prog_fill_col,
-            thumb_px,
-            has_track && duration_ms > 0 && !seek_locked,
-        );
-        paint_hover_time_tip(ui, &scrub);
-        if let Some(seek_to) = scrub.committed {
-            reqs.push(UiRequest::Seek(seek_to));
-        }
-        if !floating {
-            content_rect = content_rect.with_min_y(bar_rect.top() + 10.0);
-        } else {
-            content_rect = content_rect.with_min_y(bar_rect.top() + 8.0);
-        }
-    } else if ch.progress_at == ProgressAt::Bottom {
-        let inset = if floating {
-            ch.progress_inset.max(14.0)
-        } else {
-            12.0
-        };
-        let scrub_rect = Rect::from_min_size(
-            pos2(bar_rect.left() + inset, bar_rect.bottom() - 11.0),
-            vec2((bar_rect.width() - inset * 2.0).max(40.0), 10.0),
-        );
-        let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(scrub_rect));
-        let scrub = widgets::scrubber(
-            &mut s_ui,
-            "bar_scrub_bottom",
-            pos_ms,
-            duration_ms.max(1),
-            scrub_rect.width(),
-            ch.progress_px.max(2.5),
-            prog_track_col,
-            prog_fill_col,
-            prog_fill_col,
-            thumb_px,
-            has_track && duration_ms > 0 && !seek_locked,
-        );
-        paint_hover_time_tip(ui, &scrub);
-        if let Some(seek_to) = scrub.committed {
-            reqs.push(UiRequest::Seek(seek_to));
-        }
-        content_rect = content_rect.with_max_y(bar_rect.bottom() - 12.0);
-    }
-
-    let total_w = content_rect.width().max(320.0);
-    let mid_w = if ch.progress_at == ProgressAt::AboveTransport {
-        (total_w * 0.34).clamp(240.0, 460.0)
-    } else {
-        210.0
-    };
-    let side_max = ((total_w - mid_w) * 0.5 - 10.0).max(0.0);
-    let actions = ActionSizes::new(side_max, !ch.hide_volume && total_w >= 760.0);
-    // Budget both timestamps at full length so the transport never shifts
-    // when another digit appears in the elapsed time.
-    let time_w = if duration_ms > 0 && total_w >= 880.0 {
-        ui.painter()
-            .layout_no_wrap(
-                format!(
-                    "{} / {}",
-                    theme::format_ms(duration_ms),
-                    theme::format_ms(duration_ms)
-                ),
-                fonts::mono(11.0),
-                theme::text_faint(),
-            )
-            .size()
-            .x
-            + 10.0
-    } else {
-        0.0
-    };
-
-    match ch.bar_layout {
-        BarLayout::SongLeft => {
-            let show_time = time_w > 0.0
-                && ch.time_at == TimeAt::Right
-                && ch.progress_at != ProgressAt::AboveTransport
-                && actions.width() + time_w <= side_max;
-            let right_w = actions.width() + if show_time { time_w } else { 0.0 };
-
-            let (left_rect, mid_rect, right_rect) = if right_w <= side_max {
-                let mid_x0 = content_rect.center().x - mid_w * 0.5;
-                (
-                    Rect::from_min_max(
-                        content_rect.min,
-                        pos2(mid_x0 - 10.0, content_rect.bottom()),
-                    ),
-                    Rect::from_min_max(
-                        pos2(mid_x0, content_rect.top()),
-                        pos2(mid_x0 + mid_w, content_rect.bottom()),
-                    ),
-                    Rect::from_min_max(
-                        pos2(mid_x0 + mid_w + 10.0, content_rect.top()),
-                        content_rect.max,
-                    ),
-                )
+#[allow(clippy::too_many_arguments)]
+fn draw_edge_scrubber(
+    ui: &mut Ui,
+    bar_rect: Rect,
+    floating: bool,
+    pos_ms: u32,
+    duration_ms: u32,
+    enabled: bool,
+    ch: &preset::Chrome,
+    colors: &BarColors,
+    reqs: &mut Vec<UiRequest>,
+) -> Rect {
+    let content_rect = bar_rect.shrink2(vec2(16.0, 6.0));
+    match ch.progress_at {
+        ProgressAt::Top => {
+            let inset = if floating {
+                ch.progress_inset.max(12.0)
             } else {
-                let r_x0 = content_rect.right() - right_w;
-                let m_x0 = (r_x0 - 8.0 - mid_w).max(content_rect.left() + 120.0);
-                (
-                    Rect::from_min_max(
-                        content_rect.min,
-                        pos2(
-                            (m_x0 - 8.0).max(content_rect.left() + 80.0),
-                            content_rect.bottom(),
-                        ),
-                    ),
-                    Rect::from_min_max(
-                        pos2(m_x0, content_rect.top()),
-                        pos2(r_x0 - 8.0, content_rect.bottom()),
-                    ),
-                    Rect::from_min_max(pos2(r_x0, content_rect.top()), content_rect.max),
-                )
+                0.0
             };
-
-            let mut left_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(left_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
+            let scrub_y = if floating {
+                bar_rect.top() - 4.0
+            } else {
+                bar_rect.top()
+            };
+            let scrub_rect = Rect::from_min_size(
+                pos2(bar_rect.left() + inset, scrub_y),
+                vec2((bar_rect.width() - inset * 2.0).max(40.0), 10.0),
             );
-            left_ui.set_clip_rect(ui.clip_rect().intersect(left_rect));
-            draw_track_block(&mut left_ui, state, covers, accent, left_rect.width(), reqs);
-
-            let mut mid_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(mid_rect)
-                    .layout(Layout::top_down(Align::Center)),
-            );
-            mid_ui.set_clip_rect(ui.clip_rect().intersect(mid_rect));
-            draw_transport_center(
-                &mut mid_ui,
-                state,
-                accent,
-                is_playing,
+            let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(scrub_rect));
+            let scrub = widgets::scrubber(
+                &mut s_ui,
+                "bar_scrub_top",
                 pos_ms,
-                duration_ms,
-                mid_rect.width(),
-                mid_rect.height(),
-                ch,
-                prog_track_col,
-                prog_fill_col,
-                thumb_px,
-                reqs,
+                duration_ms.max(1),
+                scrub_rect.width(),
+                ch.progress_px.max(2.5),
+                colors.prog_track,
+                colors.prog_fill,
+                colors.prog_fill,
+                colors.thumb_px,
+                enabled,
             );
-
-            let mut right_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(right_rect)
-                    .layout(Layout::right_to_left(Align::Center)),
-            );
-            right_ui.set_clip_rect(ui.clip_rect().intersect(right_rect));
-            draw_right_actions(
-                &mut right_ui,
-                state,
-                accent,
-                pos_ms,
-                duration_ms,
-                show_time,
-                actions,
-                reqs,
-            );
+            paint_hover_time_tip(ui, &scrub);
+            if let Some(seek_to) = scrub.committed {
+                reqs.push(UiRequest::Seek(seek_to));
+            }
+            content_rect.with_min_y(bar_rect.top() + if floating { 8.0 } else { 10.0 })
         }
-        BarLayout::SongMiddle => {
-            let left_w = 218.0_f32.min(total_w * 0.30);
-            let show_time = time_w > 0.0 && total_w >= 980.0;
-            let right_w = actions.width() + if show_time { time_w } else { 0.0 };
-            let left_rect = Rect::from_min_max(
-                content_rect.min,
-                pos2(content_rect.left() + left_w, content_rect.bottom()),
+        ProgressAt::Bottom => {
+            let inset = if floating {
+                ch.progress_inset.max(14.0)
+            } else {
+                12.0
+            };
+            let scrub_rect = Rect::from_min_size(
+                pos2(bar_rect.left() + inset, bar_rect.bottom() - 11.0),
+                vec2((bar_rect.width() - inset * 2.0).max(40.0), 10.0),
             );
-            let right_rect = Rect::from_min_max(
-                pos2(content_rect.right() - right_w, content_rect.top()),
-                content_rect.max,
-            );
-            let min_mid_x0 = left_rect.right() + 12.0;
-            let max_mid_x1 = (right_rect.left() - 12.0).max(min_mid_x0 + 120.0);
-            let avail_mid_w = (max_mid_x1 - min_mid_x0).max(120.0);
-            let pill_w = avail_mid_w.min(360.0);
-            let ideal_x0 = content_rect.center().x - pill_w * 0.5;
-            let mid_x0 = ideal_x0.clamp(min_mid_x0, (max_mid_x1 - pill_w).max(min_mid_x0));
-            let mid_rect = Rect::from_min_max(
-                pos2(mid_x0, content_rect.top()),
-                pos2(mid_x0 + pill_w, content_rect.bottom()),
-            );
-
-            let mut left_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(left_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            left_ui.set_clip_rect(ui.clip_rect().intersect(left_rect));
-            let play_sz = (38.0 * ch.play_scale).clamp(34.0, 48.0);
-            draw_transport_buttons(&mut left_ui, state, accent, is_playing, play_sz, ch, reqs);
-
-            ui.painter().rect_filled(
-                mid_rect.shrink2(vec2(0.0, 4.0)),
-                CornerRadius::same(10),
-                theme::glass(0.06),
-            );
-            let track_inner = mid_rect.shrink2(vec2(10.0, 0.0));
-            let mut mid_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(track_inner)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            mid_ui.set_clip_rect(ui.clip_rect().intersect(track_inner));
-            draw_track_block(
-                &mut mid_ui,
-                state,
-                covers,
-                accent,
-                track_inner.width(),
-                reqs,
-            );
-
-            let mut right_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(right_rect)
-                    .layout(Layout::right_to_left(Align::Center)),
-            );
-            right_ui.set_clip_rect(ui.clip_rect().intersect(right_rect));
-            draw_right_actions(
-                &mut right_ui,
-                state,
-                accent,
+            let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(scrub_rect));
+            let scrub = widgets::scrubber(
+                &mut s_ui,
+                "bar_scrub_bottom",
                 pos_ms,
-                duration_ms,
-                show_time,
-                actions,
-                reqs,
+                duration_ms.max(1),
+                scrub_rect.width(),
+                ch.progress_px.max(2.5),
+                colors.prog_track,
+                colors.prog_fill,
+                colors.prog_fill,
+                colors.thumb_px,
+                enabled,
             );
+            paint_hover_time_tip(ui, &scrub);
+            if let Some(seek_to) = scrub.committed {
+                reqs.push(UiRequest::Seek(seek_to));
+            }
+            content_rect.with_max_y(bar_rect.bottom() - 12.0)
         }
+        _ => content_rect,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_song_left(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    accent: Color32,
+    ch: &preset::Chrome,
+    colors: &BarColors,
+    m: BarMetrics,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let show_time = m.time_w > 0.0
+        && ch.time_at == TimeAt::Right
+        && ch.progress_at != ProgressAt::AboveTransport
+        && m.actions.width() + m.time_w <= m.side_max;
+    let right_w = m.actions.width() + if show_time { m.time_w } else { 0.0 };
+
+    let (left_rect, mid_rect, right_rect) = if right_w <= m.side_max {
+        let mid_x0 = m.content_rect.center().x - m.mid_w * 0.5;
+        (
+            Rect::from_min_max(
+                m.content_rect.min,
+                pos2(mid_x0 - 10.0, m.content_rect.bottom()),
+            ),
+            Rect::from_min_max(
+                pos2(mid_x0, m.content_rect.top()),
+                pos2(mid_x0 + m.mid_w, m.content_rect.bottom()),
+            ),
+            Rect::from_min_max(
+                pos2(mid_x0 + m.mid_w + 10.0, m.content_rect.top()),
+                m.content_rect.max,
+            ),
+        )
+    } else {
+        let r_x0 = m.content_rect.right() - right_w;
+        let m_x0 = (r_x0 - 8.0 - m.mid_w).max(m.content_rect.left() + 120.0);
+        (
+            Rect::from_min_max(
+                m.content_rect.min,
+                pos2(
+                    (m_x0 - 8.0).max(m.content_rect.left() + 80.0),
+                    m.content_rect.bottom(),
+                ),
+            ),
+            Rect::from_min_max(
+                pos2(m_x0, m.content_rect.top()),
+                pos2(r_x0 - 8.0, m.content_rect.bottom()),
+            ),
+            Rect::from_min_max(pos2(r_x0, m.content_rect.top()), m.content_rect.max),
+        )
+    };
+
+    let mut left_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    left_ui.set_clip_rect(ui.clip_rect().intersect(left_rect));
+    draw_track_block(&mut left_ui, state, covers, accent, left_rect.width(), reqs);
+
+    let mut mid_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(mid_rect)
+            .layout(Layout::top_down(Align::Center)),
+    );
+    mid_ui.set_clip_rect(ui.clip_rect().intersect(mid_rect));
+    draw_transport_center(
+        &mut mid_ui,
+        state,
+        accent,
+        m.is_playing,
+        m.pos_ms,
+        m.duration_ms,
+        mid_rect.width(),
+        mid_rect.height(),
+        ch,
+        colors.prog_track,
+        colors.prog_fill,
+        colors.thumb_px,
+        reqs,
+    );
+
+    let mut right_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    right_ui.set_clip_rect(ui.clip_rect().intersect(right_rect));
+    draw_right_actions(
+        &mut right_ui,
+        state,
+        accent,
+        m.pos_ms,
+        m.duration_ms,
+        show_time,
+        m.actions,
+        reqs,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_song_middle(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    accent: Color32,
+    ch: &preset::Chrome,
+    m: BarMetrics,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let left_w = 218.0_f32.min(m.total_w * 0.30);
+    let show_time = m.time_w > 0.0 && m.total_w >= 980.0;
+    let right_w = m.actions.width() + if show_time { m.time_w } else { 0.0 };
+    let left_rect = Rect::from_min_max(
+        m.content_rect.min,
+        pos2(m.content_rect.left() + left_w, m.content_rect.bottom()),
+    );
+    let right_rect = Rect::from_min_max(
+        pos2(m.content_rect.right() - right_w, m.content_rect.top()),
+        m.content_rect.max,
+    );
+    let min_mid_x0 = left_rect.right() + 12.0;
+    let max_mid_x1 = (right_rect.left() - 12.0).max(min_mid_x0 + 120.0);
+    let avail_mid_w = (max_mid_x1 - min_mid_x0).max(120.0);
+    let pill_w = avail_mid_w.min(360.0);
+    let ideal_x0 = m.content_rect.center().x - pill_w * 0.5;
+    let mid_x0 = ideal_x0.clamp(min_mid_x0, (max_mid_x1 - pill_w).max(min_mid_x0));
+    let mid_rect = Rect::from_min_max(
+        pos2(mid_x0, m.content_rect.top()),
+        pos2(mid_x0 + pill_w, m.content_rect.bottom()),
+    );
+
+    let mut left_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    left_ui.set_clip_rect(ui.clip_rect().intersect(left_rect));
+    let play_sz = (38.0 * ch.play_scale).clamp(34.0, 48.0);
+    draw_transport_buttons(&mut left_ui, state, accent, m.is_playing, play_sz, ch, reqs);
+
+    ui.painter().rect_filled(
+        mid_rect.shrink2(vec2(0.0, 4.0)),
+        CornerRadius::same(10),
+        theme::glass(0.06),
+    );
+    let track_inner = mid_rect.shrink2(vec2(10.0, 0.0));
+    let mut mid_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(track_inner)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    mid_ui.set_clip_rect(ui.clip_rect().intersect(track_inner));
+    draw_track_block(
+        &mut mid_ui,
+        state,
+        covers,
+        accent,
+        track_inner.width(),
+        reqs,
+    );
+
+    let mut right_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    right_ui.set_clip_rect(ui.clip_rect().intersect(right_rect));
+    draw_right_actions(
+        &mut right_ui,
+        state,
+        accent,
+        m.pos_ms,
+        m.duration_ms,
+        show_time,
+        m.actions,
+        reqs,
+    );
 }
 
 fn draw_track_block(

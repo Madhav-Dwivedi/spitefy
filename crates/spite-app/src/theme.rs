@@ -145,11 +145,6 @@ pub fn menu_fill_solid() -> Color32 {
     with_alpha(color, look.menu_look.alpha.max(0.88))
 }
 
-#[allow(dead_code)]
-pub fn menu_frame(style: &egui::Style) -> egui::Frame {
-    egui::Frame::popup(style).fill(menu_fill())
-}
-
 // ------------------------------------------------------------------ Glass & color math
 
 fn glass_scale() -> f32 {
@@ -550,11 +545,6 @@ pub fn set_file_theme(ctx: &egui::Context, t: FileTheme) {
     }
 }
 
-#[allow(dead_code)]
-pub fn file_background() -> Option<Color32> {
-    filed(F_BACKGROUND)
-}
-
 pub fn file_light() -> Option<bool> {
     if FILED[F_BACKGROUND].load(Ordering::Relaxed) == 0 {
         return None;
@@ -693,20 +683,6 @@ pub fn menu_radius() -> u8 {
         .clamp(0.0, 32.0) as u8
 }
 
-#[allow(dead_code)]
-pub fn menu_item_radius() -> f32 {
-    (menu_radius() as f32 - MENU_INSET as f32).max(0.0)
-}
-
-#[allow(dead_code)]
-pub fn menu_row_radius() -> f32 {
-    preset::active()
-        .app
-        .menu_look
-        .row_radius
-        .map_or_else(menu_item_radius, |r| r.clamp(0.0, 32.0))
-}
-
 pub fn corner(px: f32) -> f32 {
     const BASE: f32 = 14.0;
     (px * menu_radius() as f32 / BASE).round().clamp(0.0, 32.0)
@@ -725,16 +701,6 @@ pub fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-#[allow(dead_code)]
-pub fn ease_in_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        4.0 * t * t * t
-    } else {
-        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-    }
-}
-
 fn ease_back(t: f32) -> f32 {
     const C: f32 = 1.70158;
     let u = t.clamp(0.0, 1.0) - 1.0;
@@ -747,16 +713,6 @@ fn eased(t: f32) -> f32 {
     } else {
         ease_out(t)
     }
-}
-
-#[allow(dead_code)]
-pub fn anim(
-    ctx: &egui::Context,
-    id: impl std::hash::Hash + std::fmt::Debug,
-    target: f32,
-    secs: f32,
-) -> f32 {
-    ctx.animate_value_with_time(egui::Id::unique(id), target, secs * SPEED * fade())
 }
 
 pub fn anim_bool(
@@ -775,26 +731,6 @@ pub fn anim_bool_linear(
     secs: f32,
 ) -> f32 {
     ctx.animate_bool_with_time(egui::Id::unique(id), on, secs * SPEED * fade())
-}
-
-#[allow(dead_code)]
-pub fn anim_bool_soft(
-    ctx: &egui::Context,
-    id: impl std::hash::Hash + std::fmt::Debug,
-    on: bool,
-    secs: f32,
-) -> f32 {
-    ease_in_out(ctx.animate_bool_with_time(egui::Id::unique(id), on, secs * SPEED * fade()))
-}
-
-#[allow(dead_code)]
-pub fn anim_bool_timed(
-    ctx: &egui::Context,
-    id: impl std::hash::Hash + std::fmt::Debug,
-    on: bool,
-    secs: f32,
-) -> f32 {
-    eased(ctx.animate_bool_with_time(egui::Id::unique(id), on, secs * SPEED))
 }
 
 // ------------------------------------------------------------------ Chrome & egui style

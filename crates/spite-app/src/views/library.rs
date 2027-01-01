@@ -20,6 +20,45 @@ pub fn draw(
     accent: Color32,
     reqs: &mut Vec<UiRequest>,
 ) {
+    draw_header(ui, state, accent, reqs);
+    ui.add_space(12.0);
+    draw_tab_bar(ui, state, accent);
+    ui.add_space(16.0);
+
+    if state.library_tab == LibraryTab::LocalFiles {
+        if !state.app.auth.connected {
+            ensure_and_draw_smart_playlists(ui, state, covers, accent, reqs);
+        }
+        draw_local_files(ui, state, covers, accent, reqs);
+        return;
+    }
+
+    if !state.app.auth.connected {
+        home::empty_panel(
+            ui,
+            "Sign in with Spotify to browse your Spotify library, or switch to Local Files to play local audio.",
+        );
+        return;
+    }
+
+    if state.loading_library && !state.library_loaded {
+        draw_loading_row(ui, "Loading your library…", accent);
+        return;
+    }
+
+    let filter = active_page_filter(state);
+    match state.library_tab {
+        LibraryTab::Playlists => draw_playlists_tab(ui, state, covers, accent, &filter, reqs),
+        LibraryTab::SavedTracks => draw_saved_tracks_tab(ui, state, covers, accent, &filter, reqs),
+        LibraryTab::SavedAlbums => draw_saved_albums_tab(ui, state, covers, accent, &filter, reqs),
+        LibraryTab::FollowedArtists => {
+            draw_followed_artists_tab(ui, state, covers, accent, &filter, reqs)
+        }
+        LibraryTab::LocalFiles => {}
+    }
+}
+
+fn draw_header(ui: &mut Ui, state: &mut UiState, accent: Color32, reqs: &mut Vec<UiRequest>) {
     widgets::row_centered(ui, 36.0, |ui| {
         ui.label(fonts::rich_bold("Your Library", 26.0, theme::text()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -50,8 +89,9 @@ pub fn draw(
             }
         });
     });
-    ui.add_space(12.0);
+}
 
+fn draw_tab_bar(ui: &mut Ui, state: &mut UiState, accent: Color32) {
     widgets::row_wrapped_centered(ui, 34.0, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         for (tab, label) in [
@@ -66,66 +106,28 @@ pub fn draw(
             }
         }
     });
-    ui.add_space(16.0);
+}
 
-    if state.library_tab == LibraryTab::LocalFiles {
-        if !state.app.auth.connected {
-            if !state.smart_playlists_loaded {
-                state.smart_playlists_loaded = true;
-                reqs.push(UiRequest::LoadSmartPlaylists);
-            }
-            if !state.smart_playlists.is_empty() {
-                let current_uri = state
-                    .app
-                    .playback
-                    .current_track
-                    .as_ref()
-                    .map(|t| t.uri.clone())
-                    .unwrap_or_default();
-                let is_playing = state.app.playback.status == PlaybackStatus::Playing;
-                draw_smart_playlists_section(
-                    ui,
-                    state,
-                    covers,
-                    accent,
-                    &current_uri,
-                    is_playing,
-                    reqs,
-                );
-                ui.add_space(16.0);
-            }
-        }
-        draw_local_files(ui, state, covers, accent, reqs);
-        return;
+fn draw_loading_row(ui: &mut Ui, message: &str, accent: Color32) {
+    widgets::row_centered(ui, 24.0, |ui| {
+        let r = ui
+            .allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover())
+            .0;
+        widgets::paint_loader(ui, r.center(), 8.0, accent);
+        ui.add_space(6.0);
+        ui.label(fonts::rich_regular(message, 13.5, theme::text_dim()));
+    });
+}
+
+fn active_page_filter(state: &UiState) -> String {
+    if state.page_filter_open {
+        state.page_filter_query.trim().to_owned()
+    } else {
+        String::new()
     }
+}
 
-    if !state.app.auth.connected {
-        home::empty_panel(
-            ui,
-            "Sign in with Spotify to browse your Spotify library, or switch to Local Files to play local audio.",
-        );
-        return;
-    }
-
-    if state.loading_library && !state.library_loaded {
-        widgets::row_centered(ui, 24.0, |ui| {
-            let r = ui
-                .allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover())
-                .0;
-            widgets::paint_loader(ui, r.center(), 8.0, accent);
-            ui.add_space(6.0);
-            ui.label(fonts::rich_regular(
-                "Loading your library…",
-                13.5,
-                theme::text_dim(),
-            ));
-        });
-        return;
-    }
-
-    let now = state.last_frame;
-    let entered = state.page_changed_secs;
-    let playing_ctx = state.app.playback.context_uri.clone().unwrap_or_default();
+fn playback_status_pair(state: &UiState) -> (String, bool) {
     let current_uri = state
         .app
         .playback
@@ -134,390 +136,382 @@ pub fn draw(
         .map(|t| t.uri.clone())
         .unwrap_or_default();
     let is_playing = state.app.playback.status == PlaybackStatus::Playing;
-    let filter = if state.page_filter_open {
-        state.page_filter_query.trim().to_owned()
-    } else {
-        String::new()
-    };
+    (current_uri, is_playing)
+}
 
-    match state.library_tab {
-        LibraryTab::Playlists => {
-            if !state.smart_playlists_loaded {
-                state.smart_playlists_loaded = true;
-                reqs.push(UiRequest::LoadSmartPlaylists);
-            }
-            if !state.smart_playlists.is_empty() {
-                draw_smart_playlists_section(
-                    ui,
-                    state,
-                    covers,
-                    accent,
-                    &current_uri,
-                    is_playing,
-                    reqs,
-                );
-                ui.add_space(16.0);
-            }
-            if state.library.playlists.is_empty() {
-                home::empty_panel(ui, "No playlists found in your library.");
-                return;
-            }
-            let pls: Vec<_> = state
-                .library
-                .playlists
-                .iter()
-                .filter(|p| widgets::matches_filter(&filter, &[&p.name, &p.owner_name]))
-                .cloned()
-                .collect();
-            if pls.is_empty() {
-                home::empty_panel(ui, &format!("No playlists match \"{filter}\"."));
-                return;
-            }
-            let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 150.0, 12.0);
-            let est_row_h = card_w + 56.0;
-            let clip = ui.clip_rect().expand(est_row_h);
-            for (row_idx, chunk) in pls.chunks(cols).enumerate() {
-                let row_top = ui.cursor().top();
-                let row_rect = egui::Rect::from_min_size(
-                    egui::pos2(ui.cursor().left(), row_top),
-                    vec2(ui.available_width(), est_row_h),
-                );
-                if !clip.intersects(row_rect) {
-                    ui.add_space(est_row_h + 12.0);
-                    continue;
-                }
-                let _ = arrive::step(ui, entered, now, row_idx);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    for pl in chunk {
-                        let pinned = state.is_pinned(&pl.id);
-                        let sub = if pinned {
-                            format!("Pinned · {} tracks", pl.track_count)
-                        } else {
-                            format!("{} tracks", pl.track_count)
-                        };
-                        let card = widgets::media_card(
-                            ui,
-                            covers,
-                            ("lib_pl", &pl.id),
-                            card_w,
-                            &pl.name,
-                            &sub,
-                            &pl.cover_url,
-                            false,
-                            playing_ctx == pl.uri,
-                            accent,
-                        );
-                        if card.play {
-                            reqs.push(UiRequest::PlayUri(pl.uri.clone()));
-                        } else if card.open {
-                            state.loading_detail = true;
-                            state.navigate(Route::Playlist(pl.id.clone()));
-                            reqs.push(UiRequest::LoadPlaylist(pl.id.clone()));
-                        } else if card.menu {
-                            let pos = card
-                                .menu_pos
-                                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                                .unwrap_or(ui.cursor().min);
-                            state.open_context_menu(
-                                ui.ctx(),
-                                pos,
-                                ContextMenuTarget::Playlist(pl.clone()),
-                            );
-                        }
-                    }
-                });
-                ui.add_space(12.0);
-            }
-            if state.library.playlists.len() < state.library.playlists_total as usize {
-                let lbl = if state.loading_more {
-                    "Loading more playlists…".to_owned()
-                } else {
-                    format!(
-                        "Load more ({} / {})",
-                        state.library.playlists.len(),
-                        state.library.playlists_total
-                    )
-                };
-                if widgets::secondary_btn(ui, &lbl).clicked() && !state.loading_more {
-                    state.loading_more = true;
-                    reqs.push(UiRequest::LoadPlaylistsMore {
-                        offset: state.library.playlists.len() as u32,
-                    });
-                }
-            }
+fn ensure_and_draw_smart_playlists(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    if !state.smart_playlists_loaded {
+        state.smart_playlists_loaded = true;
+        reqs.push(UiRequest::LoadSmartPlaylists);
+    }
+    if !state.smart_playlists.is_empty() {
+        let (current_uri, is_playing) = playback_status_pair(state);
+        draw_smart_playlists_section(ui, state, covers, accent, &current_uri, is_playing, reqs);
+        ui.add_space(16.0);
+    }
+}
+
+fn draw_load_more_btn(ui: &mut Ui, loading: bool, label: &str) -> bool {
+    widgets::secondary_btn(ui, label).clicked() && !loading
+}
+
+fn draw_virtual_card_grid<T>(
+    ui: &mut Ui,
+    items: &[T],
+    min_card_w: f32,
+    animate_from: Option<(f64, f64)>,
+    mut draw_card: impl FnMut(&mut Ui, &T, f32),
+) {
+    let (cols, card_w) = widgets::grid_metrics(ui.available_width(), min_card_w, 12.0);
+    let est_row_h = card_w + 56.0;
+    let clip = ui.clip_rect().expand(est_row_h);
+    for (row_idx, chunk) in items.chunks(cols).enumerate() {
+        let row_rect =
+            egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), est_row_h));
+        if !clip.intersects(row_rect) {
+            ui.add_space(est_row_h + 12.0);
+            continue;
         }
-        LibraryTab::SavedTracks => {
-            if state.saved_tracks.is_empty() {
-                home::empty_panel(ui, "No liked songs found.");
-                return;
+        if let Some((entered, now)) = animate_from {
+            let _ = arrive::step(ui, entered, now, row_idx);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            for item in chunk {
+                draw_card(ui, item, card_w);
             }
-            widgets::track_sort_chips(ui, &mut state.liked_sort, accent);
-            ui.add_space(6.0);
-            let table = state.track_table(TableQuery {
-                list: TrackList::Tracks(Arc::clone(&state.saved_tracks)),
-                filter: filter.clone(),
-                sort: state.liked_sort,
-                group: None,
-                show_unavailable: state.app.settings.show_unavailable_tracks,
+        });
+        ui.add_space(12.0);
+    }
+}
+
+fn menu_pos(ui: &Ui, pos: Option<egui::Pos2>) -> egui::Pos2 {
+    pos.or_else(|| ui.input(|i| i.pointer.latest_pos()))
+        .unwrap_or(ui.cursor().min)
+}
+
+fn draw_playlists_tab(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    accent: Color32,
+    filter: &str,
+    reqs: &mut Vec<UiRequest>,
+) {
+    ensure_and_draw_smart_playlists(ui, state, covers, accent, reqs);
+    if state.library.playlists.is_empty() {
+        home::empty_panel(ui, "No playlists found in your library.");
+        return;
+    }
+    let pls: Vec<_> = state
+        .library
+        .playlists
+        .iter()
+        .filter(|p| widgets::matches_filter(filter, &[&p.name, &p.owner_name]))
+        .cloned()
+        .collect();
+    if pls.is_empty() {
+        home::empty_panel(ui, &format!("No playlists match \"{filter}\"."));
+        return;
+    }
+    let playing_ctx = state.app.playback.context_uri.clone().unwrap_or_default();
+    let entered = state.page_changed_secs;
+    let now = state.last_frame;
+    draw_virtual_card_grid(ui, &pls, 150.0, Some((entered, now)), |ui, pl, card_w| {
+        let sub = if state.is_pinned(&pl.id) {
+            format!("Pinned · {} tracks", pl.track_count)
+        } else {
+            format!("{} tracks", pl.track_count)
+        };
+        let card = widgets::media_card(
+            ui,
+            covers,
+            ("lib_pl", &pl.id),
+            card_w,
+            &pl.name,
+            &sub,
+            &pl.cover_url,
+            false,
+            playing_ctx == pl.uri,
+            accent,
+        );
+        if card.play {
+            reqs.push(UiRequest::PlayUri(pl.uri.clone()));
+        } else if card.open {
+            state.loading_detail = true;
+            state.navigate(Route::Playlist(pl.id.clone()));
+            reqs.push(UiRequest::LoadPlaylist(pl.id.clone()));
+        } else if card.menu {
+            let pos = menu_pos(ui, card.menu_pos);
+            state.open_context_menu(ui.ctx(), pos, ContextMenuTarget::Playlist(pl.clone()));
+        }
+    });
+    if state.library.playlists.len() < state.library.playlists_total as usize {
+        let lbl = if state.loading_more {
+            "Loading more playlists…".to_owned()
+        } else {
+            format!(
+                "Load more ({} / {})",
+                state.library.playlists.len(),
+                state.library.playlists_total
+            )
+        };
+        if draw_load_more_btn(ui, state.loading_more, &lbl) {
+            state.loading_more = true;
+            reqs.push(UiRequest::LoadPlaylistsMore {
+                offset: state.library.playlists.len() as u32,
             });
-            if table.rows.is_empty() {
-                home::empty_panel(ui, &format!("No liked songs match \"{filter}\"."));
-                return;
+        }
+    }
+}
+
+fn draw_saved_tracks_tab(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    accent: Color32,
+    filter: &str,
+    reqs: &mut Vec<UiRequest>,
+) {
+    if state.saved_tracks.is_empty() {
+        home::empty_panel(ui, "No liked songs found.");
+        return;
+    }
+    widgets::track_sort_chips(ui, &mut state.liked_sort, accent);
+    ui.add_space(6.0);
+    let table = state.track_table(TableQuery {
+        list: TrackList::Tracks(Arc::clone(&state.saved_tracks)),
+        filter: filter.to_owned(),
+        sort: state.liked_sort,
+        group: None,
+        show_unavailable: state.app.settings.show_unavailable_tracks,
+    });
+    if table.rows.is_empty() {
+        home::empty_panel(ui, &format!("No liked songs match \"{filter}\"."));
+        return;
+    }
+    let (current_uri, is_playing) = playback_status_pair(state);
+    track_table::selection_controls(ui, state, &table, accent, false, reqs);
+    let (mod_ctrl, mod_shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+    let total = table.rows.len();
+    track_table::visible_rows(ui, total, widgets::track_row_height(), |ui, idx| {
+        let entry = &table.rows[idx];
+        let tr = &entry.track;
+        let is_cur = tr.uri == current_uri;
+        let row = widgets::track_row(
+            ui,
+            covers,
+            ("lib_tr", idx, &tr.uri),
+            ui.available_width(),
+            Some(idx),
+            &tr.cover_url,
+            &tr.name,
+            &entry.artist_line,
+            (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
+            tr.duration_ms,
+            is_cur,
+            is_playing,
+            state.saved_track_ids.contains(&tr.id),
+            accent,
+            true,
+        );
+        widgets::paint_row_selection(ui, row.rect, state.track_selection.contains(idx), accent);
+        if row.drag_started {
+            state.start_track_drag(&table, idx);
+        }
+        if row.play {
+            if mod_ctrl || mod_shift {
+                state.track_selection.handle_click(idx, mod_ctrl, mod_shift);
+            } else if is_cur {
+                reqs.push(if is_playing {
+                    UiRequest::Pause
+                } else {
+                    UiRequest::Play
+                });
+            } else {
+                reqs.push(UiRequest::PlayTrackList {
+                    uris: table.rows.iter().map(|r| r.track.uri.clone()).collect(),
+                    start_index: idx,
+                });
             }
-            track_table::selection_controls(ui, state, &table, accent, false, reqs);
-            let (mod_ctrl, mod_shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
-            let total = table.rows.len();
-            track_table::visible_rows(ui, total, widgets::track_row_height(), |ui, idx| {
-                let entry = &table.rows[idx];
-                let tr = &entry.track;
-                let is_cur = tr.uri == current_uri;
-                let row = widgets::track_row(
-                    ui,
-                    covers,
-                    ("lib_tr", idx, &tr.uri),
-                    ui.available_width(),
-                    Some(idx),
-                    &tr.cover_url,
-                    &tr.name,
-                    &entry.artist_line,
-                    (!tr.album_name.is_empty()).then_some(tr.album_name.as_str()),
-                    tr.duration_ms,
-                    is_cur,
-                    is_playing,
-                    state.saved_track_ids.contains(&tr.id),
-                    accent,
-                    true,
-                );
-                widgets::paint_row_selection(
-                    ui,
-                    row.rect,
-                    state.track_selection.contains(idx),
-                    accent,
-                );
-                if row.drag_started {
-                    state.start_track_drag(&table, idx);
-                }
-                if row.play {
-                    if mod_ctrl || mod_shift {
-                        state.track_selection.handle_click(idx, mod_ctrl, mod_shift);
-                    } else if is_cur {
-                        reqs.push(if is_playing {
-                            UiRequest::Pause
-                        } else {
-                            UiRequest::Play
-                        });
-                    } else {
-                        reqs.push(UiRequest::PlayTrackList {
-                            uris: table.rows.iter().map(|r| r.track.uri.clone()).collect(),
-                            start_index: idx,
-                        });
-                    }
-                } else if row.toggle_save && !tr.id.is_empty() {
-                    reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
-                } else if row.artist_clicked
-                    && let Some(aid) = tr.artist_ids.first().filter(|s| !s.is_empty())
-                {
-                    state.loading_detail = true;
-                    state.navigate(Route::Artist(aid.clone()));
-                    reqs.push(UiRequest::LoadArtist(aid.clone()));
-                } else if row.album_clicked && !tr.album_id.is_empty() {
-                    state.loading_detail = true;
-                    state.navigate(Route::Album(tr.album_id.clone()));
-                    reqs.push(UiRequest::LoadAlbum(tr.album_id.clone()));
-                } else if row.menu {
-                    let pos = row
-                        .menu_pos
-                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                        .unwrap_or(row.rect.center());
-                    state.open_context_menu(
-                        ui.ctx(),
-                        pos,
-                        ContextMenuTarget::Track {
-                            track: tr.clone(),
-                            playlist_ctx: None,
-                        },
-                    );
-                }
+        } else if row.toggle_save && !tr.id.is_empty() {
+            reqs.push(UiRequest::ToggleSaveTrack(tr.id.clone()));
+        } else if row.artist_clicked
+            && let Some(aid) = tr.artist_ids.first().filter(|s| !s.is_empty())
+        {
+            state.loading_detail = true;
+            state.navigate(Route::Artist(aid.clone()));
+            reqs.push(UiRequest::LoadArtist(aid.clone()));
+        } else if row.album_clicked && !tr.album_id.is_empty() {
+            state.loading_detail = true;
+            state.navigate(Route::Album(tr.album_id.clone()));
+            reqs.push(UiRequest::LoadAlbum(tr.album_id.clone()));
+        } else if row.menu {
+            let pos = row
+                .menu_pos
+                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                .unwrap_or(row.rect.center());
+            state.open_context_menu(
+                ui.ctx(),
+                pos,
+                ContextMenuTarget::Track {
+                    track: tr.clone(),
+                    playlist_ctx: None,
+                },
+            );
+        }
+    });
+    if state.saved_tracks.len() < state.library.saved_tracks_total as usize {
+        ui.add_space(10.0);
+        let lbl = if state.loading_more {
+            "Loading more liked songs…".to_owned()
+        } else {
+            format!(
+                "Load more ({} / {})",
+                state.saved_tracks.len(),
+                state.library.saved_tracks_total
+            )
+        };
+        if draw_load_more_btn(ui, state.loading_more, &lbl) {
+            state.loading_more = true;
+            reqs.push(UiRequest::LoadSavedTracksMore {
+                offset: state.saved_tracks.len() as u32,
             });
-            if state.saved_tracks.len() < state.library.saved_tracks_total as usize {
-                ui.add_space(10.0);
-                let lbl = if state.loading_more {
-                    "Loading more liked songs…".to_owned()
-                } else {
-                    format!(
-                        "Load more ({} / {})",
-                        state.saved_tracks.len(),
-                        state.library.saved_tracks_total
-                    )
-                };
-                if widgets::secondary_btn(ui, &lbl).clicked() && !state.loading_more {
-                    state.loading_more = true;
-                    reqs.push(UiRequest::LoadSavedTracksMore {
-                        offset: state.saved_tracks.len() as u32,
-                    });
-                }
-            }
         }
-        LibraryTab::SavedAlbums => {
-            if state.library.saved_albums.is_empty() {
-                home::empty_panel(ui, "No saved albums found.");
-                return;
-            }
-            let albums: Vec<_> = state
-                .library
-                .saved_albums
-                .iter()
-                .filter(|a| widgets::matches_filter(&filter, &[&a.name, &a.artists.join(" ")]))
-                .cloned()
-                .collect();
-            if albums.is_empty() {
-                home::empty_panel(ui, &format!("No saved albums match \"{filter}\"."));
-                return;
-            }
-            let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 150.0, 12.0);
-            let est_row_h = card_w + 56.0;
-            let clip = ui.clip_rect().expand(est_row_h);
-            for chunk in albums.chunks(cols) {
-                let row_rect = egui::Rect::from_min_size(
-                    ui.cursor().min,
-                    vec2(ui.available_width(), est_row_h),
-                );
-                if !clip.intersects(row_rect) {
-                    ui.add_space(est_row_h + 12.0);
-                    continue;
-                }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    for alb in chunk {
-                        let card = widgets::media_card(
-                            ui,
-                            covers,
-                            ("lib_alb", &alb.id),
-                            card_w,
-                            &alb.name,
-                            &alb.artists.join(", "),
-                            &alb.cover_url,
-                            false,
-                            playing_ctx == alb.uri,
-                            accent,
-                        );
-                        if card.play {
-                            reqs.push(UiRequest::PlayUri(alb.uri.clone()));
-                        } else if card.open {
-                            state.loading_detail = true;
-                            state.navigate(Route::Album(alb.id.clone()));
-                            reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
-                        } else if card.menu {
-                            let pos = card
-                                .menu_pos
-                                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                                .unwrap_or(ui.cursor().min);
-                            state.open_context_menu(
-                                ui.ctx(),
-                                pos,
-                                ContextMenuTarget::Album(alb.clone()),
-                            );
-                        }
-                    }
-                });
-                ui.add_space(12.0);
-            }
-            if state.library.saved_albums.len() < state.library.saved_albums_total as usize {
-                let lbl = if state.loading_more {
-                    "Loading more albums…".to_owned()
-                } else {
-                    format!(
-                        "Load more ({} / {})",
-                        state.library.saved_albums.len(),
-                        state.library.saved_albums_total
-                    )
-                };
-                if widgets::secondary_btn(ui, &lbl).clicked() && !state.loading_more {
-                    state.loading_more = true;
-                    reqs.push(UiRequest::LoadSavedAlbumsMore {
-                        offset: state.library.saved_albums.len() as u32,
-                    });
-                }
-            }
+    }
+}
+
+fn draw_saved_albums_tab(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    accent: Color32,
+    filter: &str,
+    reqs: &mut Vec<UiRequest>,
+) {
+    if state.library.saved_albums.is_empty() {
+        home::empty_panel(ui, "No saved albums found.");
+        return;
+    }
+    let albums: Vec<_> = state
+        .library
+        .saved_albums
+        .iter()
+        .filter(|a| widgets::matches_filter(filter, &[&a.name, &a.artists.join(" ")]))
+        .cloned()
+        .collect();
+    if albums.is_empty() {
+        home::empty_panel(ui, &format!("No saved albums match \"{filter}\"."));
+        return;
+    }
+    let playing_ctx = state.app.playback.context_uri.clone().unwrap_or_default();
+    draw_virtual_card_grid(ui, &albums, 150.0, None, |ui, alb, card_w| {
+        let card = widgets::media_card(
+            ui,
+            covers,
+            ("lib_alb", &alb.id),
+            card_w,
+            &alb.name,
+            &alb.artists.join(", "),
+            &alb.cover_url,
+            false,
+            playing_ctx == alb.uri,
+            accent,
+        );
+        if card.play {
+            reqs.push(UiRequest::PlayUri(alb.uri.clone()));
+        } else if card.open {
+            state.loading_detail = true;
+            state.navigate(Route::Album(alb.id.clone()));
+            reqs.push(UiRequest::LoadAlbum(alb.id.clone()));
+        } else if card.menu {
+            let pos = menu_pos(ui, card.menu_pos);
+            state.open_context_menu(ui.ctx(), pos, ContextMenuTarget::Album(alb.clone()));
         }
-        LibraryTab::FollowedArtists => {
-            if state.library.followed_artists.is_empty() {
-                home::empty_panel(ui, "No followed artists found.");
-                return;
-            }
-            let artists: Vec<_> = state
-                .library
-                .followed_artists
-                .iter()
-                .filter(|a| widgets::matches_filter(&filter, &[&a.name]))
-                .cloned()
-                .collect();
-            if artists.is_empty() {
-                home::empty_panel(ui, &format!("No followed artists match \"{filter}\"."));
-                return;
-            }
-            let (cols, card_w) = widgets::grid_metrics(ui.available_width(), 138.0, 12.0);
-            let est_row_h = card_w + 56.0;
-            let clip = ui.clip_rect().expand(est_row_h);
-            for chunk in artists.chunks(cols) {
-                let row_rect = egui::Rect::from_min_size(
-                    ui.cursor().min,
-                    vec2(ui.available_width(), est_row_h),
-                );
-                if !clip.intersects(row_rect) {
-                    ui.add_space(est_row_h + 12.0);
-                    continue;
-                }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    for artist in chunk {
-                        let card = widgets::media_card(
-                            ui,
-                            covers,
-                            ("lib_art", &artist.id),
-                            card_w,
-                            &artist.name,
-                            "Artist",
-                            &artist.image_url,
-                            true,
-                            playing_ctx == artist.uri,
-                            accent,
-                        );
-                        if card.play {
-                            reqs.push(UiRequest::PlayUri(artist.uri.clone()));
-                        } else if card.open {
-                            state.loading_detail = true;
-                            state.navigate(Route::Artist(artist.id.clone()));
-                            reqs.push(UiRequest::LoadArtist(artist.id.clone()));
-                        } else if card.menu {
-                            let pos = card
-                                .menu_pos
-                                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                                .unwrap_or(ui.cursor().min);
-                            state.open_context_menu(
-                                ui.ctx(),
-                                pos,
-                                ContextMenuTarget::Artist(artist.clone()),
-                            );
-                        }
-                    }
-                });
-                ui.add_space(12.0);
-            }
-            if let Some(after) = state.library.artists_next_after.clone() {
-                let lbl = if state.loading_more {
-                    "Loading more artists…".to_owned()
-                } else {
-                    "Load more artists".to_owned()
-                };
-                if widgets::secondary_btn(ui, &lbl).clicked() && !state.loading_more {
-                    state.loading_more = true;
-                    reqs.push(UiRequest::LoadFollowedArtistsMore { after });
-                }
-            }
+    });
+    if state.library.saved_albums.len() < state.library.saved_albums_total as usize {
+        let lbl = if state.loading_more {
+            "Loading more albums…".to_owned()
+        } else {
+            format!(
+                "Load more ({} / {})",
+                state.library.saved_albums.len(),
+                state.library.saved_albums_total
+            )
+        };
+        if draw_load_more_btn(ui, state.loading_more, &lbl) {
+            state.loading_more = true;
+            reqs.push(UiRequest::LoadSavedAlbumsMore {
+                offset: state.library.saved_albums.len() as u32,
+            });
         }
-        LibraryTab::LocalFiles => {}
+    }
+}
+
+fn draw_followed_artists_tab(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    accent: Color32,
+    filter: &str,
+    reqs: &mut Vec<UiRequest>,
+) {
+    if state.library.followed_artists.is_empty() {
+        home::empty_panel(ui, "No followed artists found.");
+        return;
+    }
+    let artists: Vec<_> = state
+        .library
+        .followed_artists
+        .iter()
+        .filter(|a| widgets::matches_filter(filter, &[&a.name]))
+        .cloned()
+        .collect();
+    if artists.is_empty() {
+        home::empty_panel(ui, &format!("No followed artists match \"{filter}\"."));
+        return;
+    }
+    let playing_ctx = state.app.playback.context_uri.clone().unwrap_or_default();
+    draw_virtual_card_grid(ui, &artists, 138.0, None, |ui, artist, card_w| {
+        let card = widgets::media_card(
+            ui,
+            covers,
+            ("lib_art", &artist.id),
+            card_w,
+            &artist.name,
+            "Artist",
+            &artist.image_url,
+            true,
+            playing_ctx == artist.uri,
+            accent,
+        );
+        if card.play {
+            reqs.push(UiRequest::PlayUri(artist.uri.clone()));
+        } else if card.open {
+            state.loading_detail = true;
+            state.navigate(Route::Artist(artist.id.clone()));
+            reqs.push(UiRequest::LoadArtist(artist.id.clone()));
+        } else if card.menu {
+            let pos = menu_pos(ui, card.menu_pos);
+            state.open_context_menu(ui.ctx(), pos, ContextMenuTarget::Artist(artist.clone()));
+        }
+    });
+    if let Some(after) = state.library.artists_next_after.clone() {
+        let lbl = if state.loading_more {
+            "Loading more artists…"
+        } else {
+            "Load more artists"
+        };
+        if draw_load_more_btn(ui, state.loading_more, lbl) {
+            state.loading_more = true;
+            reqs.push(UiRequest::LoadFollowedArtistsMore { after });
+        }
     }
 }
 
@@ -533,20 +527,7 @@ fn draw_local_files(
         reqs.push(UiRequest::ScanLocalFiles);
     }
 
-    let current_uri = state
-        .app
-        .playback
-        .current_track
-        .as_ref()
-        .map(|t| t.uri.clone())
-        .unwrap_or_default();
-    let is_playing = state.app.playback.status == PlaybackStatus::Playing;
-    let filter = if state.page_filter_open {
-        state.page_filter_query.trim().to_owned()
-    } else {
-        String::new()
-    };
-
+    let filter = active_page_filter(state);
     let group_by = GroupBy::from_sub_tab(state.local_sub_tab);
     let table = state.track_table(TableQuery {
         list: TrackList::Tracks(Arc::clone(&state.local_tracks)),
@@ -556,6 +537,47 @@ fn draw_local_files(
         show_unavailable: true,
     });
 
+    draw_local_folders_card(ui, state, &table, accent, reqs);
+    ui.add_space(12.0);
+
+    if state.local_scan_loading && state.local_tracks.is_empty() {
+        draw_loading_row(ui, "Scanning local audio folders…", accent);
+        return;
+    }
+
+    if state.local_tracks.is_empty() {
+        home::empty_panel(
+            ui,
+            "No local audio tracks indexed yet. Add a folder containing FLAC, MP3, OGG, WAV, M4A, or AAC files above.",
+        );
+        return;
+    }
+
+    if table.rows.is_empty() && state.local_group_filter.is_none() {
+        home::empty_panel(ui, &format!("No local tracks match \"{filter}\"."));
+        return;
+    }
+
+    draw_local_sub_tabs(ui, state, accent);
+    ui.add_space(8.0);
+
+    if let Some(by) = group_by
+        && state.local_group_filter.is_none()
+    {
+        draw_local_groups_list(ui, state, &table, by, accent, reqs);
+        return;
+    }
+
+    draw_local_tracks_table(ui, state, covers, &table, accent, reqs);
+}
+
+fn draw_local_folders_card(
+    ui: &mut Ui,
+    state: &mut UiState,
+    table: &Arc<track_table::TrackTable>,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
     egui::Frame::NONE
         .fill(theme::glass(0.05))
         .stroke(egui::Stroke::new(1.0, theme::glass(0.09)))
@@ -642,38 +664,9 @@ fn draw_local_files(
                 theme::text_faint(),
             ));
         });
+}
 
-    ui.add_space(12.0);
-
-    if state.local_scan_loading && state.local_tracks.is_empty() {
-        widgets::row_centered(ui, 24.0, |ui| {
-            let r = ui
-                .allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover())
-                .0;
-            widgets::paint_loader(ui, r.center(), 8.0, accent);
-            ui.add_space(6.0);
-            ui.label(fonts::rich_regular(
-                "Scanning local audio folders…",
-                13.5,
-                theme::text_dim(),
-            ));
-        });
-        return;
-    }
-
-    if state.local_tracks.is_empty() {
-        home::empty_panel(
-            ui,
-            "No local audio tracks indexed yet. Add a folder containing FLAC, MP3, OGG, WAV, M4A, or AAC files above.",
-        );
-        return;
-    }
-
-    if table.rows.is_empty() && state.local_group_filter.is_none() {
-        home::empty_panel(ui, &format!("No local tracks match \"{filter}\"."));
-        return;
-    }
-
+fn draw_local_sub_tabs(ui: &mut Ui, state: &mut UiState, accent: Color32) {
     widgets::row_wrapped_centered(ui, 32.0, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         for (idx, label) in [
@@ -694,57 +687,70 @@ fn draw_local_files(
             }
         }
     });
-    ui.add_space(8.0);
+}
 
-    if let Some(by) = group_by
-        && state.local_group_filter.is_none()
-    {
-        let groups = match &state.local_groups {
-            Some((of, cached_by, groups)) if Arc::ptr_eq(of, &table) && *cached_by == by => {
-                Arc::clone(groups)
-            }
-            _ => {
-                let groups = Arc::new(table.groups(by));
-                state.local_groups = Some((Arc::clone(&table), by, Arc::clone(&groups)));
-                groups
-            }
-        };
-        track_table::visible_rows(ui, groups.len(), 54.0, |ui, index| {
-            let (name, group_tracks) = &groups[index];
-            egui::Frame::NONE
-                .fill(theme::glass(0.05))
-                .stroke(egui::Stroke::new(1.0, theme::glass(0.09)))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    widgets::row_centered(ui, 30.0, |ui| {
-                        ui.label(fonts::rich_semibold(name, 13.5, theme::text()));
-                        ui.label(fonts::rich_regular(
-                            format!("· {} track(s)", group_tracks.len()),
-                            12.0,
-                            theme::text_dim(),
-                        ));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if widgets::primary_btn(ui, "Play", accent).clicked() {
-                                reqs.push(UiRequest::PlayLocalTracks {
-                                    tracks: group_tracks.clone(),
-                                    start_index: 0,
-                                });
-                            }
-                            if widgets::secondary_btn(ui, "Open").clicked() {
-                                state.local_group_filter = Some(name.clone());
-                            }
-                        });
+fn draw_local_groups_list(
+    ui: &mut Ui,
+    state: &mut UiState,
+    table: &Arc<track_table::TrackTable>,
+    by: GroupBy,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let groups = match &state.local_groups {
+        Some((of, cached_by, groups)) if Arc::ptr_eq(of, table) && *cached_by == by => {
+            Arc::clone(groups)
+        }
+        _ => {
+            let groups = Arc::new(table.groups(by));
+            state.local_groups = Some((Arc::clone(table), by, Arc::clone(&groups)));
+            groups
+        }
+    };
+    track_table::visible_rows(ui, groups.len(), 54.0, |ui, index| {
+        let (name, group_tracks) = &groups[index];
+        egui::Frame::NONE
+            .fill(theme::glass(0.05))
+            .stroke(egui::Stroke::new(1.0, theme::glass(0.09)))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                widgets::row_centered(ui, 30.0, |ui| {
+                    ui.label(fonts::rich_semibold(name, 13.5, theme::text()));
+                    ui.label(fonts::rich_regular(
+                        format!("· {} track(s)", group_tracks.len()),
+                        12.0,
+                        theme::text_dim(),
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if widgets::primary_btn(ui, "Play", accent).clicked() {
+                            reqs.push(UiRequest::PlayLocalTracks {
+                                tracks: group_tracks.clone(),
+                                start_index: 0,
+                            });
+                        }
+                        if widgets::secondary_btn(ui, "Open").clicked() {
+                            state.local_group_filter = Some(name.clone());
+                        }
                     });
                 });
-        });
-        return;
-    }
+            });
+    });
+}
 
+fn draw_local_tracks_table(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    table: &Arc<track_table::TrackTable>,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let (current_uri, is_playing) = playback_status_pair(state);
     widgets::track_sort_chips(ui, &mut state.local_sort, accent);
     ui.add_space(6.0);
-    track_table::selection_controls(ui, state, &table, accent, false, reqs);
+    track_table::selection_controls(ui, state, table, accent, false, reqs);
 
     let (mod_ctrl, mod_shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
     let total = table.rows.len();
@@ -771,7 +777,7 @@ fn draw_local_files(
         );
         widgets::paint_row_selection(ui, row.rect, state.track_selection.contains(idx), accent);
         if row.drag_started {
-            state.start_track_drag(&table, idx);
+            state.start_track_drag(table, idx);
         }
         if row.play {
             if mod_ctrl || mod_shift {

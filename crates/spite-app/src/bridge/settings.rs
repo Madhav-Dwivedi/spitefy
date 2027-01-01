@@ -28,7 +28,9 @@ pub(super) async fn handle(
     let req = handle_auth_and_soloist(engine, mutation_lock, req, tx).await?;
     let req = handle_discovery_and_history(engine, mutation_lock, req, tx).await?;
     let req = handle_appearance_and_shell(engine, mutation_lock, req, tx).await?;
-    handle_integrations_and_updates(engine, mutation_lock, req, tx).await
+    let req = handle_integrations(engine, mutation_lock, req, tx).await?;
+    let req = handle_playback_and_ui_prefs(engine, mutation_lock, req, tx).await?;
+    handle_theme_storage_and_updates(engine, mutation_lock, req, tx).await
 }
 
 async fn handle_auth_and_soloist(
@@ -326,7 +328,7 @@ async fn handle_appearance_and_shell(
     None
 }
 
-async fn handle_integrations_and_updates(
+async fn handle_integrations(
     engine: &Arc<AppEngine>,
     mutation_lock: &TokioMutex<()>,
     req: UiRequest,
@@ -458,11 +460,18 @@ async fn handle_integrations_and_updates(
                 let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         },
-        UiRequest::SetAutoCheckUpdates(enabled) => {
-            if let Err(err) = engine.set_auto_check_updates(enabled) {
-                let _ = tx.send(UiResponse::Error(err.to_string()));
-            }
-        }
+        other => return Some(other),
+    }
+    None
+}
+
+async fn handle_playback_and_ui_prefs(
+    engine: &Arc<AppEngine>,
+    mutation_lock: &TokioMutex<()>,
+    req: UiRequest,
+    tx: &mpsc::Sender<UiResponse>,
+) -> Option<UiRequest> {
+    match req {
         UiRequest::SetKeybindings(map) => {
             save_setting(engine, mutation_lock, tx, |s| s.keybindings = map).await;
         }
@@ -560,6 +569,23 @@ async fn handle_integrations_and_updates(
                         "Startup preference task failed: {err}"
                     )));
                 }
+            }
+        }
+        other => return Some(other),
+    }
+    None
+}
+
+async fn handle_theme_storage_and_updates(
+    engine: &Arc<AppEngine>,
+    mutation_lock: &TokioMutex<()>,
+    req: UiRequest,
+    tx: &mpsc::Sender<UiResponse>,
+) -> Option<UiRequest> {
+    match req {
+        UiRequest::SetAutoCheckUpdates(enabled) => {
+            if let Err(err) = engine.set_auto_check_updates(enabled) {
+                let _ = tx.send(UiResponse::Error(err.to_string()));
             }
         }
         UiRequest::SaveCustomTheme {

@@ -16,12 +16,26 @@ pub(super) fn draw_integrations(
     accent: Color32,
     reqs: &mut Vec<UiRequest>,
 ) {
-    use spite_core::DiscordRpcStatus;
-
     let amber = Color32::from_rgb(240, 185, 65);
     let label_w = 185.0;
 
-    // 1. Discord Rich Presence
+    draw_discord_card(ui, state, accent, amber, label_w, reqs);
+    ui.add_space(16.0);
+    draw_listenbrainz_card(ui, state, accent, amber, label_w, reqs);
+    ui.add_space(16.0);
+    draw_lastfm_card(ui, state, accent, amber, label_w, reqs);
+}
+
+fn draw_discord_card(
+    ui: &mut Ui,
+    state: &mut UiState,
+    accent: Color32,
+    amber: Color32,
+    label_w: f32,
+    reqs: &mut Vec<UiRequest>,
+) {
+    use spite_core::DiscordRpcStatus;
+
     section_card(ui, |ui| {
         widgets::row_centered(ui, 28.0, |ui| {
             ui.label(fonts::rich_semibold(
@@ -93,10 +107,16 @@ pub(super) fn draw_integrations(
             }
         });
     });
+}
 
-    ui.add_space(16.0);
-
-    // 2. ListenBrainz Scrobbling
+fn draw_listenbrainz_card(
+    ui: &mut Ui,
+    state: &mut UiState,
+    accent: Color32,
+    amber: Color32,
+    label_w: f32,
+    reqs: &mut Vec<UiRequest>,
+) {
     section_card(ui, |ui| {
         let sc = &state.app.scrobble;
         widgets::row_centered(ui, 28.0, |ui| {
@@ -178,10 +198,16 @@ pub(super) fn draw_integrations(
             }
         });
     });
+}
 
-    ui.add_space(16.0);
-
-    // 3. Last.fm Scrobbling
+fn draw_lastfm_card(
+    ui: &mut Ui,
+    state: &mut UiState,
+    accent: Color32,
+    amber: Color32,
+    label_w: f32,
+    reqs: &mut Vec<UiRequest>,
+) {
     section_card(ui, |ui| {
         let sc = &state.app.scrobble;
         let auth_pending = state.lastfm_auth_pending || sc.lastfm_auth_pending;

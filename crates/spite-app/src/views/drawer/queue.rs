@@ -21,6 +21,112 @@ pub(super) fn draw_queue(
     bottom_pad: f32,
     reqs: &mut Vec<UiRequest>,
 ) {
+    let is_playing = state.app.playback.status == PlaybackStatus::Playing;
+    draw_now_playing_section(ui, state, covers, accent, is_playing, reqs);
+
+    ui.add_space(12.0 + q_look.current_gap);
+    draw_autoplay_and_jam_banner(ui, state, accent, reqs);
+
+    let items: Vec<TrackRef> = if !state.app.queue.upcoming.is_empty() {
+        state.app.queue.upcoming.clone()
+    } else if let Some(cq) = state.connect_queue.as_ref().filter(|q| !q.queue.is_empty()) {
+        cq.queue.iter().map(TrackRef::from_api_track).collect()
+    } else {
+        Vec::new()
+    };
+
+    let virtual_count = state.app.queue.virtual_up_next_count;
+    draw_up_next_header(ui, items.len(), virtual_count, reqs);
+    ui.add_space(6.0);
+
+    if state.loading_queue && items.is_empty() {
+        widgets::row_centered(ui, 24.0, |ui| {
+            let r = ui
+                .allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover())
+                .0;
+            widgets::paint_loader(ui, r.center(), 7.0, accent);
+            ui.add_space(4.0);
+            ui.label(fonts::rich_regular(
+                "Loading Connect queue…",
+                12.5,
+                theme::text_dim(),
+            ));
+        });
+        return;
+    }
+
+    if items.is_empty() {
+        ui.label(fonts::rich_regular(
+            "Queue is empty. Play tracks or add them via the 3-dot menu.",
+            12.5,
+            theme::text_faint(),
+        ));
+        return;
+    }
+
+    let lookahead_count = state.app.queue.context_lookahead_count;
+    let lookahead_start = if lookahead_count > 0 && lookahead_count <= items.len() {
+        Some(items.len() - lookahead_count)
+    } else {
+        None
+    };
+
+    let autoplay_uris = state.app.queue.autoplay_uris.clone();
+    let external_uris = state.app.jam.external_queued_uris.clone();
+    let local_uris = state.app.queue.local_queued_uris.clone();
+    let jam_active = state.app.jam.is_active();
+    let ctx = QueueRowCtx {
+        virtual_count,
+        is_playing,
+        accent,
+        autoplay_uris: &autoplay_uris,
+        external_uris: &external_uris,
+        local_uris: &local_uris,
+        jam_active,
+    };
+    ScrollArea::vertical()
+        .id_salt("drawer_queue_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let w = ui.available_width().max(180.0);
+            for (idx, tr) in items.iter().enumerate() {
+                if lookahead_start == Some(idx) {
+                    if idx > 0 {
+                        ui.add_space(6.0);
+                    }
+                    ui.label(fonts::rich_semibold(
+                        "Next from Playlist / Album",
+                        12.0,
+                        theme::text_faint(),
+                    ));
+                    ui.add_space(4.0);
+                }
+                draw_queue_item_row(ui, state, covers, &items, idx, tr, w, &ctx, reqs);
+            }
+            if bottom_pad > 0.0 {
+                ui.add_space(bottom_pad);
+            }
+        });
+}
+
+struct QueueRowCtx<'a> {
+    virtual_count: usize,
+    is_playing: bool,
+    accent: Color32,
+    autoplay_uris: &'a [String],
+    external_uris: &'a [String],
+    local_uris: &'a [String],
+    jam_active: bool,
+}
+
+fn draw_now_playing_section(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    accent: Color32,
+    is_playing: bool,
+    reqs: &mut Vec<UiRequest>,
+) {
     widgets::row_centered(ui, 34.0, |ui| {
         ui.label(fonts::rich_semibold("Now Playing", 13.0, theme::text_dim()));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -32,7 +138,6 @@ pub(super) fn draw_queue(
     });
     ui.add_space(6.0);
 
-    let is_playing = state.app.playback.status == PlaybackStatus::Playing;
     let row_w = ui.available_width().max(180.0);
     if let Some(cur) = state.app.playback.current_track.clone() {
         let cur_title = if cur.name.trim().is_empty() {
@@ -91,9 +196,14 @@ pub(super) fn draw_queue(
             theme::text_faint(),
         ));
     }
+}
 
-    ui.add_space(12.0 + q_look.current_gap);
-
+fn draw_autoplay_and_jam_banner(
+    ui: &mut Ui,
+    state: &mut UiState,
+    accent: Color32,
+    reqs: &mut Vec<UiRequest>,
+) {
     widgets::row_centered(ui, 30.0, |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let mut enabled = state.app.settings.autoplay_enabled;
@@ -137,28 +247,27 @@ pub(super) fn draw_queue(
             });
         ui.add_space(6.0);
     }
-    let items: Vec<TrackRef> = if !state.app.queue.upcoming.is_empty() {
-        state.app.queue.upcoming.clone()
-    } else if let Some(cq) = state.connect_queue.as_ref().filter(|q| !q.queue.is_empty()) {
-        cq.queue.iter().map(TrackRef::from_api_track).collect()
-    } else {
-        Vec::new()
-    };
+}
 
-    let virtual_count = state.app.queue.virtual_up_next_count;
+fn draw_up_next_header(
+    ui: &mut Ui,
+    item_count: usize,
+    virtual_count: usize,
+    reqs: &mut Vec<UiRequest>,
+) {
     widgets::row_centered(ui, 28.0, |ui| {
         ui.label(fonts::rich_semibold(
-            if items.is_empty() {
+            if item_count == 0 {
                 "Up Next".to_owned()
             } else {
-                format!("Up Next ({})", items.len())
+                format!("Up Next ({item_count})")
             },
             13.0,
             theme::text_dim(),
         ));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if !items.is_empty() && widgets::secondary_btn(ui, "Save Playlist").clicked() {
+            if item_count > 0 && widgets::secondary_btn(ui, "Save Playlist").clicked() {
                 reqs.push(UiRequest::SaveQueueAsPlaylist("Spitefy Queue".to_owned()));
             }
             if virtual_count > 0 && widgets::secondary_btn(ui, "Clear").clicked() {
@@ -166,209 +275,151 @@ pub(super) fn draw_queue(
             }
         });
     });
-    ui.add_space(6.0);
+}
 
-    if state.loading_queue && items.is_empty() {
-        widgets::row_centered(ui, 24.0, |ui| {
-            let r = ui
-                .allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover())
-                .0;
-            widgets::paint_loader(ui, r.center(), 7.0, accent);
-            ui.add_space(4.0);
-            ui.label(fonts::rich_regular(
-                "Loading Connect queue…",
-                12.5,
-                theme::text_dim(),
-            ));
-        });
-        return;
-    }
-
-    if items.is_empty() {
-        ui.label(fonts::rich_regular(
-            "Queue is empty. Play tracks or add them via the 3-dot menu.",
-            12.5,
-            theme::text_faint(),
-        ));
-        return;
-    }
-
-    let lookahead_count = state.app.queue.context_lookahead_count;
-    let lookahead_start = if lookahead_count > 0 && lookahead_count <= items.len() {
-        Some(items.len() - lookahead_count)
+#[allow(clippy::too_many_arguments)]
+fn draw_queue_item_row(
+    ui: &mut Ui,
+    state: &mut UiState,
+    covers: &mut CoverCache,
+    items: &[TrackRef],
+    idx: usize,
+    tr: &TrackRef,
+    w: f32,
+    ctx: &QueueRowCtx<'_>,
+    reqs: &mut Vec<UiRequest>,
+) {
+    let is_virtual_editable = idx < ctx.virtual_count;
+    let badge = if spite_core::is_local_uri(&tr.uri) {
+        Some(("Local", theme::text_dim()))
+    } else if ctx.autoplay_uris.iter().any(|u| u == &tr.uri) {
+        Some(("Autoplay", ctx.accent))
+    } else if ctx.external_uris.iter().any(|u| u == &tr.uri) {
+        Some(("Jam", ctx.accent))
+    } else if ctx.jam_active && ctx.local_uris.iter().any(|u| u == &tr.uri) {
+        Some(("You", theme::text_dim()))
     } else {
         None
     };
-
-    let autoplay_uris = state.app.queue.autoplay_uris.clone();
-    let external_uris = state.app.jam.external_queued_uris.clone();
-    let local_uris = state.app.queue.local_queued_uris.clone();
-    let jam_active = state.app.jam.is_active();
-    ScrollArea::vertical()
-        .id_salt("drawer_queue_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let w = ui.available_width().max(180.0);
-            for (idx, tr) in items.iter().enumerate() {
-                if lookahead_start == Some(idx) {
-                    if idx > 0 {
-                        ui.add_space(6.0);
-                    }
-                    ui.label(fonts::rich_semibold(
-                        "Next from Playlist / Album",
-                        12.0,
-                        theme::text_faint(),
-                    ));
-                    ui.add_space(4.0);
+    let title = if tr.name.trim().is_empty() {
+        "Loading track…"
+    } else {
+        tr.name.as_str()
+    };
+    let is_saved = !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id);
+    let row = if is_virtual_editable {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let r = widgets::track_row(
+                ui,
+                covers,
+                ("drawer_q", idx, &tr.uri),
+                (w - 78.0).max(140.0),
+                None,
+                &tr.cover_url,
+                title,
+                &tr.artist_line(),
+                None,
+                tr.duration_ms,
+                false,
+                ctx.is_playing,
+                is_saved,
+                ctx.accent,
+                false,
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::ghost_icon_btn(ui, icon::X, 12.0, 22.0, "Remove").clicked() {
+                    reqs.push(UiRequest::QueueRemove(idx));
                 }
-                let is_virtual_editable = idx < virtual_count;
-                let badge = if spite_core::is_local_uri(&tr.uri) {
-                    Some(("Local", theme::text_dim()))
-                } else if autoplay_uris.iter().any(|u| u == &tr.uri) {
-                    Some(("Autoplay", accent))
-                } else if external_uris.iter().any(|u| u == &tr.uri) {
-                    Some(("Jam", accent))
-                } else if jam_active && local_uris.iter().any(|u| u == &tr.uri) {
-                    Some(("You", theme::text_dim()))
-                } else {
-                    None
-                };
-                let title = if tr.name.trim().is_empty() {
-                    "Loading track…"
-                } else {
-                    tr.name.as_str()
-                };
-                let row = if is_virtual_editable {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let r = widgets::track_row(
-                            ui,
-                            covers,
-                            ("drawer_q", idx, &tr.uri),
-                            (w - 78.0).max(140.0),
-                            None,
-                            &tr.cover_url,
-                            title,
-                            &tr.artist_line(),
-                            None,
-                            tr.duration_ms,
-                            false,
-                            is_playing,
-                            !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id),
-                            accent,
-                            false,
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::ghost_icon_btn(ui, icon::X, 12.0, 22.0, "Remove").clicked()
-                            {
-                                reqs.push(UiRequest::QueueRemove(idx));
-                            }
-                            if idx + 1 < virtual_count
-                                && widgets::ghost_icon_btn(
-                                    ui,
-                                    icon::CHEVRON_DOWN,
-                                    12.0,
-                                    22.0,
-                                    "Move down",
-                                )
-                                .clicked()
-                            {
-                                reqs.push(UiRequest::QueueReorder {
-                                    from: idx,
-                                    to: idx + 1,
-                                });
-                            }
-                            if idx > 0
-                                && widgets::ghost_icon_btn(
-                                    ui,
-                                    icon::CHEVRON_UP,
-                                    12.0,
-                                    22.0,
-                                    "Move up",
-                                )
-                                .clicked()
-                            {
-                                reqs.push(UiRequest::QueueReorder {
-                                    from: idx,
-                                    to: idx - 1,
-                                });
-                            }
-                        });
-                        r
-                    })
-                    .inner
-                } else if let Some((badge_lbl, badge_col)) = badge {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let r = widgets::track_row(
-                            ui,
-                            covers,
-                            ("drawer_q", idx, &tr.uri),
-                            (w - 72.0).max(150.0),
-                            None,
-                            &tr.cover_url,
-                            title,
-                            &tr.artist_line(),
-                            None,
-                            tr.duration_ms,
-                            false,
-                            is_playing,
-                            !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id),
-                            accent,
-                            false,
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            theme::status_pill(ui, badge_lbl, badge_col);
-                        });
-                        r
-                    })
-                    .inner
-                } else {
-                    widgets::track_row(
-                        ui,
-                        covers,
-                        ("drawer_q", idx, &tr.uri),
-                        w,
-                        None,
-                        &tr.cover_url,
-                        title,
-                        &tr.artist_line(),
-                        None,
-                        tr.duration_ms,
-                        false,
-                        is_playing,
-                        !tr.id.is_empty() && state.saved_track_ids.contains(&tr.id),
-                        accent,
-                        false,
-                    )
-                };
-                if row.play {
-                    reqs.push(play_queue_item(&items, idx));
-                } else if row.artist_clicked
-                    && let Some(aid) = tr.artist_ids.first().filter(|s| !s.is_empty())
+                if idx + 1 < ctx.virtual_count
+                    && widgets::ghost_icon_btn(ui, icon::CHEVRON_DOWN, 12.0, 22.0, "Move down")
+                        .clicked()
                 {
-                    state.loading_detail = true;
-                    state.navigate(Route::Artist(aid.clone()));
-                    reqs.push(UiRequest::LoadArtist(aid.clone()));
-                } else if row.menu {
-                    let pos = row
-                        .menu_pos
-                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                        .unwrap_or(row.rect.center());
-                    state.open_context_menu(
-                        ui.ctx(),
-                        pos,
-                        ContextMenuTarget::Track {
-                            track: tr.clone(),
-                            playlist_ctx: None,
-                        },
-                    );
+                    reqs.push(UiRequest::QueueReorder {
+                        from: idx,
+                        to: idx + 1,
+                    });
                 }
-            }
-            if bottom_pad > 0.0 {
-                ui.add_space(bottom_pad);
-            }
-        });
+                if idx > 0
+                    && widgets::ghost_icon_btn(ui, icon::CHEVRON_UP, 12.0, 22.0, "Move up")
+                        .clicked()
+                {
+                    reqs.push(UiRequest::QueueReorder {
+                        from: idx,
+                        to: idx - 1,
+                    });
+                }
+            });
+            r
+        })
+        .inner
+    } else if let Some((badge_lbl, badge_col)) = badge {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let r = widgets::track_row(
+                ui,
+                covers,
+                ("drawer_q", idx, &tr.uri),
+                (w - 72.0).max(150.0),
+                None,
+                &tr.cover_url,
+                title,
+                &tr.artist_line(),
+                None,
+                tr.duration_ms,
+                false,
+                ctx.is_playing,
+                is_saved,
+                ctx.accent,
+                false,
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                theme::status_pill(ui, badge_lbl, badge_col);
+            });
+            r
+        })
+        .inner
+    } else {
+        widgets::track_row(
+            ui,
+            covers,
+            ("drawer_q", idx, &tr.uri),
+            w,
+            None,
+            &tr.cover_url,
+            title,
+            &tr.artist_line(),
+            None,
+            tr.duration_ms,
+            false,
+            ctx.is_playing,
+            is_saved,
+            ctx.accent,
+            false,
+        )
+    };
+    if row.play {
+        reqs.push(play_queue_item(items, idx));
+    } else if row.artist_clicked
+        && let Some(aid) = tr.artist_ids.first().filter(|s| !s.is_empty())
+    {
+        state.loading_detail = true;
+        state.navigate(Route::Artist(aid.clone()));
+        reqs.push(UiRequest::LoadArtist(aid.clone()));
+    } else if row.menu {
+        let pos = row
+            .menu_pos
+            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+            .unwrap_or(row.rect.center());
+        state.open_context_menu(
+            ui.ctx(),
+            pos,
+            ContextMenuTarget::Track {
+                track: tr.clone(),
+                playlist_ctx: None,
+            },
+        );
+    }
 }
 
 fn autoplay_status_badge(ap: &spite_core::AutoplayState, accent: Color32) -> (String, Color32) {

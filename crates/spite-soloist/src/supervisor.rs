@@ -236,6 +236,20 @@ enum WsDiscovery {
     TimedOut,
 }
 
+#[derive(Default)]
+struct SupervisorRetries {
+    crash_count: u32,
+    updated_for_expiry: bool,
+    retried_stale_cleanup: bool,
+    retried_key_reapply: bool,
+}
+
+enum ControlAction {
+    Continue,
+    Stop,
+    Fail(String),
+}
+
 /// Supervises the Spotify Soloist binary, OS keyring API key, child process,
 /// and local WebSocket control session.
 pub struct SoloistManager {
@@ -1058,12 +1072,11 @@ impl SoloistManager {
         Ok(version)
     }
 
-    async fn run_supervisor(self: Arc<Self>) {
+    async fn prepare_binary_and_key(&self) -> Result<(), String> {
         if !self.paths.binary.is_file() {
             if let Err(error) = self.download_and_extract(SoloistState::Downloading).await {
                 log::error!("Soloist download failed: {error}");
-                self.set_supervisor_error(error);
-                return;
+                return Err(error);
             }
         } else if self.status().version.is_empty() {
             let bin = self.paths.binary.clone();
@@ -1079,14 +1092,256 @@ impl SoloistManager {
 
         if let Err(error) = self.ensure_key_applied().await {
             log::error!("Soloist key setup failed: {error}");
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn spawn_soloist_with_logs(
+        &self,
+    ) -> Result<Option<(Arc<Mutex<Vec<String>>>, Option<tokio::task::JoinHandle<()>>)>, String>
+    {
+        tokio::fs::create_dir_all(&self.paths.data_dir)
+            .await
+            .map_err(|e| format!("Could not create Soloist data dir: {e}"))?;
+        tokio::fs::create_dir_all(&self.paths.cache_dir)
+            .await
+            .map_err(|e| format!("Could not create Soloist cache dir: {e}"))?;
+        {
+            let bin = self.paths.binary.clone();
+            let data_dir = self.paths.data_dir.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || cleanup_stale_soloist_sync(&bin, &data_dir))
+                    .await;
+        }
+        let _ = tokio::fs::remove_file(self.paths.ws_addr_path()).await;
+        let _ = tokio::fs::remove_file(self.paths.ws_port_path()).await;
+
+        let cache_mb = clamp_cache_size_mb(self.cache_limit_mb.load(Ordering::Relaxed));
+        let initial_vol = self.initial_volume.load(Ordering::Relaxed).min(100);
+        let audio_device_id = self.audio_device_id.lock().clone();
+
+        let mut cmd = tokio::process::Command::new(&self.paths.binary);
+        cmd.arg("-n")
+            .arg(&self.configured_device_name)
+            .arg("-D")
+            .arg(&self.paths.data_dir)
+            .arg("-C")
+            .arg(&self.paths.cache_dir)
+            .arg("-z")
+            .arg(cache_mb.to_string())
+            .arg("-i")
+            .arg(initial_vol.to_string())
+            .arg("-w")
+            .arg("127.0.0.1:0");
+        if let Some(dev_id) = audio_device_id.as_deref().filter(|s| !s.is_empty()) {
+            cmd.arg("-d").arg(dev_id);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        configure_hidden(&mut cmd);
+
+        let (stdout, stderr) = {
+            if self.control.lock().stopping() {
+                return Ok(None);
+            }
+            let mut child = cmd
+                .spawn()
+                .map_err(|error| format!("Could not start Spotify Soloist: {error}"))?;
+            let job = SoloistJob::new();
+            if let Some(ref j) = job {
+                j.assign_child(&child);
+            }
+            let pipes = (child.stdout.take(), child.stderr.take());
+            let mut ctl = self.control.lock();
+            if ctl.stopping() {
+                if let Some(j) = job {
+                    j.terminate();
+                }
+                let _ = child.start_kill();
+                return Ok(None);
+            }
+            ctl.job = job;
+            ctl.child = Some(child);
+            pipes
+        };
+
+        let recent_stderr = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stderr_handle = stderr.map(|stderr| {
+            let recent = Arc::clone(&recent_stderr);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        log::warn!("soloist: {trimmed}");
+                        let mut guard = recent.lock();
+                        if guard.len() >= 12 {
+                            guard.remove(0);
+                        }
+                        guard.push(trimmed.to_owned());
+                    }
+                }
+            })
+        });
+        if let Some(stdout) = stdout {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        log::info!("soloist: {trimmed}");
+                    }
+                }
+            });
+        }
+
+        Ok(Some((recent_stderr, stderr_handle)))
+    }
+
+    async fn try_update_expired(&self, updated_for_expiry: &mut bool) -> Result<bool, String> {
+        if *updated_for_expiry {
+            return Ok(false);
+        }
+        *updated_for_expiry = true;
+        self.download_and_extract(SoloistState::Updating).await?;
+        Ok(true)
+    }
+
+    async fn handle_pre_ws_exit(
+        &self,
+        code: Option<i32>,
+        recent_stderr: &Arc<Mutex<Vec<String>>>,
+        stderr_handle: Option<tokio::task::JoinHandle<()>>,
+        retries: &mut SupervisorRetries,
+    ) -> ControlAction {
+        if let Some(handle) = stderr_handle {
+            let _ = tokio::time::timeout(Duration::from_millis(250), handle).await;
+        }
+        if self.control.lock().stopping() {
+            return ControlAction::Stop;
+        }
+        if code == Some(EXPIRED_EXIT_CODE) && !retries.updated_for_expiry {
+            log::info!("Spotify Soloist build expired (exit code 10); updating automatically");
+            match self
+                .try_update_expired(&mut retries.updated_for_expiry)
+                .await
+            {
+                Ok(true) => return ControlAction::Continue,
+                Ok(false) => {}
+                Err(error) => return ControlAction::Fail(error),
+            }
+        }
+        let lines = recent_stderr.lock().clone();
+        if stderr_has_lock_conflict(&lines) && !retries.retried_stale_cleanup {
+            retries.retried_stale_cleanup = true;
+            log::warn!(
+                "Soloist reported an active session lock; cleaning up stale process and retrying once"
+            );
+            let bin = self.paths.binary.clone();
+            let data_dir = self.paths.data_dir.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || cleanup_stale_soloist_sync(&bin, &data_dir))
+                    .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            return ControlAction::Continue;
+        }
+        if stderr_has_api_key_error(&lines) && !retries.retried_key_reapply {
+            retries.retried_key_reapply = true;
+            log::warn!(
+                "Soloist stored API key was unreadable; re-applying from OS credential store and retrying once"
+            );
+            let _ = tokio::fs::remove_file(self.paths.key_marker_path()).await;
+            let _ = tokio::fs::remove_file(self.paths.data_dir.join("credentials").join("api_key"))
+                .await;
+            if let Err(error) = self.ensure_key_applied().await {
+                return ControlAction::Fail(error);
+            }
+            return ControlAction::Continue;
+        }
+        let detail = summarize_stderr(&lines);
+        let message = if detail.is_empty() {
+            format!("Spotify Soloist exited unexpectedly (code {code:?}).")
+        } else {
+            format!("Spotify Soloist stopped: {detail}")
+        };
+        if code == Some(1) {
+            return ControlAction::Fail(message);
+        }
+        retries.crash_count += 1;
+        if retries.crash_count > MAX_CRASH_RETRIES {
+            return ControlAction::Fail(message);
+        }
+        tokio::time::sleep(Duration::from_secs(u64::from(retries.crash_count) * 2)).await;
+        ControlAction::Continue
+    }
+
+    async fn handle_post_ws_exit(
+        &self,
+        recent_stderr: &Arc<Mutex<Vec<String>>>,
+        stderr_handle: Option<tokio::task::JoinHandle<()>>,
+        retries: &mut SupervisorRetries,
+    ) -> ControlAction {
+        if let Some(code) = self.wait_for_child_exit().await {
+            if let Some(handle) = stderr_handle {
+                let _ = tokio::time::timeout(Duration::from_millis(250), handle).await;
+            }
+            if code == Some(EXPIRED_EXIT_CODE) && !retries.updated_for_expiry {
+                log::info!("Spotify Soloist build expired; updating automatically");
+                match self
+                    .try_update_expired(&mut retries.updated_for_expiry)
+                    .await
+                {
+                    Ok(true) => return ControlAction::Continue,
+                    Ok(false) => {}
+                    Err(error) => return ControlAction::Fail(error),
+                }
+            }
+            retries.crash_count += 1;
+            if retries.crash_count > MAX_CRASH_RETRIES {
+                let lines = recent_stderr.lock().clone();
+                let detail = summarize_stderr(&lines);
+                let msg = if detail.is_empty() {
+                    format!("Spotify Soloist exited (code {code:?}).")
+                } else {
+                    format!("Spotify Soloist stopped: {detail}")
+                };
+                return ControlAction::Fail(msg);
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            return ControlAction::Continue;
+        }
+        {
+            let mut ctl = self.control.lock();
+            if let Some(job) = ctl.job.take() {
+                job.terminate();
+            }
+            if let Some(proc) = ctl.child.as_mut() {
+                let _ = proc.start_kill();
+            }
+        }
+        if self.wait_for_child_exit().await.is_none() {
+            return ControlAction::Fail(
+                "Could not stop Spotify Soloist after losing its local API.".to_owned(),
+            );
+        }
+        retries.crash_count += 1;
+        if retries.crash_count > MAX_CRASH_RETRIES {
+            return ControlAction::Fail("Lost connection to Spotify Soloist local API.".to_owned());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        ControlAction::Continue
+    }
+
+    async fn run_supervisor(self: Arc<Self>) {
+        if let Err(error) = self.prepare_binary_and_key().await {
             self.set_supervisor_error(error);
             return;
         }
 
-        let mut crash_count: u32 = 0;
-        let mut updated_for_expiry = false;
-        let mut retried_stale_cleanup = false;
-        let mut retried_key_reapply = false;
+        let mut retries = SupervisorRetries::default();
 
         loop {
             self.update_status(|s| {
@@ -1096,188 +1351,23 @@ impl SoloistManager {
                 s.error.clear();
             });
 
-            if let Err(e) = tokio::fs::create_dir_all(&self.paths.data_dir).await {
-                self.set_supervisor_error(format!("Could not create Soloist data dir: {e}"));
-                return;
-            }
-            if let Err(e) = tokio::fs::create_dir_all(&self.paths.cache_dir).await {
-                self.set_supervisor_error(format!("Could not create Soloist cache dir: {e}"));
-                return;
-            }
-            {
-                let bin = self.paths.binary.clone();
-                let data_dir = self.paths.data_dir.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    cleanup_stale_soloist_sync(&bin, &data_dir)
-                })
-                .await;
-            }
-            let _ = tokio::fs::remove_file(self.paths.ws_addr_path()).await;
-            let _ = tokio::fs::remove_file(self.paths.ws_port_path()).await;
-
-            let cache_mb = clamp_cache_size_mb(self.cache_limit_mb.load(Ordering::Relaxed));
-            let initial_vol = self.initial_volume.load(Ordering::Relaxed).min(100);
-            let audio_device_id = self.audio_device_id.lock().clone();
-
-            let mut cmd = tokio::process::Command::new(&self.paths.binary);
-            cmd.arg("-n")
-                .arg(&self.configured_device_name)
-                .arg("-D")
-                .arg(&self.paths.data_dir)
-                .arg("-C")
-                .arg(&self.paths.cache_dir)
-                .arg("-z")
-                .arg(cache_mb.to_string())
-                .arg("-i")
-                .arg(initial_vol.to_string())
-                .arg("-w")
-                .arg("127.0.0.1:0");
-            if let Some(dev_id) = audio_device_id.as_deref().filter(|s| !s.is_empty()) {
-                cmd.arg("-d").arg(dev_id);
-            }
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            configure_hidden(&mut cmd);
-
-            let (stdout, stderr) = {
-                if self.control.lock().stopping() {
+            let (recent_stderr, stderr_handle) = match self.spawn_soloist_with_logs().await {
+                Ok(Some(logs)) => logs,
+                Ok(None) => return,
+                Err(error) => {
+                    self.set_supervisor_error(error);
                     return;
                 }
-                let mut child = match cmd.spawn() {
-                    Ok(child) => child,
-                    Err(error) => {
-                        self.set_supervisor_error(format!(
-                            "Could not start Spotify Soloist: {error}"
-                        ));
-                        return;
-                    }
-                };
-                let job = SoloistJob::new();
-                if let Some(ref j) = job {
-                    j.assign_child(&child);
-                }
-                let pipes = (child.stdout.take(), child.stderr.take());
-                let mut ctl = self.control.lock();
-                if ctl.stopping() {
-                    if let Some(j) = job {
-                        j.terminate();
-                    }
-                    let _ = child.start_kill();
-                    return;
-                }
-                ctl.job = job;
-                ctl.child = Some(child);
-                pipes
             };
 
-            let recent_stderr = Arc::new(Mutex::new(Vec::<String>::new()));
-            let stderr_handle = stderr.map(|stderr| {
-                let recent = Arc::clone(&recent_stderr);
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(stderr).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            log::warn!("soloist: {trimmed}");
-                            let mut guard = recent.lock();
-                            if guard.len() >= 12 {
-                                guard.remove(0);
-                            }
-                            guard.push(trimmed.to_owned());
-                        }
-                    }
-                })
-            });
-            if let Some(stdout) = stdout {
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(stdout).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            log::info!("soloist: {trimmed}");
-                        }
-                    }
-                });
-            }
-
-            match self.wait_for_ws_endpoint().await {
+            let action = match self.wait_for_ws_endpoint().await {
                 WsDiscovery::Exited(code) => {
-                    if let Some(handle) = stderr_handle {
-                        let _ = tokio::time::timeout(Duration::from_millis(250), handle).await;
-                    }
-                    if self.control.lock().stopping() {
-                        return;
-                    }
-                    if code == Some(EXPIRED_EXIT_CODE) && !updated_for_expiry {
-                        log::info!(
-                            "Spotify Soloist build expired (exit code 10); updating automatically"
-                        );
-                        updated_for_expiry = true;
-                        match self.download_and_extract(SoloistState::Updating).await {
-                            Ok(_) => continue,
-                            Err(error) => {
-                                self.set_supervisor_error(error);
-                                return;
-                            }
-                        }
-                    }
-                    let lines = recent_stderr.lock().clone();
-                    if stderr_has_lock_conflict(&lines) && !retried_stale_cleanup {
-                        retried_stale_cleanup = true;
-                        log::warn!(
-                            "Soloist reported an active session lock; cleaning up stale process and retrying once"
-                        );
-                        let bin = self.paths.binary.clone();
-                        let data_dir = self.paths.data_dir.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            cleanup_stale_soloist_sync(&bin, &data_dir)
-                        })
-                        .await;
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                        continue;
-                    }
-                    if stderr_has_api_key_error(&lines) && !retried_key_reapply {
-                        retried_key_reapply = true;
-                        log::warn!(
-                            "Soloist stored API key was unreadable; re-applying from OS credential store and retrying once"
-                        );
-                        let _ = tokio::fs::remove_file(self.paths.key_marker_path()).await;
-                        let _ = tokio::fs::remove_file(
-                            self.paths.data_dir.join("credentials").join("api_key"),
-                        )
-                        .await;
-                        if let Err(error) = self.ensure_key_applied().await {
-                            self.set_supervisor_error(error);
-                            return;
-                        }
-                        continue;
-                    }
-                    let detail = summarize_stderr(&lines);
-                    let message = if detail.is_empty() {
-                        format!("Spotify Soloist exited unexpectedly (code {code:?}).")
-                    } else {
-                        format!("Spotify Soloist stopped: {detail}")
-                    };
-                    if code == Some(1) {
-                        self.set_supervisor_error(message);
-                        return;
-                    }
-                    crash_count += 1;
-                    if crash_count > MAX_CRASH_RETRIES {
-                        self.set_supervisor_error(message);
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_secs(u64::from(crash_count) * 2)).await;
+                    self.handle_pre_ws_exit(code, &recent_stderr, stderr_handle, &mut retries)
+                        .await
                 }
-                WsDiscovery::TimedOut => {
-                    self.set_supervisor_error(
-                        "Spotify Soloist started but did not open its local WebSocket API."
-                            .to_owned(),
-                    );
-                    return;
-                }
+                WsDiscovery::TimedOut => ControlAction::Fail(
+                    "Spotify Soloist started but did not open its local WebSocket API.".to_owned(),
+                ),
                 WsDiscovery::Ready(ws_url) => {
                     log::info!("connecting to Spotify Soloist at {ws_url}");
                     let session_started = Instant::now();
@@ -1290,64 +1380,21 @@ impl SoloistManager {
                         }
                     }
                     if session_started.elapsed() >= Duration::from_secs(5) {
-                        crash_count = 0;
-                        retried_stale_cleanup = false;
-                        retried_key_reapply = false;
+                        retries.crash_count = 0;
+                        retries.retried_stale_cleanup = false;
+                        retries.retried_key_reapply = false;
                     }
-                    let exit_code = self.wait_for_child_exit().await;
-                    if let Some(code) = exit_code {
-                        if let Some(handle) = stderr_handle {
-                            let _ = tokio::time::timeout(Duration::from_millis(250), handle).await;
-                        }
-                        if code == Some(EXPIRED_EXIT_CODE) && !updated_for_expiry {
-                            log::info!("Spotify Soloist build expired; updating automatically");
-                            updated_for_expiry = true;
-                            match self.download_and_extract(SoloistState::Updating).await {
-                                Ok(_) => continue,
-                                Err(error) => {
-                                    self.set_supervisor_error(error);
-                                    return;
-                                }
-                            }
-                        }
-                        crash_count += 1;
-                        if crash_count > MAX_CRASH_RETRIES {
-                            let lines = recent_stderr.lock().clone();
-                            let detail = summarize_stderr(&lines);
-                            self.set_supervisor_error(if detail.is_empty() {
-                                format!("Spotify Soloist exited (code {code:?}).")
-                            } else {
-                                format!("Spotify Soloist stopped: {detail}")
-                            });
-                            return;
-                        }
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    } else {
-                        {
-                            let mut ctl = self.control.lock();
-                            if let Some(job) = ctl.job.take() {
-                                job.terminate();
-                            }
-                            if let Some(proc) = ctl.child.as_mut() {
-                                let _ = proc.start_kill();
-                            }
-                        }
-                        if self.wait_for_child_exit().await.is_none() {
-                            self.set_supervisor_error(
-                                "Could not stop Spotify Soloist after losing its local API."
-                                    .to_owned(),
-                            );
-                            return;
-                        }
-                        crash_count += 1;
-                        if crash_count > MAX_CRASH_RETRIES {
-                            self.set_supervisor_error(
-                                "Lost connection to Spotify Soloist local API.".to_owned(),
-                            );
-                            return;
-                        }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
+                    self.handle_post_ws_exit(&recent_stderr, stderr_handle, &mut retries)
+                        .await
+                }
+            };
+
+            match action {
+                ControlAction::Continue => continue,
+                ControlAction::Stop => return,
+                ControlAction::Fail(error) => {
+                    self.set_supervisor_error(error);
+                    return;
                 }
             }
         }

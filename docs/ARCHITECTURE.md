@@ -80,33 +80,33 @@ Architectural rules:
 
 ## 7. Code Knowledge Graph Community Map
 
-The workspace graph (`.code-review-graph/graph.db`, **2,654 nodes, 43,023 edges across 148 files**) partitions into 10 directory-aligned communities (9 workspace crates + `.github/workflows`) with **5 aggregated cross-community edge pairs and 0 coupling warnings**:
+The workspace graph (`.code-review-graph/graph.db`, **2,712 nodes, 43,033 edges across 148 files**) partitions into 10 directory-aligned communities (9 workspace crates + `.github/workflows`) with **5 aggregated cross-community edge pairs and 0 coupling warnings**:
 
 | Community | Path | Nodes | Cohesion |
 | :--- | :--- | ---: | ---: |
-| `src-draw` | `crates/spite-app` | 911 | 0.160 |
-| `engine-local` | `crates/spite-core` | 613 | 0.088 |
-| `src-artist` | `crates/spite-discovery` | 230 | 0.094 |
+| `src-draw` | `crates/spite-app` | 943 | 0.162 |
+| `src-local` | `crates/spite-core` | 617 | 0.089 |
+| `src-artist` | `crates/spite-discovery` | 229 | 0.094 |
 | `src-playlist` | `crates/spite-api` | 209 | 0.162 |
-| `src-soloist` | `crates/spite-soloist` | 144 | 0.161 |
+| `src-soloist` | `crates/spite-soloist` | 151 | 0.158 |
 | `db-playlist` | `crates/spite-store` | 130 | 0.049 |
-| `src-local` | `crates/spite-audio` | 100 | 0.128 |
+| `src-cmd` | `crates/spite-audio` | 116 | 0.148 |
 | `src-parse` | `crates/spite-lyrics` | 69 | 0.137 |
 | `workflows` | `.github/workflows` | 66 | 0.970 |
 | `commands-cmd` | `crates/spite-cli` | 33 | 0.047 |
 
-Top execution flows (out of 383): `click` (0.731, 60 nodes), `render` (0.721, 59 nodes), `main` (0.698, 106 nodes), `ui` (0.697, 67 nodes), and `fetch_lyrics` (0.681, 37 nodes).
+Top execution flows (out of 382): `click` (0.731, 60 nodes), `render` (0.721, 59 nodes), `draw` (0.700, 45 nodes), `main` (0.698, 106 nodes), and `ui` (0.697, 67 nodes).
 
 ```mermaid
 flowchart TD
-    App["src-draw (crates/spite-app, 911)"]
+    App["src-draw (crates/spite-app, 943)"]
     Cli["commands-cmd (crates/spite-cli, 33)"]
-    Engine["engine-local (crates/spite-core, 613)"]
+    Engine["src-local (crates/spite-core, 617)"]
     Api["src-playlist (crates/spite-api, 209)"]
-    Soloist["src-soloist (crates/spite-soloist, 144)"]
+    Soloist["src-soloist (crates/spite-soloist, 151)"]
     Store["db-playlist (crates/spite-store, 130)"]
-    Discovery["src-artist (crates/spite-discovery, 230)"]
-    Audio["src-local (crates/spite-audio, 100)"]
+    Discovery["src-artist (crates/spite-discovery, 229)"]
+    Audio["src-cmd (crates/spite-audio, 116)"]
     Lyrics["src-parse (crates/spite-lyrics, 69)"]
     Workflows["workflows (.github/workflows, 66)"]
 
